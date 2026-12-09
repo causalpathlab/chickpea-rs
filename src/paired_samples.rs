@@ -126,7 +126,7 @@ fn names(rna: &[Box<str>], atac: &[Box<str>]) -> Vec<Box<str>> {
 }
 
 /// The sample tags of a finished run whose cells are `cells`, for `n`
-/// ATAC files given in the order peak-to-gene was given them: the order
+/// ATAC files given in the order the run was given them: the order
 /// the tags first appear among the cells (a run of one sample has none).
 /// Barcodes do not tell samples on one whitelist apart, so the order is
 /// the pairing.
@@ -146,7 +146,7 @@ pub fn tags_of(cells: &[Box<str>], n: usize) -> anyhow::Result<Vec<Option<Box<st
     anyhow::ensure!(
         names.len() == n,
         "{n} ATAC files for a run of {} samples ({}): give each sample's, in the order \
-         peak-to-gene was given them",
+         the run was given them",
         names.len().max(1),
         names.join(", ")
     );
@@ -158,6 +158,22 @@ pub fn tags_of(cells: &[Box<str>], n: usize) -> anyhow::Result<Vec<Option<Box<st
 pub enum Side {
     Rna = 0,
     Atac = 1,
+}
+
+/// Suffix of the RNA rows on the joint axis.
+pub const RNA_TAG: &str = "rna";
+/// Suffix of the ATAC peak rows on the joint axis.
+pub const ATAC_TAG: &str = "atac";
+
+/// A joint-axis row name split into its base and side (`GENE/rna`,
+/// `chr1:1-2/atac`); `None` for a name with no known modality tag.
+#[must_use]
+pub fn modality_of(name: &str) -> Option<(&str, Side)> {
+    match name.rsplit_once('/')? {
+        (base, RNA_TAG) => Some((base, Side::Rna)),
+        (base, ATAC_TAG) => Some((base, Side::Atac)),
+        _ => None,
+    }
 }
 
 /// Which of `names` are peaks (`chr:start-end`, or `chr-start-end`).

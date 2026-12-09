@@ -115,7 +115,7 @@ impl Drop for Session {
     }
 }
 
-/// [`common::SMALL`] as `p2g_run`'s flags, with a window to fit the fixture.
+/// [`common::SMALL`] as `embed_p2g_run`'s flags, with a window to fit the fixture.
 fn small() -> Value {
     let mut flags: serde_json::Map<String, Value> = common::SMALL
         .iter()
@@ -137,9 +137,9 @@ fn lists_its_tools() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     for want in [
-        "p2g_flags",
-        "p2g_run",
-        "p2g_links",
+        "embed_p2g_flags",
+        "embed_p2g_run",
+        "embed_p2g_links",
         "job_status",
         "job_wait",
     ] {
@@ -153,7 +153,7 @@ fn lists_its_tools() {
 fn flags_come_from_the_command_line() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Session::start(dir.path());
-    let out = s.call("p2g_flags", json!({})).unwrap();
+    let out = s.call("embed_p2g_flags", json!({})).unwrap();
     let flags = out["flags"].as_array().unwrap();
     let flag = |name: &str| {
         flags
@@ -199,25 +199,31 @@ fn a_bad_run_is_refused_before_it_starts() {
     };
 
     let err = s
-        .call("p2g_run", with(json!({"flags": {"no-such-flag": 1}})))
+        .call("embed_p2g_run", with(json!({"flags": {"no-such-flag": 1}})))
         .unwrap_err();
     assert!(
-        err.contains("--no-such-flag") && err.contains("p2g_flags"),
+        err.contains("--no-such-flag") && err.contains("embed_p2g_flags"),
         "{err}"
     );
 
     let err = s
-        .call("p2g_run", with(json!({"flags": {"out": "elsewhere"}})))
+        .call(
+            "embed_p2g_run",
+            with(json!({"flags": {"out": "elsewhere"}})),
+        )
         .unwrap_err();
     assert!(err.contains("--out"), "{err}");
 
     let err = s
-        .call("p2g_run", with(json!({"flags": {"cis-window": "far"}})))
+        .call(
+            "embed_p2g_run",
+            with(json!({"flags": {"cis-window": "far"}})),
+        )
         .unwrap_err();
     // legume-mcp's one line of clap's refusal, under the command as
-    // p2g_flags names it, without a pointer to a --help the agent cannot give.
+    // embed_p2g_flags names it, without a pointer to a --help the agent cannot give.
     assert!(
-        err.starts_with("chickpea peak-to-gene: ")
+        err.starts_with("chickpea embed-peak-to-gene: ")
             && err.contains("--cis-window")
             && err.contains("far"),
         "{err}"
@@ -225,18 +231,18 @@ fn a_bad_run_is_refused_before_it_starts() {
     assert!(!err.contains('\n') && !err.contains("--help"), "{err}");
 
     let err = s
-        .call("p2g_run", with(json!({"flags": {"no-qc": "yes"}})))
+        .call("embed_p2g_run", with(json!({"flags": {"no-qc": "yes"}})))
         .unwrap_err();
     assert!(err.contains("--no-qc") && err.contains("switch"), "{err}");
 
     let mut missing = base.clone();
     missing["rna"] = json!(dir.path().join("no.rna.zarr"));
-    let err = s.call("p2g_run", missing).unwrap_err();
+    let err = s.call("embed_p2g_run", missing).unwrap_err();
     assert!(err.contains("no.rna.zarr"), "{err}");
 
     let mut none = base.clone();
     none.as_object_mut().unwrap().remove("gene_coords");
-    let err = s.call("p2g_run", none).unwrap_err();
+    let err = s.call("embed_p2g_run", none).unwrap_err();
     assert!(
         err.contains("gene_coords") && err.contains("gff_file"),
         "{err}"
@@ -262,10 +268,13 @@ fn a_run_writes_links_the_server_then_reads() {
     });
 
     // In the background by default: a job to wait on.
-    let started = s.call("p2g_run", args.clone()).unwrap();
+    let started = s.call("embed_p2g_run", args.clone()).unwrap();
     let job = started["job"].as_str().expect("a job id").to_string();
     let command = started["command"].as_str().unwrap();
-    assert!(command.starts_with("chickpea peak-to-gene "), "{command}");
+    assert!(
+        command.starts_with("chickpea embed-peak-to-gene "),
+        "{command}"
+    );
     assert!(command.contains("--qc-mad-on-genes=false"), "{command}");
     let state = s.wait(&job);
     assert_eq!(state["state"], "done", "{state}");
@@ -293,22 +302,24 @@ fn a_run_writes_links_the_server_then_reads() {
         })
         .collect();
     written.sort();
-    let mut stems = chickpea::p2g::workflow::OUTPUT_STEMS
+    let mut stems = chickpea::embed_peak_to_gene::link_tables::OUTPUT_STEMS
         .map(String::from)
         .to_vec();
     stems.sort();
     assert_eq!(written, stems);
 
     // A run is never written over.
-    let err = s.call("p2g_run", args.clone()).unwrap_err();
+    let err = s.call("embed_p2g_run", args.clone()).unwrap_err();
     assert!(err.contains("exists"), "{err}");
     // Nor is an output a flag names.
     let mut other = args;
     other["out"] = json!(dir.path().join("other"));
-    let err = s.call("p2g_run", other).unwrap_err();
+    let err = s.call("embed_p2g_run", other).unwrap_err();
     assert!(err.contains("qc.tsv") && err.contains("exists"), "{err}");
 
-    let top = s.call("p2g_links", json!({"out": out, "top": 5})).unwrap();
+    let top = s
+        .call("embed_p2g_links", json!({"out": out, "top": 5}))
+        .unwrap();
     let rows = top["links"].as_array().unwrap();
     assert!(!rows.is_empty() && rows.len() <= 5, "{top}");
     assert!(top["pairs"].as_u64().unwrap() >= rows.len() as u64);
@@ -321,7 +332,7 @@ fn a_run_writes_links_the_server_then_reads() {
     let gene = rows[0]["gene"].as_str().unwrap().to_string();
     let one = s
         .call(
-            "p2g_links",
+            "embed_p2g_links",
             json!({"out": out, "genes": [gene], "top": 100}),
         )
         .unwrap();
@@ -330,7 +341,10 @@ fn a_run_writes_links_the_server_then_reads() {
     assert!(rows.iter().all(|r| r["gene"] == gene.as_str()), "{one}");
 
     let err = s
-        .call("p2g_links", json!({"out": dir.path().join("nothing")}))
+        .call(
+            "embed_p2g_links",
+            json!({"out": dir.path().join("nothing")}),
+        )
         .unwrap_err();
     assert!(err.contains("links.parquet"), "{err}");
 }
@@ -352,8 +366,8 @@ fn runs_without_an_out_each_get_their_own() {
         });
         f.unwrap_or_else(|| panic!("no links in {r}"))
     };
-    let first = links(&s.call("p2g_run", args.clone()).unwrap());
-    let second = links(&s.call("p2g_run", args).unwrap());
+    let first = links(&s.call("embed_p2g_run", args.clone()).unwrap());
+    let second = links(&s.call("embed_p2g_run", args).unwrap());
     assert_ne!(first, second);
     for f in [&first, &second] {
         assert!(Path::new(f).starts_with(dir.path().join("results")), "{f}");
@@ -384,8 +398,8 @@ fn background_runs_without_an_out_do_not_collide() {
     let mut flags = small();
     flags["n-clusters"] = Value::Null;
     let args = json!({"rna": rna, "atac": atac, "gene_coords": genes, "flags": flags});
-    let first = s.call("p2g_run", args.clone()).unwrap();
-    let second = s.call("p2g_run", args).unwrap();
+    let first = s.call("embed_p2g_run", args.clone()).unwrap();
+    let second = s.call("embed_p2g_run", args).unwrap();
     assert!(
         !first["command"].as_str().unwrap().contains("n-clusters"),
         "{first}"
@@ -409,7 +423,7 @@ fn a_relative_project_is_taken_from_where_the_server_starts() {
         "rna": "rna.zarr", "atac": "atac.zarr", "gene_coords": genes, "flags": small(),
         "background": false,
     });
-    let ran = s.call("p2g_run", args).unwrap();
+    let ran = s.call("embed_p2g_run", args).unwrap();
     let results = project.join("results").canonicalize().unwrap();
     for f in ran["written"].as_array().unwrap() {
         let f = Path::new(f.as_str().unwrap()).canonicalize().unwrap();
@@ -432,7 +446,7 @@ fn without_qc_no_report_is_expected() {
         "rna": rna, "atac": atac, "gene_coords": genes, "out": out, "flags": flags,
         "background": false,
     });
-    let ran = s.call("p2g_run", args).unwrap();
+    let ran = s.call("embed_p2g_run", args).unwrap();
     let written = ran["written"].as_array().unwrap();
     assert!(
         !written
@@ -452,7 +466,7 @@ fn an_input_spelled_as_a_flag_is_pointed_to_its_argument() {
     let (rna, atac) = write_fixture(dir.path());
     let mut s = Session::start(dir.path());
     let args = json!({"rna": rna, "atac": atac, "flags": {"gene_coords": "g.tsv"}});
-    let err = s.call("p2g_run", args).unwrap_err();
+    let err = s.call("embed_p2g_run", args).unwrap_err();
     assert!(err.contains("as `gene_coords`, not as a flag"), "{err}");
 }
 
@@ -467,7 +481,7 @@ fn paths_given_as_flags_are_from_the_project_and_inputs_must_exist() {
     // A file the run reads, by its value name (FILE), must be there.
     let mut args = base.clone();
     args["flags"] = json!({"covariate-genes": "no-such-sets.tsv"});
-    let err = s.call("p2g_run", args).unwrap_err();
+    let err = s.call("embed_p2g_run", args).unwrap_err();
     assert!(
         err.contains("--covariate-genes") && err.contains("no-such-sets.tsv"),
         "{err}"
@@ -480,7 +494,7 @@ fn paths_given_as_flags_are_from_the_project_and_inputs_must_exist() {
     let mut flags = small();
     flags["qc-report"] = json!("qc.tsv");
     args["flags"] = flags;
-    let ran = s.call("p2g_run", args).unwrap();
+    let ran = s.call("embed_p2g_run", args).unwrap();
     let report = dir.path().join("qc.tsv");
     let command = ran["command"].as_str().unwrap();
     assert!(

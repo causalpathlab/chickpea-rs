@@ -27,12 +27,15 @@
 //!   accessibility). Dense string copies of every pair×cluster row OOMs at
 //!   genome scale.
 
-use super::cis::CisPairs;
-use super::context::for_each_context_share;
-use super::groups::Groups;
-use super::two_track::{embed_two_track, TwoTrackConfig, TwoTrackEmbedding, TwoTrackInput};
+use super::joint_embedding::{
+    embed_joint, JointEmbedding, JointEmbeddingConfig, JointEmbeddingInput,
+};
+use super::links_by_cluster::for_each_cluster_share;
+use crate::cell_groups::Groups;
+use crate::cis_candidates::CisPairs;
 use crate::common::*;
-use crate::p2g::samples::cell;
+use crate::paired_samples::{cell, peak_rows};
+use crate::run_record::{folder, located, read_json, regroup_record, REGROUP_JSON};
 use data_beans::sparse_io::open_sparse_matrix_by_path;
 use genomic_data::coordinates::parse_peak_coordinates;
 use graph_embedding_util as ge;
@@ -44,7 +47,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
-    pub embed: TwoTrackConfig,
+    pub embed: JointEmbeddingConfig,
     /// Target Leiden cluster count; `None` lets the resolution decide.
     pub n_clusters: Option<usize>,
     /// Groups given from outside, in place of the Leiden clusters.
@@ -56,7 +59,7 @@ pub struct LinkConfig {
 impl Default for LinkConfig {
     fn default() -> Self {
         Self {
-            embed: TwoTrackConfig::default(),
+            embed: JointEmbeddingConfig::default(),
             n_clusters: None,
             groups: None,
             block_size: 1000,
@@ -113,24 +116,13 @@ pub fn tables(out: &str) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// What `chickpea regroup` writes beside its tables: the run it regrouped
-/// (whose `links`, `peaks`, `genes` and `gene_embedding` it uses), and the
-/// groups and ATAC counts it read.
-pub const REGROUP_JSON: &str = "regroup.json";
-
-/// Where `prefix`'s regroup record is.
-#[must_use]
-pub fn regroup_record(prefix: &str) -> String {
-    format!("{prefix}.{REGROUP_JSON}")
-}
-
 /// [`trained_prefix`], which must have its `links`.
 pub fn trained_run(prefix: &str) -> anyhow::Result<String> {
     let trained = trained_prefix(prefix)?;
     let links = table(&trained, LINKS);
     anyhow::ensure!(
         std::path::Path::new(&links).exists(),
-        "{links} does not exist: give the out of a finished peak-to-gene run"
+        "{links} does not exist: give the out of a finished embed-peak-to-gene run"
     );
     Ok(trained)
 }
@@ -153,39 +145,14 @@ pub fn trained_prefix(prefix: &str) -> anyhow::Result<String> {
     {
         return Ok(prefix.to_string());
     }
-    let v = crate::p2g::record::read_json(&record)?;
+    let v = read_json(&record)?;
     let run = v["run"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("{record} names no run"))?;
     // Recorded relative to the record's folder, and in full.
-    let dir = crate::p2g::record::folder(&record);
+    let dir = folder(&record);
     let trained = |p: &str| std::path::Path::new(&table(p, LINKS)).exists();
-    Ok(crate::p2g::record::located(
-        dir,
-        run,
-        v["run_abs"].as_str(),
-        trained,
-    ))
-}
-
-/// `path` with its `.` and `..` worked out by name, not by the file system
-/// (`a/b/../c` is `a/c`).
-#[must_use]
-pub fn tidy(path: &std::path::Path) -> std::path::PathBuf {
-    use std::path::Component;
-    let mut out = std::path::PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
-            {
-                out.pop();
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    Ok(located(dir, run, v["run_abs"].as_str(), trained))
 }
 
 /// The out prefix `path` names: a prefix, or one of the run's tables (with
@@ -210,12 +177,12 @@ pub fn prefix_of(path: &str) -> String {
 }
 
 pub fn run_links(
-    input: &TwoTrackInput,
+    input: &JointEmbeddingInput,
     cfg: &LinkConfig,
     keep: Option<&FxHashSet<Box<str>>>,
 ) -> anyhow::Result<LinkSummary> {
     let out = input.work_prefix;
-    let emb = embed_two_track(input, &cfg.embed)?;
+    let emb = embed_joint(input, &cfg.embed)?;
 
     let kept: Vec<usize> = match keep {
         // `keep` names cells as the run tags them (`Sample::cell`), as
@@ -453,7 +420,7 @@ fn peaks_of_rows(
         .map(|r| peak_of.get(r.as_ref()).copied())
         .collect();
     let found = of.iter().flatten().count();
-    let strays = crate::p2g::samples::peak_rows(rows)
+    let strays = peak_rows(rows)
         .iter()
         .zip(&of)
         .filter(|(&is_peak, p)| is_peak && p.is_none())
@@ -567,7 +534,7 @@ fn write_genes(
     )
 }
 
-fn write_links(out: &str, emb: &TwoTrackEmbedding, w: &[f32]) -> anyhow::Result<()> {
+fn write_links(out: &str, emb: &JointEmbedding, w: &[f32]) -> anyhow::Result<()> {
     let pairs = &emb.pairs;
     // Indices beside the names, as in `links_by_cluster`: a name may be
     // several genes'.
@@ -610,7 +577,7 @@ fn gene_of_pair(pairs: &CisPairs) -> Vec<i32> {
     of
 }
 
-/// Each pair's share in each group ([`for_each_context_share`]) at `path`,
+/// Each pair's share in each group ([`for_each_cluster_share`]) at `path`,
 /// under the gates `w` and the peak × group accessibility `lambda`.
 pub fn write_links_by_cluster(
     path: &str,
@@ -623,7 +590,7 @@ pub fn write_links_by_cluster(
     let (mut g_i, mut p_i, mut k_i) = (Vec::<i32>::new(), Vec::<i32>::new(), Vec::<i32>::new());
     let (mut a_c, mut b_c) = (Vec::<f32>::new(), Vec::<f32>::new());
     let gene_of_pair = gene_of_pair(pairs);
-    for_each_context_share(pairs, w, lambda, |k, j, a, b| {
+    for_each_cluster_share(pairs, w, lambda, |k, j, a, b| {
         g_i.push(gene_of_pair[k]);
         p_i.push(pairs.peak[k] as i32);
         k_i.push(j as i32);
@@ -655,14 +622,6 @@ mod tests {
         assert_eq!(prefix_of(out), out);
         assert_eq!(prefix_of(&table(out, LINKS_BY_CLUSTER)), out);
         assert_eq!(prefix_of(&regroup_record(out)), out);
-    }
-
-    #[test]
-    fn tidy_works_out_dots_by_name() {
-        let t = |p: &str| tidy(std::path::Path::new(p)).to_string_lossy().into_owned();
-        assert_eq!(t("results/d/../../out/p2g"), "out/p2g");
-        assert_eq!(t("../x/./y"), "../x/y");
-        assert_eq!(t("/a/b/../c"), "/a/c");
     }
 
     #[test]

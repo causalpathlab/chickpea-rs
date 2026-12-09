@@ -1,10 +1,13 @@
-//! A finished peak-to-gene run, as the viewer reads it: its links by gene,
+//! A finished embed-peak-to-gene run, as the viewer reads it: its links by gene,
 //! each gene's place on the genome, and summaries for the genome-wide view.
 //!
 //! What the TUI, the MCP tools and the figures draw all comes from here, so
 //! they show the same numbers.
 
-use crate::p2g::workflow::{table, CELL_CLUSTERS, GENES, GROUPS, LINKS, PEAKS, PEAK_RATES};
+use crate::embed_peak_to_gene::link_tables::{
+    read_links, table, trained_run, LinkColumns, CELL_CLUSTERS, GENES, GROUPS, LINKS, PEAKS,
+    PEAK_RATES,
+};
 use anyhow::Context;
 use genomic_data::coordinates::chr_stripped;
 use legume_numeric::matrix::parquet::read_table_columns;
@@ -409,7 +412,7 @@ impl Locus {
     }
 }
 
-pub use crate::p2g::workflow::prefix_of;
+pub use crate::embed_peak_to_gene::link_tables::prefix_of;
 
 mod load;
 mod query;
@@ -420,9 +423,9 @@ mod tests {
 
     #[test]
     fn a_table_names_its_run() {
-        assert_eq!(prefix_of("out/p2g.links.parquet"), "out/p2g");
-        assert_eq!(prefix_of("out/p2g.peaks"), "out/p2g");
-        assert_eq!(prefix_of("out/p2g"), "out/p2g");
+        assert_eq!(prefix_of("out/embed_p2g.links.parquet"), "out/embed_p2g");
+        assert_eq!(prefix_of("out/embed_p2g.peaks"), "out/embed_p2g");
+        assert_eq!(prefix_of("out/embed_p2g"), "out/embed_p2g");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use crate::common::{
     self, gene_positions, small_config, write_fixture, Fixture, N_CELLS, N_GENES, PEAKS_PER_GENE,
 };
-use chickpea::p2g::workflow::{run_links, LinkConfig};
+use chickpea::embed_peak_to_gene::link_tables::{run_links, LinkConfig};
 use legume_numeric::matrix::parquet::read_table_columns;
 use std::collections::HashMap;
 

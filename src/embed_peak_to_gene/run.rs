@@ -1,12 +1,13 @@
-//! `peak-to-gene` CLI arguments and the run.
+//! `embed-peak-to-gene` CLI arguments and the run.
 
+use super::joint_embedding::{JointEmbeddingConfig, JointEmbeddingInput};
+use super::link_tables::{run_links, table, tables, LinkConfig, LINKS};
+use crate::cell_covariates;
+use crate::cis_candidates::AbcKernel;
 use crate::common::*;
-use crate::p2g::cis::AbcKernel;
-use crate::p2g::input::load_gene_coords_tsv;
-use crate::p2g::record::{run_record, write_run_record};
-use crate::p2g::samples::{peak_rows, same_rows, Sample, Side};
-use crate::p2g::two_track::{TwoTrackConfig, TwoTrackInput};
-use crate::p2g::workflow::{run_links, table, tables, LinkConfig, LINKS};
+use crate::gene_positions::load_gene_coords_tsv;
+use crate::paired_samples::{infer, pair, peak_rows, same_rows, Sample, Side};
+use crate::run_record::{run_record, write_run_record};
 use data_beans::qc_lib::QcReport;
 use data_beans::sparse_io::open_sparse_matrix_by_path;
 use genomic_data::coordinates::load_gene_tss;
@@ -20,7 +21,7 @@ use rustc_hash::FxHashSet;
     .required(true)
     .multiple(true)
     .args(["data", "rna"]))]
-pub struct PeakToGeneArgs {
+pub struct EmbedPeakToGeneArgs {
     /* Input */
     #[arg(
         long,
@@ -243,7 +244,7 @@ pub struct PeakToGeneArgs {
     out: Box<str>,
 }
 
-impl PeakToGeneArgs {
+impl EmbedPeakToGeneArgs {
     /// The flags the run's record keeps: those that shape what it trains,
     /// its gene positions and batches as given (not its files, device or
     /// out).
@@ -261,9 +262,9 @@ impl PeakToGeneArgs {
     /// rows, or `--rna` and `--atac` paired by position.
     pub fn samples(&self) -> anyhow::Result<Vec<Sample>> {
         if self.data.is_empty() {
-            crate::p2g::samples::pair(&self.rna, &self.atac)
+            pair(&self.rna, &self.atac)
         } else {
-            crate::p2g::samples::infer(&self.data)
+            infer(&self.data)
         }
     }
 
@@ -271,7 +272,7 @@ impl PeakToGeneArgs {
     /// check before a run; `--data` is sorted out when it starts).
     pub fn check_pairs(&self) -> anyhow::Result<()> {
         if self.data.is_empty() {
-            crate::p2g::samples::pair(&self.rna, &self.atac)?;
+            pair(&self.rna, &self.atac)?;
         }
         Ok(())
     }
@@ -282,7 +283,7 @@ impl PeakToGeneArgs {
     #[must_use]
     pub fn outputs_of(out: &str) -> Vec<std::path::PathBuf> {
         let mut made = Self::always_of(out);
-        made.extend(crate::p2g::covariate::outputs_of(out));
+        made.extend(cell_covariates::outputs_of(out));
         made
     }
 
@@ -305,13 +306,13 @@ impl PeakToGeneArgs {
     }
 }
 
-pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
+pub fn run_embed_peak_to_gene(args: &EmbedPeakToGeneArgs) -> anyhow::Result<()> {
     mkdir_parent(&args.out)?;
     // Read before the hours of training, so a wrong file fails at once.
     let groups = args
         .groups
         .as_deref()
-        .map(crate::p2g::groups::Groups::read)
+        .map(crate::cell_groups::Groups::read)
         .transpose()?;
 
     let samples = args.samples()?;
@@ -388,7 +389,7 @@ pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
         gamma: args.contact_gamma,
         pseudocount: args.contact_pseudocount,
     };
-    let input = TwoTrackInput {
+    let input = JointEmbeddingInput {
         samples: &samples,
         genes: &gene_names,
         peaks: &peak_names,
@@ -398,7 +399,7 @@ pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
         work_prefix: &args.out,
     };
     let cfg = LinkConfig {
-        embed: TwoTrackConfig {
+        embed: JointEmbeddingConfig {
             embedding_dim: args.embedding_dim,
             epochs: args.epochs,
             num_levels: args.num_levels,
@@ -457,11 +458,11 @@ mod tests {
 
     #[test]
     fn the_record_keeps_every_flag_but_the_files_device_and_reports() {
-        let cmd = crate::p2g::steps::built::<PeakToGeneArgs>("p2g");
+        let cmd = crate::steps::built::<EmbedPeakToGeneArgs>("embed-p2g");
         let m = cmd
             .clone()
             .try_get_matches_from([
-                "p2g",
+                "embed-p2g",
                 "--rna",
                 "r",
                 "--atac",
@@ -472,7 +473,7 @@ mod tests {
                 "o",
             ])
             .unwrap();
-        let flags = PeakToGeneArgs::from_arg_matches(&m).unwrap().flags();
+        let flags = EmbedPeakToGeneArgs::from_arg_matches(&m).unwrap().flags();
         let not = [
             "data",
             "rna",

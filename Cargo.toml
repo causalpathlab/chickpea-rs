@@ -27,7 +27,7 @@ path = "src/main.rs"
 [features]
 default = ["tui"]
 # `chickpea run`, `chickpea view` and their sessions (`chickpea attach`);
-# `p2g_run` in the background runs on `chickpea run`'s screen.
+# `embed_p2g_run` in the background runs on `chickpea run`'s screen.
 tui = [
     "dep:legume-tui",
     "dep:ratatui",

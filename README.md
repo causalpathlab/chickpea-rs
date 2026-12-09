@@ -14,7 +14,7 @@ predicted accessibility of its cis peaks, pooled through ReLU gates on
 distance, and an alignment term pulls the gene's own profile toward it, so
 genes and peaks share one feature space.
 Each link is scored by its gate times the data's evidence. The design is in
-[`docs/design.md`](docs/design.md).
+[`docs/embed_peak_to_gene.md`](docs/embed_peak_to_gene.md).
 
 ## Model
 
@@ -41,7 +41,7 @@ variance and the correlation run across pseudobulk units.
 
 ## Pipeline
 
-`chickpea peak-to-gene` (aliases `p2g`, `peak2gene`):
+`chickpea embed-peak-to-gene` (alias `embed-p2g`):
 
 1. **Cis candidates.** Peaks whose midpoint lies within `--cis-window` of a
    gene's TSS, at most `--max-cis` per gene, nearest first. Each pair carries
@@ -81,7 +81,7 @@ loaded cell is binned, QC-failed ones too, since they are in the fit.
 ## Usage
 
 ```bash
-chickpea peak-to-gene \
+chickpea embed-peak-to-gene \
   --rna sim.rna.zarr \
   --atac sim.atac.zarr \
   --gene-coords sim.gene_coords.tsv.gz \
@@ -93,7 +93,7 @@ Gene TSS positions come from `--gene-coords` (a table with a header naming its
 simulator writes it) or `--gff-file` (GFF/GTF); one is required, and at least
 one RNA gene must get a position.
 
-Key options (see `chickpea peak-to-gene --help` for all):
+Key options (see `chickpea embed-peak-to-gene --help` for all):
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -134,7 +134,7 @@ Outputs, all `{out}.*.parquet`, and the run's record `{out}.run.json`:
 
 ### Regroup, run and view
 
-`chickpea regroup --run out/p2g --groups lupin/X.L2.json -o out/p2g.L2`
+`chickpea regroup --run out/embed_p2g --groups lupin/X.L2.json -o out/embed_p2g.L2`
 redoes a finished run's per-group tables for other cell groups (a lupin
 round's cell types, say) without training again, and writes
 `{out}.regroup.json` naming the run whose links it uses. It reads each
@@ -147,7 +147,7 @@ them; `--atac` gives a file that has moved, matched to its sample by name.
 on screen: the count files on a data pane, a row per sample, picked in a file
 browser (space marks several; each is told RNA, ATAC or both and paired by
 name), and the other flags as a form, with the mouse as well as the keys.
-`chickpea view out/p2g` ranks genes by their links, genome-wide, and draws a
+`chickpea view out/embed_p2g` ranks genes by their links, genome-wide, and draws a
 gene's locus (arcs over each group's accessibility); `--pdf`, `--png` and
 `--text` write either figure without the screen. Both run as detachable
 sessions (`chickpea attach`, `sessions`, `kill`, `rename`).
@@ -159,10 +159,10 @@ Protocol on stdio:
 
 | Tool | What it does |
 |------|--------------|
-| `p2g_flags` | peak-to-gene's flags, read from the command line (help, default, choices) |
-| `p2g_run` | runs peak-to-gene as a child `chickpea`, checked first, as a background job by default (follow it with `job_status` / `job_wait`); never writes over a run |
-| `p2g_links` | a run's links, highest `score` first, for all genes or the ones named |
-| `p2g_regroup` | a finished run's per-group tables for other cell groups, as `chickpea regroup` |
+| `embed_p2g_flags` | embed-peak-to-gene's flags, read from the command line (help, default, choices) |
+| `embed_p2g_run` | runs embed-peak-to-gene as a child `chickpea`, checked first, as a background job by default (follow it with `job_status` / `job_wait`); never writes over a run |
+| `embed_p2g_links` | a run's links, highest `score` first, for all genes or the ones named |
+| `embed_p2g_regroup` | a finished run's per-group tables for other cell groups, as `chickpea regroup` |
 | `view_open` | opens a run to look at: its genes, peaks and cell groups |
 | `view_genome` | the genes ranked genome-wide, as a figure (PNG or text) and a table |
 | `view_locus` | one gene's locus, as a figure (PNG or text) and its candidates |
@@ -214,5 +214,5 @@ cargo install chickpea-rs --features hdf5
 The terminal screens and their sessions (`run`, `view`, `attach`,
 `sessions`, `kill`, `rename`) and the `view_*` MCP tools are the default
 `tui` feature; `--no-default-features` builds without them (`chickpea mcp`
-then serves the `p2g_*` and job tools without the `view_*` ones, and a
-`p2g_run` job has no screen to watch).
+then serves the `embed_p2g_*` and job tools without the `view_*` ones, and a
+`embed_p2g_run` job has no screen to watch).

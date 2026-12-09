@@ -1,12 +1,12 @@
 //! `chickpea view`'s reading of a finished run.
 
-use crate::common::{gene_names, run_p2g};
+use crate::common::{gene_names, run_embed_p2g};
 use chickpea::view::data::{Measure, Run};
 use serde_json::{json, Value};
 
 /// A run on the fixture, its genes reaching their own peaks only.
 fn run(dir: &std::path::Path) -> Run {
-    Run::open(&run_p2g(dir, &[])).unwrap()
+    Run::open(&run_embed_p2g(dir, &[])).unwrap()
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn a_genes_neighbours_are_the_nearest_linked_genes_either_way() {
 #[test]
 fn a_refused_locus_call_changes_no_setting() {
     let dir = tempfile::tempdir().unwrap();
-    let out = run_p2g(dir.path(), &[]);
+    let out = run_embed_p2g(dir.path(), &[]);
     let names = gene_names();
     let mut s = crate::mcp::Session::start(dir.path());
     s.call("view_open", json!({"prefix": out})).unwrap();

@@ -7,9 +7,9 @@
 //! the model. Every loaded cell is binned, QC-failed ones too: they are in
 //! the fit, and so in its δ.
 
-use super::samples::Side;
-use super::two_track::modality_of;
 use crate::common::*;
+use crate::paired_samples::modality_of;
+use crate::paired_samples::Side;
 use data_beans::alg::random_projection::RandProjOps;
 use data_beans::bipartite_graph_embedding_input::BipartiteEmbeddingCells;
 use genomic_data::covariate::{

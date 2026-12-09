@@ -1,11 +1,14 @@
 //! `chickpea mcp`: chickpea as a Model Context Protocol server. Its tools
-//! list peak-to-gene's flags, run it as a child `chickpea` (a background
+//! list embed-peak-to-gene's flags, run it as a child `chickpea` (a background
 //! job unless asked otherwise, since a run takes minutes to hours) in the
 //! project's records, and read the links a run wrote.
 
-use crate::p2g::steps::{self, not_over, takes_path, Step, P2G, REGROUP};
-use crate::p2g::workflow::{read_links, table, LinkColumns, LINKS};
-use crate::p2g::{PeakToGeneArgs, RegroupArgs};
+use crate::embed_peak_to_gene::link_tables::{
+    prefix_of, read_links, table, trained_run, LinkColumns, LINKS,
+};
+use crate::embed_peak_to_gene::{EmbedPeakToGeneArgs, RegroupArgs};
+use crate::run_record::tidy;
+use crate::steps::{self, not_over, takes_path, Step, EMBED_P2G, REGROUP};
 use anyhow::Context;
 use legume_mcp::cli::{check, describe, find, settable, to_argv};
 use legume_mcp::{command_line, parse_args, shown_path, Call, Content, Handler, ToolSpec};
@@ -51,8 +54,8 @@ pub const SERVER: &str = "chickpea";
 /// which order to call them.
 pub const INSTRUCTIONS: &str = "\
 Use chickpea's MCP tools to link ATAC peaks to RNA genes in paired single-cell \
-RNA + ATAC data. `p2g_flags` lists peak-to-gene's flags (help, default, \
-choices). `p2g_run` runs it on each sample's RNA and ATAC counts for the \
+RNA + ATAC data. `embed_p2g_flags` lists embed-peak-to-gene's flags (help, default, \
+choices). `embed_p2g_run` runs it on each sample's RNA and ATAC counts for the \
 same barcodes (rna and atac, one file each per sample; or data, the files in \
 any order, paired by name, a file of genes and peaks together a sample by \
 itself), with gene positions from gene_coords (a gene, chr, tss TSV) or \
@@ -60,16 +63,16 @@ gff_file: checked as chickpea parses it, in the background (follow its job \
 with `job_status` / `job_wait`), and never over a run. A background run \
 goes on `chickpea run`'s screen in a session of its own: tell the user the \
 `chickpea attach` command its status names, which shows it. When it is done, \
-`p2g_links` reads the run's links (gene, peak, distance, abc, gate, corr, \
+`embed_p2g_links` reads the run's links (gene, peak, distance, abc, gate, corr, \
 score), the best first, for all genes or the ones named. Per-group links come \
-from chickpea's own Leiden clusters, or from cell types: give p2g_run `groups` \
+from chickpea's own Leiden clusters, or from cell types: give embed_p2g_run `groups` \
 (a lupin round's manifest, its argmax table, or a cell, group table), or redo \
-a finished run's groups in minutes with `p2g_regroup`. To look at a run as \
+a finished run's groups in minutes with `embed_p2g_regroup`. To look at a run as \
 `chickpea view` does: `view_open` it, then `view_genome` ranks its genes by \
 their links and `view_locus` shows one gene's cis peaks; `view_export` writes \
 either as PDF or PNG.";
 
-/// The run's own arguments, by clap id, which is also how `p2g_run` names
+/// The run's own arguments, by clap id, which is also how `embed_p2g_run` names
 /// them: given by name, never as flags.
 const OWN: [&str; 8] = [
     "data",
@@ -82,7 +85,7 @@ const OWN: [&str; 8] = [
     "out",
 ];
 
-/// The tools, and peak-to-gene's command line to read the flags from and
+/// The tools, and embed-peak-to-gene's command line to read the flags from and
 /// check a run against.
 pub struct Server {
     cli: clap::Command,
@@ -93,7 +96,7 @@ pub struct Server {
 impl Default for Server {
     fn default() -> Self {
         Server {
-            cli: (P2G.build)("chickpea peak-to-gene"),
+            cli: (EMBED_P2G.build)("chickpea embed-peak-to-gene"),
             regroup: (REGROUP.build)("chickpea regroup"),
             viewer: Default::default(),
         }
@@ -183,10 +186,10 @@ impl Handler for Server {
             return self.viewer.call(name, args, cx);
         }
         let reply = match name {
-            "p2g_flags" => self.flags(),
-            "p2g_run" => self.run(parse_args(args)?, cx)?,
-            "p2g_regroup" => self.regroup(parse_args(args)?, cx)?,
-            "p2g_links" => links(parse_args(args)?)?,
+            "embed_p2g_flags" => self.flags(),
+            "embed_p2g_run" => self.run(parse_args(args)?, cx)?,
+            "embed_p2g_regroup" => self.regroup(parse_args(args)?, cx)?,
+            "embed_p2g_links" => links(parse_args(args)?)?,
             _ => unreachable!("the server answers unknown tools itself"),
         };
         Ok(vec![Content::Json(reply)])
@@ -208,7 +211,12 @@ impl Server {
         // named there) is refused as misplaced; the files the line reads
         // are checked once it is whole, in `checked_outputs`.
         let flags = absolute_flags(&self.cli, &a.flags, &OWN);
-        let flags = to_argv(&self.cli, &flags, &OWN.map(|id| (id, id)), "p2g_flags")?;
+        let flags = to_argv(
+            &self.cli,
+            &flags,
+            &OWN.map(|id| (id, id)),
+            "embed_p2g_flags",
+        )?;
         let positions = match (&a.gene_coords, &a.gff_file) {
             (Some(tsv), None) => ("--gene-coords", tsv),
             (None, Some(gff)) => ("--gff-file", gff),
@@ -227,18 +235,23 @@ impl Server {
         {
             push_paths(&mut argv, flag, std::slice::from_ref(path));
         }
-        let out = out_prefix(cx, a.out.as_deref(), "p2g", PeakToGeneArgs::outputs_of)?;
+        let out = out_prefix(
+            cx,
+            a.out.as_deref(),
+            "embed_p2g",
+            EmbedPeakToGeneArgs::outputs_of,
+        )?;
         argv.extend(["--out".into(), out.clone()]);
         argv.extend(flags);
-        let made = checked_outputs(&P2G, &self.cli, &argv, "give another out or path")?;
+        let made = checked_outputs(&EMBED_P2G, &self.cli, &argv, "give another out or path")?;
 
         let files: Vec<&str> = [&a.data, &a.rna, &a.atac]
             .into_iter()
             .flatten()
             .flat_map(|p| p.0.iter().map(String::as_str))
             .collect();
-        let summary = format!("peak-to-gene links of {}", files.join(", "));
-        let command = [String::from("peak-to-gene")]
+        let summary = format!("{} links of {}", EMBED_P2G.name, files.join(", "));
+        let command = [String::from(EMBED_P2G.name)]
             .into_iter()
             .chain(argv)
             .collect::<Vec<_>>();
@@ -247,8 +260,8 @@ impl Server {
 
     fn regroup(&self, a: RegroupCall, cx: &Call) -> anyhow::Result<Value> {
         let mut argv: Vec<String> = Vec::new();
-        let run = crate::p2g::workflow::prefix_of(&shown_path(Path::new(&a.run)));
-        crate::p2g::workflow::trained_run(&run)?;
+        let run = prefix_of(&shown_path(Path::new(&a.run)));
+        trained_run(&run)?;
         argv.extend(["--run".into(), run.clone()]);
         if !a.atac.0.is_empty() {
             push_paths(&mut argv, "--atac", &a.atac.0);
@@ -259,7 +272,7 @@ impl Server {
         argv.extend(["--out".into(), out.clone()]);
         let made = checked_outputs(&REGROUP, &self.regroup, &argv, "give another out")?;
         let summary = format!("{run}'s links regrouped by {}", a.groups);
-        let command = [String::from("regroup")]
+        let command = [String::from(REGROUP.name)]
             .into_iter()
             .chain(argv)
             .collect::<Vec<_>>();
@@ -296,9 +309,9 @@ fn launch(
         (job, session) = background(cx, out, command, cmd, made, summary)?;
         let note = match &session {
             Some(s) => format!(
-                "it runs on chickpea run's screen in session {s} (`chickpea attach {s}` shows it to the user) and goes on if this server ends; job_wait (id {job}) or job_status until it ends, then p2g_links {out} or view_open {out}"
+                "it runs on chickpea run's screen in session {s} (`chickpea attach {s}` shows it to the user) and goes on if this server ends; job_wait (id {job}) or job_status until it ends, then embed_p2g_links {out} or view_open {out}"
             ),
-            None => format!("job_wait (id {job}) or job_status until it ends, then p2g_links {out}"),
+            None => format!("job_wait (id {job}) or job_status until it ends, then embed_p2g_links {out}"),
         };
         ("writes", Some(job), note)
     } else {
@@ -306,7 +319,7 @@ fn launch(
         (
             "written",
             None,
-            format!("p2g_links {out} or view_open {out} to read it"),
+            format!("embed_p2g_links {out} or view_open {out} to read it"),
         )
     };
     let mut reply = json!({
@@ -415,9 +428,9 @@ pub fn best_first(scores: &[f64], rows: &mut Vec<usize>, top: usize) {
 /// A run's links, the best first: all genes', or those of `genes`.
 fn links(a: LinksArgs) -> anyhow::Result<Value> {
     // A regrouped run's links are those of the run it regrouped.
-    let prefix = crate::p2g::workflow::prefix_of(&shown_path(Path::new(&a.out)));
-    let file = table(&crate::p2g::workflow::trained_run(&prefix)?, LINKS);
-    let file = shown_path(&crate::p2g::workflow::tidy(Path::new(&file)));
+    let prefix = prefix_of(&shown_path(Path::new(&a.out)));
+    let file = table(&trained_run(&prefix)?, LINKS);
+    let file = shown_path(&tidy(Path::new(&file)));
     let LinkColumns {
         gene,
         peak,
@@ -557,19 +570,19 @@ fn specs() -> Vec<ToolSpec> {
     let path = |what: &str| json!({ "type": "string", "description": what });
     vec![
         ToolSpec::new(
-            "p2g_flags",
-            "peak-to-gene's flags, read from chickpea's command line: name, help, default, \
-             choices, and whether it is a switch. The inputs and out are p2g_run's own arguments.",
+            "embed_p2g_flags",
+            "embed-peak-to-gene's flags, read from chickpea's command line: name, help, default, \
+             choices, and whether it is a switch. The inputs and out are embed_p2g_run's own arguments.",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         ),
         ToolSpec::new(
-            "p2g_run",
-            "Link cis peaks to genes: chickpea peak-to-gene on paired RNA and ATAC counts, \
+            "embed_p2g_run",
+            "Link cis peaks to genes: chickpea embed-peak-to-gene on paired RNA and ATAC counts, \
              checked as chickpea parses it, then run as a child chickpea and kept in the \
              project's records. A run takes minutes to hours, so it runs as a background job: \
              the call returns the job at once, to follow with job_status / job_wait / job_cancel \
              (background: false waits for it, for a small data set). A run is never written \
-             over. When it ends, p2g_links reads its links.",
+             over. When it ends, embed_p2g_links reads its links.",
             json!({
                 "type": "object",
                 "properties": {
@@ -580,8 +593,8 @@ fn specs() -> Vec<ToolSpec> {
                     "gff_file": path("GFF/GTF annotation for gene TSS (this or gene_coords)"),
                     "batch": path("Batch labels, one per cell [default: each sample a batch]"),
                     "groups": path("Cell groups for the per-group tables, in place of the Leiden clusters: a lupin round's manifest (.json), its argmax table, or a cell, group table; unassigned cells are in no group"),
-                    "out": path("Output prefix: {out}.links.parquet and the rest [default: results/<today>/p2g]"),
-                    "flags": {"type": "object", "description": "peak-to-gene's flags by name, as p2g_flags lists them (a switch takes true or false; null leaves a flag at its default): {\"cis-window\": 250000}"},
+                    "out": path("Output prefix: {out}.links.parquet and the rest [default: results/<today>/embed_p2g]"),
+                    "flags": {"type": "object", "description": "embed-peak-to-gene's flags by name, as embed_p2g_flags lists them (a switch takes true or false; null leaves a flag at its default): {\"cis-window\": 250000}"},
                     "background": {"type": "boolean", "description": "Run as a background job and return at once [default: true]; false waits for the run"},
                 },
                 "required": [],
@@ -589,19 +602,19 @@ fn specs() -> Vec<ToolSpec> {
             }),
         ),
         ToolSpec::new(
-            "p2g_regroup",
+            "embed_p2g_regroup",
             "Redo a finished run's per-group tables for other cell groups (a lupin round's \
              cell types, say) without training it again: a group's link shares need only the \
              trained gates and the peaks' accessibility in its cells. Writes {out}.groups, \
              cell_clusters, peak_rates and links_by_cluster, and {out}.regroup.json naming the run \
-             whose links it uses, so out opens as a run of its own (view_open, p2g_links). \
+             whose links it uses, so out opens as a run of its own (view_open, embed_p2g_links). \
              It reads each sample's ATAC counts once, from the files the run's record names: \
              minutes; waits unless background.",
             json!({
                 "type": "object",
                 "properties": {
                     "run": path("The finished run's out prefix, or one of its tables"),
-                    "atac": paths("ATAC peak counts in place of the files the run's record ({run}.run.json, or a regrouped run's {run}.regroup.json) names, for a sample whose file has moved: each stands in for the sample its file name names (a list, or a path). A run without a record needs every sample's, in peak-to-gene's order"),
+                    "atac": paths("ATAC peak counts in place of the files the run's record ({run}.run.json, or a regrouped run's {run}.regroup.json) names, for a sample whose file has moved: each stands in for the sample its file name names (a list, or a path). A run without a record needs every sample's, in embed-peak-to-gene's order"),
                     "groups": path("The new groups: a lupin round's manifest (.json, read for annotate.argmax), its argmax table, or a cell, group table"),
                     "out": path("Output prefix for the regrouped run [default: results/<today>/regroup.{groups' name}]"),
                     "background": {"type": "boolean", "description": "Run as a background job and return at once [default: false]"},
@@ -611,8 +624,8 @@ fn specs() -> Vec<ToolSpec> {
             }),
         ),
         ToolSpec::new(
-            "p2g_links",
-            "A finished run's peak-to-gene links, highest score first: gene, peak, distance \
+            "embed_p2g_links",
+            "A finished run's embed-peak-to-gene links, highest score first: gene, peak, distance \
              (bp, peak midpoint to TSS), abc (contact prior share), gate (the gene's share of \
              the pair), corr (the correlation across pseudobulks of the gene's score and its peak's \
              ATAC module's, so peaks of one module share it) and score (gate × corr). With genes, \

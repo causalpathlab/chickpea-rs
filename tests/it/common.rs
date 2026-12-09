@@ -1,9 +1,9 @@
 //! Shared planted multiome fixture: two cell programs over genes with two
 //! peaks each, written as tiny RNA and ATAC zarrs.
 
-use chickpea::p2g::cis::AbcKernel;
-use chickpea::p2g::samples::Sample;
-use chickpea::p2g::two_track::{TwoTrackConfig, TwoTrackInput};
+use chickpea::cis_candidates::AbcKernel;
+use chickpea::embed_peak_to_gene::joint_embedding::{JointEmbeddingConfig, JointEmbeddingInput};
+use chickpea::paired_samples::Sample;
 use data_beans::sparse_io::{create_sparse_from_triplets, SparseIoBackend};
 use genomic_data::coordinates::GeneTss;
 use rand::rngs::StdRng;
@@ -24,8 +24,8 @@ pub const SMALL: [(&str, &str); 9] = [
 ];
 
 /// An embedding small enough for the fixture, as [`SMALL`] spells it.
-pub fn small_config() -> TwoTrackConfig {
-    TwoTrackConfig {
+pub fn small_config() -> JointEmbeddingConfig {
+    JointEmbeddingConfig {
         embedding_dim: 8,
         epochs: 60,
         num_levels: 2,
@@ -36,11 +36,11 @@ pub fn small_config() -> TwoTrackConfig {
         phase1_cells_per_pb: 4,
         // 24 genes < 30 ≤ 48 peaks → ATAC module-only, RNA keeps residuals.
         module_only_min_rows: 30,
-        ..TwoTrackConfig::default()
+        ..JointEmbeddingConfig::default()
     }
 }
 
-/// What a [`TwoTrackInput`] on the fixture borrows: one sample, the genes'
+/// What a [`JointEmbeddingInput`] on the fixture borrows: one sample, the genes'
 /// positions, [`kernel`], and the output prefix `{dir}/run`.
 pub struct Fixture {
     samples: Vec<Sample>,
@@ -59,7 +59,7 @@ impl Fixture {
         (rna, atac): (String, String),
         genes: Vec<Option<GeneTss>>,
     ) -> Self {
-        use chickpea::p2g::samples::{pair, same_rows, Side};
+        use chickpea::paired_samples::{pair, same_rows, Side};
         let samples = pair(&[rna.into()], &[atac.into()]).unwrap();
         let rows = [Side::Rna, Side::Atac].map(|side| same_rows(&samples, side).unwrap());
         Self {
@@ -71,8 +71,8 @@ impl Fixture {
         }
     }
 
-    pub fn input(&self) -> TwoTrackInput<'_> {
-        TwoTrackInput {
+    pub fn input(&self) -> JointEmbeddingInput<'_> {
+        JointEmbeddingInput {
             samples: &self.samples,
             genes: &self.rows[0],
             peaks: &self.rows[1],
@@ -106,15 +106,15 @@ pub fn assert_ok(st: &std::process::Output) {
     );
 }
 
-/// `chickpea peak-to-gene` on the fixture written to `dir`, with [`SMALL`],
+/// `chickpea embed-peak-to-gene` on the fixture written to `dir`, with [`SMALL`],
 /// a window that reaches each gene's own peaks only, then `extra`; the out
 /// prefix.
-pub fn run_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
+pub fn run_embed_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
     let (rna, atac) = write_fixture(dir);
     let genes = write_gene_coords(dir);
     let out = dir.join("run").to_string_lossy().into_owned();
     let st = chickpea()
-        .args(["peak-to-gene", "--rna", &rna, "--atac", &atac])
+        .args(["embed-peak-to-gene", "--rna", &rna, "--atac", &atac])
         .args(["--gene-coords", &genes, "--cis-window", "10000", "-o", &out])
         .args(small())
         .args(extra)

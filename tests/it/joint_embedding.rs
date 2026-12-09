@@ -5,7 +5,7 @@ use crate::common::{
     gene_positions, index, program_of, small_config, write_fixture, Fixture, N_CELLS, N_GENES,
     PEAKS_PER_GENE,
 };
-use chickpea::p2g::two_track::embed_two_track;
+use chickpea::embed_peak_to_gene::joint_embedding::embed_joint;
 use nalgebra::DMatrix;
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -22,7 +22,7 @@ fn row(m: &DMatrix<f32>, r: usize) -> Vec<f32> {
 fn programs_separate_on_the_multiome_axis() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(dir.path(), write_fixture(dir.path()), gene_positions());
-    let out = embed_two_track(&fixture.input(), &small_config()).unwrap();
+    let out = embed_joint(&fixture.input(), &small_config()).unwrap();
 
     assert_eq!(out.genes.len(), N_GENES);
     assert_eq!(out.rna_rows.nrows(), N_GENES);

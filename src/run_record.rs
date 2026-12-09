@@ -1,4 +1,4 @@
-//! `{out}.run.json`: what a peak-to-gene run read, so later steps find it
+//! `{out}.run.json`: what a run read, so later steps find it
 //! without being told again. Each sample's name and files (relative to the
 //! record's folder, and in full for when the folder has moved without
 //! them), the groups and the flags.
@@ -12,13 +12,43 @@
 //! record: a record copied into another tree must not quietly read that
 //! tree's data while its own is still there.
 
-use crate::p2g::samples::{words, Sample};
-use crate::p2g::workflow::{regroup_record, tidy};
+use crate::paired_samples::{words, Sample};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// What peak-to-gene writes beside its tables.
+/// What a run writes beside its tables.
 pub const RUN_JSON: &str = "run.json";
+
+/// What `chickpea regroup` writes beside its tables: the run it regrouped
+/// (whose `links`, `peaks`, `genes` and `gene_embedding` it uses), and the
+/// groups and ATAC counts it read.
+pub const REGROUP_JSON: &str = "regroup.json";
+
+/// Where `prefix`'s regroup record is.
+#[must_use]
+pub fn regroup_record(prefix: &str) -> String {
+    format!("{prefix}.{REGROUP_JSON}")
+}
+
+/// `path` with its `.` and `..` worked out by name, not by the file system
+/// (`a/b/../c` is `a/c`).
+#[must_use]
+pub fn tidy(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// Where `prefix`'s run record is.
 #[must_use]
@@ -261,6 +291,14 @@ pub fn ensure_atac(samples: &[Sample]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tidy_works_out_dots_by_name() {
+        let t = |p: &str| tidy(std::path::Path::new(p)).to_string_lossy().into_owned();
+        assert_eq!(t("results/d/../../out/embed_p2g"), "out/embed_p2g");
+        assert_eq!(t("../x/./y"), "../x/y");
+        assert_eq!(t("/a/b/../c"), "/a/c");
+    }
 
     fn sample(name: Option<&str>, rna: &str, atac: &str) -> Sample {
         Sample {
