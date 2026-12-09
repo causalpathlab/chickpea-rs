@@ -1,0 +1,219 @@
+use super::*;
+use crate::peak_to_gene::propensity_logistic::sigmoid;
+use crate::peak_to_gene::test_data::{normal, rng};
+use rand::RngExt;
+
+/// A simulated gene: `p` peaks in blocks of `block` correlated peaks (one
+/// latent factor per block), each open with a probability that also depends
+/// on the confounder `W0`, which acts on expression directly too.
+struct Sim {
+    y: Vec<f64>,
+    d: DMatrix<f64>,
+    w: DMatrix<f64>,
+    causal: Vec<usize>,
+}
+
+/// `counts`: accessibility 0..=3 (three draws), else binary.
+fn simulate(
+    n: usize,
+    p: usize,
+    block: usize,
+    beta: &[(usize, f64)],
+    counts: bool,
+    seed: u64,
+) -> Sim {
+    let mut r = rng(seed);
+    let w = DMatrix::from_fn(n, 2, |_, _| normal(&mut r));
+    let u = DMatrix::from_fn(n, p.div_ceil(block), |_, _| normal(&mut r));
+    let loading: Vec<f64> = (0..p).map(|_| 0.8 + 0.8 * r.random::<f64>()).collect();
+    let draws = if counts { 3 } else { 1 };
+    let d = DMatrix::from_fn(n, p, |i, j| {
+        let t = loading[j] * u[(i, j / block)] + 0.8 * w[(i, 0)] - 0.3;
+        (0..draws)
+            .filter(|_| r.random::<f64>() < sigmoid(t))
+            .count() as f64
+    });
+    let y = (0..n)
+        .map(|i| {
+            let causal: f64 = beta
+                .iter()
+                .map(|&(j, b)| b * f64::from(d[(i, j)] >= 1.0))
+                .sum();
+            causal + 0.8 * w[(i, 0)] + 0.4 * w[(i, 1)] + normal(&mut r)
+        })
+        .collect();
+    Sim {
+        y,
+        d,
+        w,
+        causal: beta.iter().map(|&(j, _)| j).collect(),
+    }
+}
+
+/// Fine-map `y` on `d`, with 5 random folds of `w`.
+fn run(
+    y: &[f64],
+    d: &DMatrix<f64>,
+    w: &DMatrix<f64>,
+    break_points: &[Vec<f64>],
+    params: &FineMapParams,
+) -> Result<FineMap> {
+    let confounders = Confounders::random_folds(w, 5, 42)?;
+    let input = GeneInput { y, d, break_points };
+    fine_map_gene(&input, &confounders, params)
+}
+
+/// The simulated gene with one break point per peak at 1.
+fn fine_map(sim: &Sim, params: &FineMapParams) -> FineMap {
+    let bp = vec![vec![1.0]; sim.d.ncols()];
+    run(&sim.y, &sim.d, &sim.w, &bp, params).unwrap()
+}
+
+#[test]
+fn recovers_causal_peaks_among_correlated_ones_under_confounding() {
+    let effects = [(3, 0.5), (14, -0.5), (25, 0.4)];
+    let sim = simulate(3000, 30, 10, &effects, false, 12);
+    let fm = fine_map(&sim, &FineMapParams::default());
+    for &j in &sim.causal {
+        assert!(fm.pip[j] > 0.9, "causal peak {j}: PIP {}", fm.pip[j]);
+    }
+    let max_null = (0..30)
+        .filter(|j| !sim.causal.contains(j))
+        .map(|j| fm.pip[j])
+        .fold(0.0, f64::max);
+    assert!(max_null < 0.2, "max null PIP {max_null}");
+    // the reported round is adjusted for every effect: the causal effects
+    // within 4 se
+    let last = fm.last();
+    for (j, b) in effects {
+        let (t, se) = (last.theta[j], last.se[j]);
+        assert!((t - b).abs() < 4.0 * se, "peak {j}: {t} vs {b}");
+    }
+}
+
+#[test]
+fn without_the_confounder_null_peaks_are_selected() {
+    // the same gene with W left out: W0 opens every peak and raises
+    // expression, so peaks that only track W0 look causal
+    let sim = simulate(3000, 30, 10, &[(3, 0.5)], false, 13);
+    let with = fine_map(&sim, &FineMapParams::default());
+    let no_w = Sim {
+        w: DMatrix::zeros(3000, 0),
+        ..sim
+    };
+    let without = fine_map(&no_w, &FineMapParams::default());
+    let nulls = |fm: &FineMap| (0..30).filter(|&j| j != 3 && fm.pip[j] > 0.5).count();
+    assert_eq!(nulls(&with), 0);
+    assert!(nulls(&without) > 0, "no null peak selected without W");
+}
+
+#[test]
+fn a_gene_driven_by_its_confounders_alone_selects_nothing() {
+    let sim = simulate(2000, 20, 10, &[], false, 14);
+    let fm = fine_map(&sim, &FineMapParams::default());
+    assert!(fm.credible_sets.is_empty(), "{:?}", fm.credible_sets);
+    assert_eq!(fm.history.len(), 1);
+    assert!(fm.pip.iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn break_points_of_counts_find_the_peak() {
+    let sim = simulate(3000, 20, 10, &[(4, 0.5)], true, 15);
+    let bp = vec![vec![1.0, 2.0, 3.0]; 20];
+    let fm = run(&sim.y, &sim.d, &sim.w, &bp, &FineMapParams::default()).unwrap();
+    assert!(fm.pip[4] > 0.9, "PIP {}", fm.pip[4]);
+    // the effect acts at D >= 1: that break point carries the weight
+    let w = &fm.last().break_points[4];
+    assert_eq!(w.len(), 3);
+    assert!(w[0].weight > w[2].weight, "{w:?}");
+}
+
+#[test]
+fn backfitting_keeps_a_correct_selection() {
+    let sim = simulate(3000, 20, 10, &[(2, 0.5), (15, -0.5)], false, 16);
+    let params = FineMapParams {
+        backfit_sweeps: 2,
+        ..FineMapParams::default()
+    };
+    let fm = fine_map(&sim, &params);
+    assert!(fm.backfit_sweeps_run >= 1);
+    let mut lead: Vec<usize> = fm.credible_sets.iter().map(|cs| cs[0]).collect();
+    lead.sort_unstable();
+    assert_eq!(lead, vec![2, 15]);
+}
+
+#[test]
+fn eta_leaves_out_the_peaks_own_term() {
+    // two samples: D = (1, 2) and (0, 0)
+    let d = DMatrix::from_row_slice(2, 2, &[1.0, 2.0, 0.0, 0.0]);
+    let pr = Prediction::new(&d, &[1.0, 1.0], &[0.5, 2.0]);
+    assert_eq!(pr.total, vec![4.5, 0.0]);
+    assert_eq!(pr.without(0, column(&d, 0)), vec![4.0, 0.0]);
+    assert_eq!(pr.vanishes, vec![false, false]);
+    // a negligible or unselected term vanishes
+    let tiny = Prediction::new(&d, &[1.0, 0.0], &[1e-9, 2.0]);
+    assert_eq!(tiny.vanishes, vec![true, true]);
+}
+
+#[test]
+fn an_excluded_peak_gets_no_probability() {
+    let a = softmax_alpha(&[10.0, 1.0, 0.5], &[false, true, true]);
+    assert_eq!(a[0], 0.0);
+    assert!((a.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+    assert_eq!(credible_set(&[0.05, 0.6, 0.3, 0.05], 0.85), vec![1, 2]);
+    let p = pip(&[vec![0.7, 0.3], vec![0.5, 0.5]], 2);
+    assert!((p[0] - (1.0 - 0.3 * 0.5)).abs() < 1e-12);
+}
+
+#[test]
+fn a_rare_break_point_is_dropped() {
+    let n = 200;
+    let mut d = DMatrix::zeros(n, 1);
+    for i in 0..80 {
+        d[(i, 0)] = 1.0;
+    }
+    d[(0, 0)] = 2.0; // one sample at 2: no arm for D >= 2
+    let y: Vec<f64> = (0..n).map(|i| f64::from(i as u32 % 7)).collect();
+    let w = DMatrix::zeros(n, 0);
+    let fm = run(&y, &d, &w, &[vec![1.0, 2.0]], &FineMapParams::default()).unwrap();
+    let cuts = &fm.history[0].break_points[0];
+    assert!(cuts[0].theta.is_finite() && cuts[1].theta.is_nan());
+    assert_eq!(cuts[1].weight, 0.0);
+}
+
+#[test]
+fn bad_inputs_are_errors() {
+    let d = DMatrix::from_element(20, 1, 1.0);
+    let w = DMatrix::zeros(20, 0);
+    let bp = vec![vec![1.0]];
+    let y: Vec<f64> = (0..20).map(f64::from).collect();
+    let default = FineMapParams::default();
+    let err = |r: Result<FineMap>| r.unwrap_err().to_string();
+    assert!(err(run(&[1.0; 20], &d, &w, &bp, &default)).contains("constant"));
+    assert!(err(run(&[1.0; 19], &d, &w, &bp, &default)).contains("samples"));
+    assert!(err(run(&y, &d, &w, &[vec![2.0, 1.0]], &default)).contains("increase"));
+    assert!(err(run(&y, &d, &w, &[], &default)).contains("break points"));
+    let clip0 = FineMapParams {
+        clip: 0.0,
+        ..FineMapParams::default()
+    };
+    assert!(err(run(&y, &d, &w, &bp, &clip0)).contains("clip"));
+    let arm0 = FineMapParams {
+        min_arm: 0,
+        ..FineMapParams::default()
+    };
+    assert!(err(run(&y, &d, &w, &bp, &arm0)).contains("min_arm"));
+}
+
+#[test]
+fn confounders_check_their_folds() {
+    let w = DMatrix::zeros(10, 1);
+    let err = |r: Result<Confounders>| r.err().map(|e| e.to_string()).unwrap();
+    assert!(err(Confounders::new(&w, vec![0; 10], 1)).contains("2 folds"));
+    assert!(err(Confounders::new(&w, vec![0; 9], 2)).contains("labels"));
+    assert!(err(Confounders::new(&w, vec![0; 10], 2)).contains("no samples"));
+    let mut label = vec![0; 10];
+    label[3] = 5;
+    assert!(err(Confounders::new(&w, label, 2)).contains("fold label"));
+    assert!(Confounders::random_folds(&w, 5, 1).is_ok());
+}

@@ -9,6 +9,7 @@ pub mod embed_peak_to_gene;
 pub mod gene_positions;
 pub mod mcp;
 pub mod paired_samples;
+pub mod peak_to_gene;
 #[cfg(feature = "tui")]
 pub mod run;
 pub mod run_record;
