@@ -1,5 +1,5 @@
 use chickpea::common::*;
-use chickpea::{mcp, p2g};
+use chickpea::{embed_peak_to_gene, mcp, steps};
 use colored::Colorize;
 
 const LOGO: &str = include_str!("../logo.txt");
@@ -42,7 +42,7 @@ fn print_logo() {
                   Each gene then attends over its cis peaks, and the shares are the links.\n\
                   \n\
                   Usage:\n\
-                  data-beans-sim multiome -o sim && chickpea peak-to-gene --rna sim.rna.zarr \\\n\
+                  data-beans-sim multiome -o sim && chickpea embed-peak-to-gene --rna sim.rna.zarr \\\n\
                   --atac sim.atac.zarr --gene-coords sim.gene_coords.tsv.gz -o out",
     term_width = 80
 )]
@@ -62,9 +62,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Link cis peaks to genes over a multiome embedding (bge-style)
+    /// Embed genes and peaks together; link cis peaks over the embedding (bge-style)
     #[command(
-        long_about = "Link ATAC peaks to RNA genes.\n\
+        long_about = "Embed RNA genes and ATAC peaks together; link cis peaks over the embedding.\n\
                       \n\
                       RNA genes and ATAC peaks are embedded on one multiome axis\n\
                       (ATAC module-only, like senna bge --multiome). Each gene's\n\
@@ -86,9 +86,9 @@ enum Commands {
                       `chickpea view {out}` looks at them; `chickpea regroup` redoes\n\
                       the groups.",
         after_long_help = ENV_HELP,
-        aliases = p2g::steps::P2G_ALIASES
+        aliases = steps::EMBED_P2G_ALIASES
     )]
-    PeakToGene(Box<p2g::PeakToGeneArgs>),
+    EmbedPeakToGene(Box<embed_peak_to_gene::EmbedPeakToGeneArgs>),
 
     /// A finished run's per-group tables again, for other cell groups
     #[command(
@@ -108,18 +108,18 @@ enum Commands {
                       (chickpea view {out}) without copying them.\n\
                       \n\
                       Example:\n\
-                      \x20 chickpea regroup --run out/p2g --groups lupin/X.L2.json \\\n\
-                      \x20     -o out/p2g.L2",
+                      \x20 chickpea regroup --run out/embed_p2g --groups lupin/X.L2.json \\\n\
+                      \x20     -o out/embed_p2g.L2",
         after_long_help = ENV_HELP
     )]
-    Regroup(p2g::RegroupArgs),
+    Regroup(embed_peak_to_gene::RegroupArgs),
 
     /// Server for agents (Model Context Protocol on stdio)
     #[command(
         long_about = "Serve chickpea's tools to an agent over the Model Context Protocol.\n\
                       \n\
                       stdin and stdout carry the protocol; logs go to stderr. The tools\n\
-                      list peak-to-gene's flags, run it in the background, read the\n\
+                      list embed-peak-to-gene's flags, run it in the background, read the\n\
                       links a run wrote, regroup a run by other cell groups, and look\n\
                       at it as `chickpea view` does, figures included. Outputs, a driver script and a lab notebook are\n\
                       kept under the project (the working directory, or\n\
@@ -149,9 +149,9 @@ enum Commands {
          as chickpea parses it. ctrl+r runs it, with its log and progress on\n\
          screen; a run is never written over an existing one. x stops it.\n\n\
          A step given after `--` runs at once:\n\
-         \x20 chickpea run -- peak-to-gene --rna r.zarr --atac a.zarr \\\n\
-         \x20     --gene-coords g.tsv -o out/p2g\n\
-         This is how `p2g_run` on `chickpea mcp` runs in the background.\n\n\
+         \x20 chickpea run -- embed-peak-to-gene --rna r.zarr --atac a.zarr \\\n\
+         \x20     --gene-coords g.tsv -o out/embed_p2g\n\
+         This is how `embed_p2g_run` on `chickpea mcp` runs in the background.\n\n\
          {}",
         legume_tui::cli::session_help(
             &chickpea::tui::TOOL,
@@ -166,7 +166,7 @@ enum Commands {
     /// Look at a run's links, genome-wide and at a gene's locus
     #[cfg(feature = "tui")]
     #[command(long_about = format!(
-        "Look at a finished peak-to-gene run's links.\n\n\
+        "Look at a finished embed-peak-to-gene run's links.\n\n\
          Genes are ranked by their links, one number each (their best link,\n\
          or how many reach a cutoff), by score, gate, corr or abc, and drawn\n\
          genome-wide at their TSS; a gene's locus shows its cis candidates,\n\
@@ -178,10 +178,10 @@ enum Commands {
          zooms over the figure; a click on a gene goes to it, and a second\n\
          click to its locus.\n\n\
          Examples:\n\
-         \x20 chickpea view out/p2g\n\
-         \x20 chickpea view out/p2g.links.parquet --gene GENE1\n\
-         \x20 chickpea view out/p2g --gene GENE1 --pdf gene1.pdf\n\
-         \x20 chickpea view out/p2g --genome --summary count --text 120\n\n\
+         \x20 chickpea view out/embed_p2g\n\
+         \x20 chickpea view out/embed_p2g.links.parquet --gene GENE1\n\
+         \x20 chickpea view out/embed_p2g --gene GENE1 --pdf gene1.pdf\n\
+         \x20 chickpea view out/embed_p2g --genome --summary count --text 120\n\n\
          {}",
         legume_tui::cli::session_help(
             &chickpea::tui::TOOL,
@@ -240,8 +240,8 @@ fn main() -> anyhow::Result<()> {
     data_beans::aux::logging::init_logger(cli.verbose);
 
     match &cli.commands {
-        Commands::PeakToGene(args) => p2g::run_peak_to_gene(args),
-        Commands::Regroup(args) => p2g::run_regroup(args),
+        Commands::EmbedPeakToGene(args) => embed_peak_to_gene::run_embed_peak_to_gene(args),
+        Commands::Regroup(args) => embed_peak_to_gene::run_regroup(args),
         Commands::Mcp => legume_mcp::serve_in_project(
             legume_mcp::ServerInfo {
                 name: mcp::SERVER.into(),

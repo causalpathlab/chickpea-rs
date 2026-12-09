@@ -6,9 +6,9 @@ impl Run {
     /// Open the run at `path` (its out prefix, or one of its tables).
     pub fn open(path: &str) -> anyhow::Result<Self> {
         let prefix = prefix_of(path);
-        let trained = crate::p2g::workflow::trained_run(&prefix)?;
+        let trained = trained_run(&prefix)?;
         let links = table(&trained, LINKS);
-        let crate::p2g::workflow::LinkColumns {
+        let LinkColumns {
             gene,
             peak,
             distance,
@@ -16,7 +16,7 @@ impl Run {
             gate,
             corr,
             score,
-        } = crate::p2g::workflow::read_links(&links)?;
+        } = read_links(&links)?;
 
         // Genes by name; a run writes each gene's links together, but any
         // order is taken.

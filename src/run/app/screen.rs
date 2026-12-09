@@ -12,7 +12,7 @@ use ratatui::crossterm::event::{Event, KeyEventKind};
 /// Run the screen for `args`.
 pub fn run(args: &crate::run::RunArgs) -> anyhow::Result<()> {
     legume_tui::view::need_terminal(
-        "run the step itself (chickpea peak-to-gene ...), or p2g_run on chickpea mcp",
+        "run the step itself (chickpea embed-peak-to-gene ...), or embed_p2g_run on chickpea mcp",
     )?;
     let (step, argv): (&'static Step, &[String]) = match args.step.split_first() {
         Some((name, rest)) => (crate::run::step(name)?, rest),

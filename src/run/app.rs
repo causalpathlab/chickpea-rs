@@ -5,7 +5,7 @@ use super::data::{self, Data, SIDES};
 use super::pick::{Outcome, Pick, Want};
 use super::worker::Job;
 use super::{checked, Step};
-use crate::p2g::steps::{is_path, not_over};
+use crate::steps::{is_path, not_over};
 use crate::tui::ListHit;
 use legume_tui::browse::shown;
 use legume_tui::form::{given_words, Field, Form, Kind, Many};

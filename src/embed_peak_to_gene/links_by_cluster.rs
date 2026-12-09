@@ -10,14 +10,14 @@
 //! the baseline. Built gene-by-gene so we never materialise a dense
 //! `[pairs × clusters]` matrix (that OOMs on genome-scale cis tables).
 
-use super::cis::CisPairs;
+use crate::cis_candidates::CisPairs;
 use nalgebra::DMatrix;
 
 /// Call `f(pair, cluster, gate_share, abc_share)` for every `(pair, cluster)`
 /// where either share is positive, under the per-pair `gate_w`, the pairs'
 /// ABC weights and the peak × cluster accessibility `lambda`. A gene whose
 /// candidates are all closed in a cluster gets zeros there.
-pub fn for_each_context_share(
+pub fn for_each_cluster_share(
     pairs: &CisPairs,
     gate_w: &[f32],
     lambda: &DMatrix<f32>,

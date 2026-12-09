@@ -8,29 +8,14 @@
 //! pooling each gene's cis peaks, which its profile is aligned to; their
 //! trained shares are the links.
 
-use super::cis::{build_cis_pairs, AbcKernel, CisPairs};
+use crate::cell_covariates;
+use crate::cis_candidates::{build_cis_pairs, peak_blocks, AbcKernel, CisPairs};
 use crate::common::*;
-use crate::p2g::samples::{self, Side};
+use crate::paired_samples::{self, modality_of, Side, ATAC_TAG, RNA_TAG};
 use genomic_data::coordinates::{parse_peak_coordinates, GeneTss};
 use graph_embedding_util as ge;
 use legume_numeric::matrix::traits::ConvertMatOps;
 use rustc_hash::{FxHashMap, FxHashSet};
-
-/// Suffix of the RNA rows on the joint axis.
-pub const RNA_TAG: &str = "rna";
-/// Suffix of the ATAC peak rows on the joint axis.
-pub const ATAC_TAG: &str = "atac";
-
-/// A joint-axis row name split into its base and side (`GENE/rna`,
-/// `chr1:1-2/atac`); `None` for a name with no known modality tag.
-#[must_use]
-pub fn modality_of(name: &str) -> Option<(&str, Side)> {
-    match name.rsplit_once('/')? {
-        (base, RNA_TAG) => Some((base, Side::Rna)),
-        (base, ATAC_TAG) => Some((base, Side::Atac)),
-        _ => None,
-    }
-}
 
 /// ATAC modules are never set aside by size: the background of flat and
 /// near-empty peaks alone (chosen by activity) is flagged, never a link
@@ -45,7 +30,7 @@ const ATAC_MODULE_WINDOW: i64 = 10_000_000;
 
 /// Knobs of the multiome fit. Defaults follow `senna bge --multiome`.
 #[derive(Debug, Clone)]
-pub struct TwoTrackConfig {
+pub struct JointEmbeddingConfig {
     pub embedding_dim: usize,
     pub epochs: usize,
     pub num_levels: usize,
@@ -73,11 +58,11 @@ pub struct TwoTrackConfig {
     pub device: crate::common::ComputeDevice,
     pub device_no: usize,
     /// Per-cell covariates binned as a second axis of batch
-    /// ([`super::covariate`]); none here, `all` from the CLI.
+    /// ([`crate::cell_covariates`]); none here, `all` from the CLI.
     pub covariate: genomic_data::covariate::CovariateArgs,
 }
 
-impl Default for TwoTrackConfig {
+impl Default for JointEmbeddingConfig {
     fn default() -> Self {
         Self {
             embedding_dim: 128,
@@ -101,13 +86,13 @@ impl Default for TwoTrackConfig {
 }
 
 /// Inputs; `gene_positions` is aligned to `genes`.
-pub struct TwoTrackInput<'a> {
+pub struct JointEmbeddingInput<'a> {
     /// Each sample's RNA and ATAC; every RNA file has the same genes, and
     /// every ATAC file the same peaks.
-    pub samples: &'a [crate::p2g::samples::Sample],
-    /// The RNA side's rows ([`samples::same_rows`] of [`Side::Rna`]).
+    pub samples: &'a [paired_samples::Sample],
+    /// The RNA side's rows ([`paired_samples::same_rows`] of [`Side::Rna`]).
     pub genes: &'a [Box<str>],
-    /// The ATAC side's rows ([`samples::same_rows`] of [`Side::Atac`]).
+    /// The ATAC side's rows ([`paired_samples::same_rows`] of [`Side::Atac`]).
     pub peaks: &'a [Box<str>],
     pub batch_file: Option<&'a str>,
     pub gene_positions: &'a [Option<GeneTss>],
@@ -116,7 +101,7 @@ pub struct TwoTrackInput<'a> {
 }
 
 /// Fitted tables.
-pub struct TwoTrackEmbedding {
+pub struct JointEmbedding {
     /// Genes in RNA-file order.
     pub genes: Vec<Box<str>>,
     /// `[genes × H]`, RNA-track composed rows.
@@ -144,10 +129,10 @@ pub struct TwoTrackEmbedding {
     pub align_gap: f32,
 }
 
-pub fn embed_two_track(
-    input: &TwoTrackInput,
-    cfg: &TwoTrackConfig,
-) -> anyhow::Result<TwoTrackEmbedding> {
+pub fn embed_joint(
+    input: &JointEmbeddingInput,
+    cfg: &JointEmbeddingConfig,
+) -> anyhow::Result<JointEmbedding> {
     let (gene_names, peak_names) = (input.genes, input.peaks);
     anyhow::ensure!(
         input.gene_positions.len() == gene_names.len(),
@@ -203,7 +188,7 @@ pub fn embed_two_track(
 
     // A mixed file is read as both sides of its sample: its genes go on
     // the RNA side only, and its peaks on the ATAC side.
-    if input.samples.iter().any(samples::Sample::mixed) {
+    if input.samples.iter().any(paired_samples::Sample::mixed) {
         let genes: FxHashSet<&str> = gene_names.iter().map(AsRef::as_ref).collect();
         let peaks: FxHashSet<&str> = peak_names.iter().map(AsRef::as_ref).collect();
         let keep: Vec<usize> = (0..unified.feature_names.len())
@@ -232,7 +217,7 @@ pub fn embed_two_track(
 
     // Covariate bins join the batches before the pseudobulks read them.
     let covariates =
-        super::covariate::relabel_batches(&mut unified, &cfg.covariate, cfg.proj_dim, cfg.seed)?;
+        cell_covariates::relabel_batches(&mut unified, &cfg.covariate, cfg.proj_dim, cfg.seed)?;
 
     let feature_names = &unified.feature_names;
     let mut rna_feat: FxHashMap<Box<str>, u32> = FxHashMap::default();
@@ -250,7 +235,7 @@ pub fn embed_two_track(
 
     // ATAC modules stay inside one genomic block; RNA rows have none.
     let feature_block = {
-        let blocks = super::cis::peak_blocks(&peaks, ATAC_MODULE_WINDOW);
+        let blocks = peak_blocks(&peaks, ATAC_MODULE_WINDOW);
         let mut per_row = vec![u32::MAX; feature_names.len()];
         for (p, name) in peak_names.iter().enumerate() {
             if let Some(&r) = atac_feat.get(name.as_ref()) {
@@ -395,7 +380,7 @@ pub fn embed_two_track(
         module_of_peak.push(out.module_labels[r]);
     }
 
-    super::covariate::write(
+    cell_covariates::write(
         input.work_prefix,
         covariates.as_ref(),
         &unified.barcodes,
@@ -449,7 +434,7 @@ pub fn embed_two_track(
             (pairs, w, corr)
         }
     };
-    Ok(TwoTrackEmbedding {
+    Ok(JointEmbedding {
         genes: gene_names.to_vec(),
         rna_rows,
         peak_rows,
@@ -469,7 +454,7 @@ pub fn embed_two_track(
 /// Warn when the module-only rule of `cfg` does not fall as the flags
 /// read: ATAC under the threshold keeps a row per peak (`--peak-modules`
 /// unused), and RNA at the threshold goes module-only too.
-fn warn_module_only(cfg: &TwoTrackConfig, n_genes: usize, n_peaks: usize) {
+fn warn_module_only(cfg: &JointEmbeddingConfig, n_genes: usize, n_peaks: usize) {
     let min = cfg.module_only_min_rows;
     if min == 0 {
         return;

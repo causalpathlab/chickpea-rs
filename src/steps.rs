@@ -4,8 +4,8 @@
 //! screen, `chickpea mcp`'s tools, and the steps themselves): the files it
 //! reads are there, and it writes over no run.
 
-use crate::p2g::workflow::{is_run, prefix_of};
-use crate::p2g::{PeakToGeneArgs, RegroupArgs};
+use crate::embed_peak_to_gene::link_tables::{is_run, prefix_of};
+use crate::embed_peak_to_gene::{EmbedPeakToGeneArgs, RegroupArgs};
 use clap::{Arg, ArgMatches, Args, Command, FromArgMatches, ValueHint};
 use legume_mcp::cli::settable;
 use std::path::{Path, PathBuf};
@@ -37,16 +37,16 @@ impl Step {
     }
 }
 
-/// peak-to-gene's other names on the command line.
-pub const P2G_ALIASES: [&str; 2] = ["p2g", "peak2gene"];
+/// embed-peak-to-gene's other names on the command line.
+pub const EMBED_P2G_ALIASES: [&str; 1] = ["embed-p2g"];
 
-/// peak-to-gene.
-pub const P2G: Step = Step {
-    name: "peak-to-gene",
-    aliases: &P2G_ALIASES,
-    about: "Link cis peaks to genes over a multiome embedding",
-    build: built::<PeakToGeneArgs>,
-    outputs: p2g_outputs,
+/// embed-peak-to-gene.
+pub const EMBED_P2G: Step = Step {
+    name: "embed-peak-to-gene",
+    aliases: &EMBED_P2G_ALIASES,
+    about: "Embed genes and peaks together; link cis peaks over the embedding",
+    build: built::<EmbedPeakToGeneArgs>,
+    outputs: embed_p2g_outputs,
     inputs: &["gene-coords", "gff-file", "batch", "groups", "out"],
     data: true,
 };
@@ -63,7 +63,7 @@ pub const REGROUP: Step = Step {
 };
 
 /// The steps, in the order `chickpea run` offers them.
-pub const STEPS: &[Step] = &[P2G, REGROUP];
+pub const STEPS: &[Step] = &[EMBED_P2G, REGROUP];
 
 /// The step named `name` (a subcommand or one of its aliases).
 pub fn step(name: &str) -> anyhow::Result<&'static Step> {
@@ -84,10 +84,10 @@ pub fn built<A: Args>(name: &'static str) -> Command {
     cmd
 }
 
-/// The files a peak-to-gene line, parsed as `m`, writes: checked as
+/// The files an embed-peak-to-gene line, parsed as `m`, writes: checked as
 /// before a run, its `--rna` and `--atac` paired.
-pub fn p2g_outputs(m: &ArgMatches) -> anyhow::Result<Vec<PathBuf>> {
-    let args = PeakToGeneArgs::from_arg_matches(m)?;
+pub fn embed_p2g_outputs(m: &ArgMatches) -> anyhow::Result<Vec<PathBuf>> {
+    let args = EmbedPeakToGeneArgs::from_arg_matches(m)?;
     args.check_pairs()?;
     Ok(args.outputs())
 }
@@ -179,13 +179,14 @@ mod tests {
 
     #[test]
     fn a_step_is_found_by_its_alias() {
-        assert_eq!(step("p2g").unwrap().name, "peak-to-gene");
+        assert_eq!(step("embed-p2g").unwrap().name, "embed-peak-to-gene");
+        assert!(step("p2g").is_err() && step("peak-to-gene").is_err());
         assert!(step("nope").is_err());
     }
 
     #[test]
     fn the_count_files_take_paths() {
-        let cmd = P2G.command();
+        let cmd = EMBED_P2G.command();
         for long in ["data", "rna", "atac", "gene-coords", "covariate-genes"] {
             let a = cmd.get_arguments().find(|a| a.get_long() == Some(long));
             assert!(a.is_some_and(takes_path), "--{long}");

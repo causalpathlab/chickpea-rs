@@ -488,7 +488,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec::new(
             "view_open",
-            "Open a finished peak-to-gene run to look at, as chickpea view does: its genes, \
+            "Open a finished embed-peak-to-gene run to look at, as chickpea view does: its genes, \
              pairs, placed peaks and genes, and cell groups (Leiden clusters C0, C1, …, or the \
              cell types it was given). The view_* tools then look at it.",
             json!({

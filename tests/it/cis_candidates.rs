@@ -1,6 +1,6 @@
 //! Cis peak-to-gene candidates and the fixed ABC contact weights `W`.
 
-use chickpea::p2g::cis::{build_cis_pairs, AbcKernel};
+use chickpea::cis_candidates::{build_cis_pairs, AbcKernel};
 use genomic_data::coordinates::{GeneTss, PeakCoord};
 
 fn gene(chr: &str, tss: i64) -> Option<GeneTss> {
@@ -44,7 +44,7 @@ fn kernel() -> AbcKernel {
     }
 }
 
-fn peaks_of(pairs: &chickpea::p2g::cis::CisPairs, g: usize) -> Vec<u32> {
+fn peaks_of(pairs: &chickpea::cis_candidates::CisPairs, g: usize) -> Vec<u32> {
     pairs.peak[pairs.gene(g)].to_vec()
 }
 
@@ -159,7 +159,7 @@ fn peaks_fall_in_chromosome_window_blocks() {
         None,
         None,
     ];
-    let b = chickpea::p2g::cis::peak_blocks(&peaks, 1_000_000);
+    let b = chickpea::cis_candidates::peak_blocks(&peaks, 1_000_000);
     assert_eq!(b[0], b[1]);
     assert_ne!(b[0], b[2]);
     assert_ne!(b[0], b[3]);

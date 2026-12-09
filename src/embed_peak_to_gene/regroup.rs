@@ -11,18 +11,18 @@
 //! ATAC files are those the run's record (`{run}.run.json`) names, or for a
 //! regrouped run, those its regroup record names.
 
-use crate::common::*;
-use crate::p2g::cis::CisPairs;
-use crate::p2g::groups::Groups;
-use crate::p2g::record::{
-    ensure_atac, folder, read_samples, recorded, relative_to, run_record, samples_json, with_atac,
-    write_json,
+use super::link_tables::{
+    prefix_of, stream_cluster_rates, table, trained_run, write_cell_tables, write_links_by_cluster,
+    write_peak_rates, Labels, CELL_CLUSTERS, GENE_EMBEDDING, GROUPS, LINKS, LINKS_BY_CLUSTER,
+    PEAKS, PEAK_RATES,
 };
-use crate::p2g::samples::{tags_of, Sample};
-use crate::p2g::workflow::{
-    prefix_of, regroup_record, stream_cluster_rates, table, trained_run, write_cell_tables,
-    write_links_by_cluster, write_peak_rates, Labels, CELL_CLUSTERS, GENE_EMBEDDING, GROUPS, LINKS,
-    LINKS_BY_CLUSTER, PEAKS, PEAK_RATES,
+use crate::cell_groups::Groups;
+use crate::cis_candidates::CisPairs;
+use crate::common::*;
+use crate::paired_samples::{tags_of, Sample};
+use crate::run_record::{
+    ensure_atac, folder, read_samples, recorded, regroup_record, relative_to, run_record,
+    samples_json, with_atac, write_json,
 };
 use legume_numeric::matrix::parquet::read_table_columns;
 use rustc_hash::FxHashMap;
@@ -50,7 +50,7 @@ pub struct RegroupArgs {
                      for a sample whose file has moved: each\n\
                      stands in for the sample whose name its file name has (or whose\n\
                      recorded file has its name). A run without a record needs every\n\
-                     sample's, in the order peak-to-gene was given them."
+                     sample's, in the order embed-peak-to-gene was given them."
     )]
     atac: Vec<Box<str>>,
 
@@ -97,7 +97,7 @@ pub fn run_regroup(args: &RegroupArgs) -> anyhow::Result<()> {
         from != *args.out,
         "--out is the run itself: give the regrouped run an out of its own"
     );
-    crate::p2g::steps::not_over(&args.outputs(), "give another --out")?;
+    crate::steps::not_over(&args.outputs(), "give another --out")?;
     let groups = Groups::read(&args.groups)?;
     mkdir_parent(&args.out)?;
 
@@ -155,7 +155,7 @@ fn atac_of(
             anyhow::ensure!(
                 !given.is_empty(),
                 "{} does not exist (a run from before records): give each sample's ATAC \
-                 with --atac, in the order peak-to-gene was given them",
+                 with --atac, in the order embed-peak-to-gene was given them",
                 run_record(trained)
             );
             // The samples by their tags alone, their files all given.
@@ -272,7 +272,7 @@ fn by_name(
         Some(Some(i)) => Ok(*i),
         Some(None) => Err(anyhow::anyhow!(
             "{links}: two of the run's {what}s are named {name}, and this run's links \
-             predate gene_idx: run peak-to-gene again to regroup it"
+             predate gene_idx: run embed-peak-to-gene again to regroup it"
         )),
         None => Err(anyhow::anyhow!(
             "{links}: {what} {name} is not one of the run's"

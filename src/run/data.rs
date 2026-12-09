@@ -1,16 +1,16 @@
 //! The data pane: a step's count files, one row per sample (its RNA and its
-//! ATAC, for peak-to-gene), set apart from the other flags as senna's data
+//! ATAC, for embed-peak-to-gene), set apart from the other flags as senna's data
 //! screen is; a step without count files (regroup) has none. Files are
 //! added from the browser, several at once: each is told RNA or ATAC by
 //! its name (or, failing that, by whether its rows are peaks) and paired by
 //! the words of the names.
 
-use crate::p2g::samples::{self, Holds};
+use crate::paired_samples::{self, Holds};
 use legume_tui::browse::shown;
 use legume_tui::form::{emit, Many};
 use std::path::{Path, PathBuf};
 
-pub use crate::p2g::samples::Side;
+pub use crate::paired_samples::Side;
 
 impl Side {
     /// Its flag, without `--`.
@@ -129,7 +129,7 @@ impl Data {
                 .map(|p| p.to_string_lossy().into())
                 .collect()
         };
-        samples::pair(&list(Side::Rna), &list(Side::Atac)).map_or(none, |ss| {
+        paired_samples::pair(&list(Side::Rna), &list(Side::Atac)).map_or(none, |ss| {
             ss.into_iter().map(|s| s.name.map(String::from)).collect()
         })
     }
@@ -201,14 +201,14 @@ impl Data {
                     continue;
                 };
                 let pool = names(&pools[k]);
-                let mate = samples::pair_by_name(&[o.to_string_lossy()], &pool);
+                let mate = paired_samples::pair_by_name(&[o.to_string_lossy()], &pool);
                 if let Some(j) = mate.first().and_then(|&(_, j)| j) {
                     p.0[k] = Some(pools[k].remove(j));
                 }
             }
         }
         let [rna, atac] = pools;
-        let pairs = samples::pair_by_name(&names(&rna), &names(&atac));
+        let pairs = paired_samples::pair_by_name(&names(&rna), &names(&atac));
         self.pairs.extend(
             pairs
                 .into_iter()
@@ -254,7 +254,7 @@ pub fn told_as_run(files: Vec<PathBuf>) -> Told {
         .into_iter()
         .map(|f| {
             let p = f.to_string_lossy();
-            let h = samples::holds(&p).map_err(|e| format!("{p}: {e:#}"));
+            let h = paired_samples::holds(&p).map_err(|e| format!("{p}: {e:#}"));
             (f, h)
         })
         .collect()
@@ -266,15 +266,15 @@ pub fn told_as_run(files: Vec<PathBuf>) -> Told {
 pub fn told_by_name(files: &[PathBuf]) -> bool {
     files
         .iter()
-        .all(|f| samples::holds_by_name(&f.to_string_lossy()).is_some())
+        .all(|f| paired_samples::holds_by_name(&f.to_string_lossy()).is_some())
 }
 
 /// What a file holds: by its name when that says, else by its rows (a
 /// file that cannot be read is taken as RNA, and the run says why).
 fn holds(path: &Path) -> Holds {
     let p = path.to_string_lossy();
-    samples::holds_by_name(&p)
-        .or_else(|| samples::holds(&p).ok())
+    paired_samples::holds_by_name(&p)
+        .or_else(|| paired_samples::holds(&p).ok())
         .unwrap_or(Holds::Rna)
 }
 

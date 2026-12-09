@@ -1,4 +1,4 @@
-# chickpea peak-to-gene: design
+# chickpea embed-peak-to-gene: design
 
 RNA genes and ATAC peaks share one multiome feature axis, fit by the
 `graph-embedding-util` two-phase engine (`senna bge --multiome` recipe). In

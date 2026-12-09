@@ -2,7 +2,7 @@
 //! share get bins of their own, scored on the RNA rows alone.
 
 use crate::common::{gene_positions, small_config, write_fixture_with, Fixture, N_CELLS};
-use chickpea::p2g::two_track::{embed_two_track, TwoTrackConfig};
+use chickpea::embed_peak_to_gene::joint_embedding::{embed_joint, JointEmbeddingConfig};
 use genomic_data::covariate::{files, CovariateArgs, CovariateModel};
 
 /// The 13 mitochondrially encoded protein-coding genes (HGNC group 1974).
@@ -33,12 +33,12 @@ fn try_embed(
     let mut genes = gene_positions();
     genes.extend(MITO.iter().map(|_| None));
     let fixture = Fixture::new(dir, files, genes);
-    let cfg = TwoTrackConfig {
+    let cfg = JointEmbeddingConfig {
         epochs,
         covariate,
         ..small_config()
     };
-    let out = embed_two_track(&fixture.input(), &cfg)?;
+    let out = embed_joint(&fixture.input(), &cfg)?;
     Ok((fixture.work, out.cell_rows.nrows()))
 }
 

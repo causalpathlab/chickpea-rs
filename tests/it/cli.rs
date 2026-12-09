@@ -1,11 +1,13 @@
-//! `chickpea peak-to-gene` as a user runs it.
+//! `chickpea embed-peak-to-gene` as a user runs it.
 
-use crate::common::{self, assert_ok, chickpea, run_p2g, small, write_fixture, write_gene_coords};
+use crate::common::{
+    self, assert_ok, chickpea, run_embed_p2g, small, write_fixture, write_gene_coords,
+};
 
 #[test]
 fn peak_to_gene_runs_end_to_end_and_writes_the_link_tables() {
     let dir = tempfile::tempdir().unwrap();
-    let out = run_p2g(dir.path(), &[]);
+    let out = run_embed_p2g(dir.path(), &[]);
     for stem in [
         "links",
         "links_by_cluster",
@@ -24,7 +26,15 @@ fn gene_positions_are_required() {
     let (rna, atac) = write_fixture(dir.path());
     let out = dir.path().join("run").to_string_lossy().into_owned();
     let st = chickpea()
-        .args(["peak-to-gene", "--rna", &rna, "--atac", &atac, "-o", &out])
+        .args([
+            "embed-peak-to-gene",
+            "--rna",
+            &rna,
+            "--atac",
+            &atac,
+            "-o",
+            &out,
+        ])
         .output()
         .unwrap();
     assert!(!st.status.success());
@@ -36,7 +46,7 @@ fn gene_positions_are_required() {
 fn qc_report_is_written_when_asked() {
     let dir = tempfile::tempdir().unwrap();
     let report = dir.path().join("qc.tsv");
-    run_p2g(dir.path(), &[&format!("--qc-report={}", report.display())]);
+    run_embed_p2g(dir.path(), &[&format!("--qc-report={}", report.display())]);
     let table = std::fs::read_to_string(&report).expect("the QC report");
     assert!(table.starts_with("#cell\t"), "{table}");
     assert_eq!(table.lines().count(), 1 + common::N_CELLS);
@@ -78,7 +88,7 @@ fn regroup_reads_each_samples_atac_from_the_run_record() {
     let genes = write_gene_coords(dir.path());
     let out = dir.path().join("run").to_string_lossy().into_owned();
     let st = chickpea()
-        .args(["peak-to-gene", "--rna", &rna_a, &rna_b])
+        .args(["embed-peak-to-gene", "--rna", &rna_a, &rna_b])
         .args(["--atac", &atac_a, &atac_b])
         .args(["--gene-coords", &genes, "--cis-window", "10000", "-o", &out])
         .args(small())

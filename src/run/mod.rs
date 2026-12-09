@@ -3,7 +3,7 @@
 //! Every step chickpea runs is listed in [`STEPS`] with its command line,
 //! so the screen's form, the check before a run and the outputs a run must
 //! not write over all come from clap. A step given whole after `--` runs at
-//! once: that is how `p2g_run` in the background puts a run on this screen
+//! once: that is how `embed_p2g_run` in the background puts a run on this screen
 //! (a session job), and how a person watches one started elsewhere.
 
 pub mod app;
@@ -12,7 +12,7 @@ pub mod draw;
 pub mod pick;
 pub mod worker;
 
-pub use crate::p2g::steps::{step, Step, STEPS};
+pub use crate::steps::{step, Step, STEPS};
 use clap::Args;
 use std::path::PathBuf;
 
@@ -25,13 +25,13 @@ pub fn checked(step: &Step, argv: &[String]) -> Result<Vec<PathBuf>, String> {
         .collect();
     let cmd = step.command();
     let m = legume_tui::form::parse(&cmd, &line)?;
-    crate::p2g::steps::checked(step, &cmd, &m)
+    crate::steps::checked(step, &cmd, &m)
 }
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
     /// A step to run at once, as typed after `chickpea`:
-    /// `-- peak-to-gene --rna r.zarr --atac a.zarr ...`; its name alone
+    /// `-- embed-peak-to-gene --rna r.zarr --atac a.zarr ...`; its name alone
     /// (`-- regroup`) opens its form
     #[arg(last = true, value_name = "STEP")]
     pub step: Vec<String>,
@@ -62,7 +62,7 @@ mod tests {
         };
         let (r, a, g) = (file("r.zarr"), file("a.zarr"), file("g.tsv"));
         let out = dir.path().join("x").to_string_lossy().into_owned();
-        let s = step("peak-to-gene").unwrap();
+        let s = step(crate::steps::EMBED_P2G.name).unwrap();
         let ok: Vec<String> = ["--rna", &r, "--atac", &a, "--gene-coords", &g, "-o", &out]
             .map(String::from)
             .into();

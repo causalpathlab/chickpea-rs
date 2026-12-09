@@ -2,8 +2,8 @@
 //! trained gate weights and, as the baseline, the fixed ABC contact, and
 //! `λ_pk` peak `p`'s accessibility in cluster `k`.
 
-use chickpea::p2g::cis::CisPairs;
-use chickpea::p2g::context::for_each_context_share;
+use chickpea::cis_candidates::CisPairs;
+use chickpea::embed_peak_to_gene::links_by_cluster::for_each_cluster_share;
 use nalgebra::DMatrix;
 
 /// GENE1 with peaks 0 and 1; GENE2 with peak 2 only.
@@ -29,7 +29,7 @@ fn lambda() -> DMatrix<f32> {
 fn shares(pairs: &CisPairs, gate: &[f32], lambda: &DMatrix<f32>) -> (DMatrix<f32>, DMatrix<f32>) {
     let mut a = DMatrix::zeros(pairs.n_pairs(), lambda.ncols());
     let mut b = a.clone();
-    for_each_context_share(pairs, gate, lambda, |k, j, ga, ab| {
+    for_each_cluster_share(pairs, gate, lambda, |k, j, ga, ab| {
         a[(k, j)] = ga;
         b[(k, j)] = ab;
     })
@@ -92,5 +92,5 @@ fn a_gene_whose_peaks_are_all_closed_in_a_cluster_gets_zeros_not_nans() {
 #[test]
 fn a_gate_weight_per_pair_is_required() {
     let pairs = pairs();
-    assert!(for_each_context_share(&pairs, &[0.5, 0.5], &lambda(), |_, _, _, _| {}).is_err());
+    assert!(for_each_cluster_share(&pairs, &[0.5, 0.5], &lambda(), |_, _, _, _| {}).is_err());
 }
