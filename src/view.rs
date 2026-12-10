@@ -1,5 +1,6 @@
 //! `chickpea view`: look at a finished run's links, genome-wide and at a
-//! gene's locus.
+//! gene's locus: an embed-peak-to-gene run's, by group, and any
+//! peak-to-gene runs' (natto, the pair scores) beside them, marginal.
 //!
 //! [`data`] reads a run; [`State`] is what is being looked at (the run, the
 //! gene, the measure, how genes are summarised), kept between calls by the
@@ -18,8 +19,15 @@ use legume_tui::map::text::Font;
 
 #[derive(clap::Args, Debug)]
 pub struct ViewArgs {
-    /// A run's out prefix, or one of its tables ({out}.links.parquet)
+    /// A run's out prefix, or one of its tables ({out}.links.parquet): an
+    /// embed-peak-to-gene run, a peak-to-gene run, or a prefix holding both
     pub run: Option<String>,
+
+    /// Peak-to-gene runs to show beside it, comma-separated (out prefixes,
+    /// or one method's table): each method a row of the locus, its links
+    /// over all the cells, above the embedding's rows by group
+    #[arg(long = "with", value_delimiter = ',')]
+    pub with: Vec<String>,
 
     /// Open at this gene's locus
     #[arg(long)]
@@ -43,9 +51,11 @@ pub struct ViewArgs {
     #[arg(long)]
     pub chr: Option<String>,
 
-    /// What a link is measured by
-    #[arg(long, default_value = "score", value_parser = ["score", "gate", "corr", "abc"])]
-    pub measure: String,
+    /// What a link is measured by: the embedding's score, gate, corr or abc,
+    /// or a method shown (natto, ols, …) [default: score, or without an
+    /// embedding the first method]
+    #[arg(long)]
+    pub measure: Option<String>,
 
     /// bp each side of the TSS the locus shows, at least 1 kb [default: its
     /// farthest link and a tenth more, at least 20 kb]
@@ -67,9 +77,10 @@ pub struct ViewArgs {
     #[arg(long = "mark")]
     pub marks: Vec<i64>,
 
-    /// Rows to show, comma-separated: `all` (all the cells) and groups by
-    /// name (C0, or the run's cell types), or by number as the locus lists
-    /// them (0 all, 1 the first group) [default: all of them]
+    /// Rows to show, comma-separated: methods by name (natto, ols), `all`
+    /// (all the cells) and groups by name (C0, or the run's cell types), or
+    /// rows by number as the locus lists them, the methods first [default:
+    /// all of them]
     #[arg(long, value_delimiter = ',')]
     pub rows: Vec<String>,
 
@@ -134,10 +145,11 @@ impl Default for Settings {
 
 impl State {
     pub fn new(run: Run) -> Self {
-        Self {
-            run,
-            settings: Settings::default(),
-        }
+        let settings = Settings {
+            measure: run.first_measure(),
+            ..Settings::default()
+        };
+        Self { run, settings }
     }
 
     /// Show `name`'s locus.
@@ -245,11 +257,16 @@ pub fn run_view(args: &ViewArgs) -> anyhow::Result<()> {
         .run
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("give a run: chickpea view <out>"))?;
-    let mut state = State::new(Run::open(path)?);
+    let paths: Vec<String> = std::iter::once(path.to_string())
+        .chain(args.with.iter().cloned())
+        .collect();
+    let mut state = State::new(Run::open(&paths)?);
     if let Some(g) = &args.gene {
         state.set_gene(g)?;
     }
-    state.settings.measure = Measure::parse(&args.measure)?;
+    if let Some(m) = &args.measure {
+        state.settings.measure = state.run.measure(m)?;
+    }
     state.settings.summary = match args.summary.as_str() {
         "count" => Summary::Count(args.count_cutoff),
         _ => Summary::Best,

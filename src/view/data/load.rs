@@ -1,36 +1,154 @@
 //! Opening a run: its links, places, TSSs, accessibility and groups.
 
 use super::*;
+use crate::embed_peak_to_gene::link_tables::is_run;
+use genomic_data::coordinates::parse_interval;
+
+/// The pairs of every run opened, each once, in the order first met: by
+/// their gene's and peak's ids, each name kept once.
+#[derive(Default)]
+struct Pairs {
+    gene: Vec<u32>,
+    peak: Vec<u32>,
+    distance: Vec<f64>,
+    index: FxHashMap<(u32, u32), usize>,
+    genes: Vec<Box<str>>,
+    gene_id: FxHashMap<Box<str>, u32>,
+    peaks: Vec<Box<str>>,
+    peak_id: FxHashMap<Box<str>, u32>,
+}
+
+/// `name`'s id among `names`, added when new.
+fn intern_name(names: &mut Vec<Box<str>>, ids: &mut FxHashMap<Box<str>, u32>, name: &str) -> u32 {
+    if let Some(&i) = ids.get(name) {
+        return i;
+    }
+    let i = names.len() as u32;
+    names.push(name.into());
+    ids.insert(name.into(), i);
+    i
+}
+
+impl Pairs {
+    /// The pair's index, added when new.
+    fn at(&mut self, gene: &str, peak: &str, distance: f64) -> usize {
+        let g = intern_name(&mut self.genes, &mut self.gene_id, gene);
+        let p = intern_name(&mut self.peaks, &mut self.peak_id, peak);
+        let n = self.gene.len();
+        *self.index.entry((g, p)).or_insert_with(|| {
+            self.gene.push(g);
+            self.peak.push(p);
+            self.distance.push(distance);
+            n
+        })
+    }
+}
 
 impl Run {
-    /// Open the run at `path` (its out prefix, or one of its tables).
-    pub fn open(path: &str) -> anyhow::Result<Self> {
-        let prefix = prefix_of(path);
-        let trained = trained_run(&prefix)?;
-        let links = table(&trained, LINKS);
-        let LinkColumns {
+    /// Open the runs at `paths` (each an out prefix, or one of a run's
+    /// tables): at most one embed-peak-to-gene run, and any peak-to-gene
+    /// runs, their links merged by gene and peak.
+    pub fn open(paths: &[String]) -> anyhow::Result<Self> {
+        anyhow::ensure!(!paths.is_empty(), "give a run: chickpea view <out>");
+        let mut embedding: Option<(String, String, LinkColumns)> = None;
+        let mut found = Vec::new();
+        for path in paths {
+            let methods: Vec<methods::Found> = methods::find(path)?
+                .into_iter()
+                .filter(|f| {
+                    !found
+                        .iter()
+                        .any(|o: &methods::Found| o.method == f.method && o.from == f.from)
+                })
+                .collect();
+            let prefix = prefix_of(path);
+            if is_run(&prefix) {
+                anyhow::ensure!(
+                    embedding.is_none(),
+                    "{path}: a second embed-peak-to-gene run; view shows one, with any \
+                     peak-to-gene runs beside it"
+                );
+                let trained = trained_run(&prefix)?;
+                let links = read_links(&table(&trained, LINKS))?;
+                embedding = Some((prefix, trained, links));
+            } else {
+                anyhow::ensure!(
+                    !methods.is_empty(),
+                    "{path}: no run there; give the out of an embed-peak-to-gene or a \
+                     peak-to-gene run"
+                );
+            }
+            found.extend(methods);
+        }
+        let (prefix, trained) = embedding.as_ref().map_or_else(
+            || {
+                let p = found.first().map_or_else(String::new, |f| f.from.clone());
+                (p.clone(), p)
+            },
+            |(p, t, _)| (p.clone(), t.clone()),
+        );
+        let has_embedding = embedding.is_some();
+        let mut pairs = Pairs::default();
+        let (mut abc, mut gate, mut corr, mut score) = Default::default();
+        // A run that took causal links (`--links`) has their PIPs, on its
+        // own rows: natto's row, unless natto's own run is open.
+        let mut embedded_pip = None;
+        if let Some((from, _, mut l)) = embedding {
+            for i in 0..l.gene.len() {
+                pairs.at(&l.gene[i], &l.peak[i], l.distance[i]);
+            }
+            if !found.iter().any(|f| f.method == "natto") {
+                embedded_pip = l.pip.take().map(|pip| methods::Found {
+                    method: "natto",
+                    value: methods::Value::Pip,
+                    from,
+                    gene: Vec::new(),
+                    peak: Vec::new(),
+                    distance: Vec::new(),
+                    values: pip,
+                });
+            }
+            (abc, gate, corr, score) = (l.abc, l.gate, l.corr, l.score);
+        }
+        let mut at: Vec<Vec<u32>> = found
+            .iter()
+            .map(|f| {
+                (0..f.gene.len())
+                    .map(|i| pairs.at(&f.gene[i], &f.peak[i], f.distance[i]) as u32)
+                    .collect()
+            })
+            .collect();
+        if let Some(pip) = embedded_pip {
+            at.push((0..pip.values.len() as u32).collect());
+            found.push(pip);
+        }
+        // Pairs only a method scored: no weight in the embedding's rows.
+        let n = pairs.gene.len();
+        abc.resize(n, 0.0);
+        gate.resize(n, 0.0);
+        corr.resize(n, f64::NAN);
+        score.resize(n, f64::NAN);
+        let Pairs {
             gene,
             peak,
             distance,
-            abc,
-            gate,
-            corr,
-            score,
-            pip,
-        } = read_links(&links)?;
+            genes,
+            peaks,
+            ..
+        } = pairs;
 
         // Genes by name; a run writes each gene's links together, but any
         // order is taken.
-        let mut genes: Vec<Box<str>> = gene
-            .iter()
-            .collect::<rustc_hash::FxHashSet<_>>()
-            .into_iter()
-            .cloned()
-            .collect();
-        genes.sort_unstable();
+        let mut sorted: Vec<u32> = (0..genes.len() as u32).collect();
+        sorted.sort_unstable_by(|&a, &b| genes[a as usize].cmp(&genes[b as usize]));
+        let mut rank = vec![0usize; genes.len()];
+        for (r, &g) in sorted.iter().enumerate() {
+            rank[g as usize] = r;
+        }
+        let id: Vec<usize> = gene.iter().map(|&g| rank[g as usize]).collect();
+        let genes: Vec<Box<str>> = sorted.iter().map(|&g| genes[g as usize].clone()).collect();
         let gene_of = data_beans::sparse_io::build_name2index_map(&genes);
-        let id: Vec<usize> = gene.iter().map(|g| gene_of[g]).collect();
-        let mut order: Vec<usize> = (0..gene.len()).collect();
+        let mut order: Vec<usize> = (0..n).collect();
         order.sort_unstable_by(|&i, &j| {
             id[i]
                 .cmp(&id[j])
@@ -38,7 +156,9 @@ impl Run {
                 .then(i.cmp(&j))
         });
         let mut by_gene: Vec<Range<usize>> = vec![0..0; genes.len()];
+        let mut row_of_pair = vec![0usize; n];
         for (r, &i) in order.iter().enumerate() {
+            row_of_pair[i] = r;
             let b = &mut by_gene[id[i]];
             if r == 0 || id[order[r - 1]] != id[i] {
                 b.start = r;
@@ -46,21 +166,41 @@ impl Run {
             b.end = r + 1;
         }
         let take = |v: &[f64]| order.iter().map(|&i| v[i] as f32).collect::<Vec<_>>();
+        let names = methods::names(&found, has_embedding);
+        let methods = found
+            .into_iter()
+            .zip(at)
+            .zip(names)
+            .map(|((f, at), name)| {
+                let mut values = vec![f32::NAN; n];
+                for (&i, &v) in at.iter().zip(&f.values) {
+                    values[row_of_pair[i as usize]] = v as f32;
+                }
+                methods::Method {
+                    name,
+                    value: f.value,
+                    from: f.from,
+                    values,
+                }
+            })
+            .collect();
 
         let mut run = Run {
-            prefix: prefix.clone(),
+            sources: paths.to_vec(),
+            prefix,
             trained,
             tss: vec![None; genes.len()],
             genes,
             by_gene,
             gene_of,
-            link_peak: Vec::with_capacity(order.len()),
+            link_peak: Vec::with_capacity(n),
             distance: order.iter().map(|&i| distance[i] as i64).collect(),
             score: take(&score),
             gate: take(&gate),
             corr: take(&corr),
             abc: take(&abc),
-            pip: pip.as_deref().map(take),
+            methods,
+            has_embedding,
             peaks: Vec::new(),
             peak_of: FxHashMap::default(),
             place: Vec::new(),
@@ -74,13 +214,39 @@ impl Run {
             rates: None,
             summaries: Mutex::new(None),
         };
-        run.link_peak = order.iter().map(|&i| run.intern(&peak[i])).collect();
-        run.read_places()?;
-        run.read_tss()?;
-        run.read_clusters()?;
-        run.read_rates()?;
+        run.link_peak = order
+            .iter()
+            .map(|&i| run.intern(&peaks[peak[i] as usize]))
+            .collect();
+        // Peaks placed (by the table, then by name) before any TSS is
+        // inferred from them.
+        if has_embedding {
+            run.read_places()?;
+        }
+        run.place_by_name();
+        if has_embedding {
+            run.read_tss()?;
+            run.read_clusters()?;
+            run.read_rates()?;
+        } else {
+            run.infer_tss();
+        }
         run.index_chroms();
         Ok(run)
+    }
+
+    /// Peaks with no place in the run's `peaks` table (or none read):
+    /// placed by their names (`chr1:100-600`) where those give one.
+    fn place_by_name(&mut self) {
+        for (name, place) in self.peaks.iter().zip(&mut self.place) {
+            if place.is_none() {
+                *place = parse_interval(name).map(|c| Place {
+                    chr: c.chr,
+                    start: c.start,
+                    end: c.end,
+                });
+            }
+        }
     }
 
     /// Peak `name`'s index in [`Run::peaks`], adding it when new.
@@ -137,8 +303,14 @@ impl Run {
             }
             return Ok(());
         }
-        // An older run: the TSS each peak allows (its midpoint ± its
-        // distance), the one most of them agree on.
+        self.infer_tss();
+        Ok(())
+    }
+
+    /// Each gene's TSS from its links, where no `genes` table gives it (an
+    /// older run, or peak-to-gene runs alone): the TSS each peak allows
+    /// (its midpoint ± its distance), the one most of them agree on.
+    fn infer_tss(&mut self) {
         for g in 0..self.genes.len() {
             let mut votes: FxHashMap<(Box<str>, i64), usize> = FxHashMap::default();
             for r in self.by_gene[g].clone() {
@@ -161,7 +333,6 @@ impl Run {
                 self.placed.push((self.genes[g].clone(), t.clone()));
             }
         }
-        Ok(())
     }
 
     fn read_rates(&mut self) -> anyhow::Result<()> {

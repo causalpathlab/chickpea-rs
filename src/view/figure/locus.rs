@@ -1,5 +1,6 @@
-//! The locus figure: one gene's links over its window, a row for all the
-//! cells and one for each group. In each row, arcs run from the gene's
+//! The locus figure: one gene's links over its window, a row for each
+//! peak-to-gene method (marginal, each on its own scale), then a row for
+//! all the cells and one for each group, a rule between the two kinds. In each row, arcs run from the gene's
 //! TSS to its linked peaks, darker where the link is stronger, above the
 //! peaks' accessibility in that row; a dashed line marks the TSS and any
 //! position asked for, and the genes of the window and a scale run along
@@ -33,6 +34,7 @@ pub fn draw_locus(frame: &mut Frame, font: Font, bold: Font, locus: &Locus, styl
     text::draw(frame, bold, &title, lh as i32, (lh * 0.3) as i32, ink, bg);
     let drawn_as = style.layout.noun();
     let legend = match locus.measure {
+        _ if !locus.has_embedding() => format!("{drawn_as}: {MARGINAL}"),
         Measure::Corr => format!("{drawn_as}: {}", Measure::Corr.shown()),
         m => format!("{drawn_as}: {}, in each row", m.shown()),
     };
@@ -57,8 +59,8 @@ pub fn draw_locus(frame: &mut Frame, font: Font, bold: Font, locus: &Locus, styl
         .iter()
         .map(|&r| {
             let row = &locus.rows[r];
-            let cells = row.cells.map_or_else(String::new, |n| format!("{n} cells"));
-            (row.label.clone(), cells)
+            // The figure's font has no ≥.
+            (row.label.clone(), row.sub_label().replace('≥', ">="))
         })
         .collect();
     let label_w = labels
@@ -105,7 +107,7 @@ pub fn draw_locus(frame: &mut Frame, font: Font, bold: Font, locus: &Locus, styl
         .iter()
         .map(|&r| locus.rows[r].activity)
         .fold(0f32, f32::max);
-    if style.layout == Layout::Bipartite {
+    if style.layout == Layout::Bipartite && activity_max > 0.0 {
         let by = if locus.measure == Measure::Abc {
             "ABC prior"
         } else {
@@ -165,6 +167,10 @@ pub fn draw_locus(frame: &mut Frame, font: Font, bold: Font, locus: &Locus, styl
             fill(frame, 0.0, y0, w, y1, to_linear(BAND));
         }
         let band_bg = if i % 2 == 1 { to_linear(BAND) } else { bg };
+        // A rule where the methods' marginal rows give way to the groups'.
+        if i > 0 && row.method.is_none() && locus.rows[rows[i - 1]].method.is_some() {
+            fill(frame, 0.0, y0, w, y0 + 1.5, ink);
+        }
         let (floor, track_h) = style.layout.track(y0, y1, rh);
 
         // The label, centred on the arcs.
@@ -199,7 +205,7 @@ pub fn draw_locus(frame: &mut Frame, font: Font, bold: Font, locus: &Locus, styl
             lh,
             width: x1 - x0,
         };
-        let strokes = strokes(locus, row, style.cutoff, v_max, lh, &xs);
+        let strokes = strokes(locus, row, style.cutoff, row.scale_or(v_max), lh, &xs);
         match style.layout {
             Layout::Arcs => arcs_row(frame, &strokes, &place),
             Layout::Bipartite => {
@@ -282,8 +288,9 @@ struct Stroke {
     thick: usize,
 }
 
-/// The links `row` shows, by its own cutoff, on the scale `v_max` of all
-/// the rows: the weakest first, so the strong ones lie on top; the strong
+/// The links `row` shows, by its own cutoff and floor, on the scale
+/// `v_max` (the embedding rows' together, or a method row's own): the
+/// weakest first, so the strong ones lie on top; the strong
 /// dark and thick, the weak faint and thin.
 fn strokes(
     locus: &Locus,
@@ -298,7 +305,7 @@ fn strokes(
     }
     let top = row_strongest(&row.value);
     let mut order: Vec<usize> = (0..locus.links.len())
-        .filter(|&k| drawn(row.value[k], top, cutoff))
+        .filter(|&k| row.draws(k, top, cutoff))
         .collect();
     order.sort_by(|&a, &b| row.value[a].abs().total_cmp(&row.value[b].abs()));
     order
@@ -306,7 +313,7 @@ fn strokes(
         .filter_map(|k| {
             let v = row.value[k];
             let p = locus.links[k].place.as_ref()?;
-            let s = (v.abs() / v_max).sqrt();
+            let s = (v.abs() / v_max).min(1.0).sqrt();
             Some(Stroke {
                 px: xs(p.mid()),
                 c: to_linear(if v < 0.0 { ARC_NEG } else { ARC }),

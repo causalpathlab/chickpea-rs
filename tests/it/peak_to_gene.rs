@@ -264,3 +264,74 @@ fn an_embedding_with_no_pair_at_its_min_pip_is_refused() {
     let err = String::from_utf8_lossy(&st.stderr);
     assert!(err.contains("--min-pip"), "{err}");
 }
+
+/// `chickpea view` opens peak-to-gene runs alone: each method a row of the
+/// locus, marginal, with no embedding rows; genes placed by their links.
+#[cfg(feature = "tui")]
+#[test]
+fn view_shows_peak_to_gene_runs_as_marginal_rows() {
+    use chickpea::view::data::{Measure, Run};
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_p2g(dir.path(), &[]);
+    let ols = run_method(dir.path(), write_fixture(dir.path()), "ols", &[]);
+    assert_eq!(ols, out, "one prefix holds both");
+
+    let run = Run::open(std::slice::from_ref(&out)).unwrap();
+    assert!(!run.has_embedding);
+    let names: Vec<&str> = run.methods.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["natto", "ols"]);
+    assert_eq!(run.n_pairs(), common::N_GENES * common::PEAKS_PER_GENE);
+    assert_eq!(run.measures(), [Measure::Method(0), Measure::Method(1)]);
+    assert!(run.measure("score").is_err());
+    assert_eq!(run.measure("OLS").unwrap(), Measure::Method(1));
+    assert_eq!(run.row_of("ols").unwrap(), 1);
+    assert!(run.row_of("all").is_err());
+
+    let g = 0;
+    let locus = run
+        .locus(g, run.first_measure(), None)
+        .expect("placed by its links");
+    assert!(locus.tss.inferred);
+    assert_eq!(locus.rows.len(), 2);
+    assert!(locus.rows.iter().all(|r| r.method.is_some()));
+    assert_eq!(locus.links.len(), common::PEAKS_PER_GENE);
+    // natto's PIPs are probabilities; ols's z are drawn from Bonferroni
+    let pip = &locus.rows[0].value;
+    assert!(pip.iter().all(|&p| (0.0..=1.0).contains(&p)), "{pip:?}");
+    let floor = locus.rows[1].method.unwrap().floor;
+    assert!((floor - 2.24).abs() < 0.01, "two candidates: {floor}");
+
+    // One table names its method's run only.
+    let run = Run::open(&[format!("{out}.ols_links.parquet")]).unwrap();
+    assert_eq!(run.methods.len(), 1);
+    assert_eq!(run.methods[0].name, "ols");
+}
+
+/// Beside an embedding, the methods' rows come first, then the
+/// embedding's; a pair only a method scored has no weight in the
+/// embedding's rows.
+#[cfg(feature = "tui")]
+#[test]
+fn view_shows_methods_above_the_embeddings_rows() {
+    use chickpea::view::data::{Measure, Run};
+    let dir = tempfile::tempdir().unwrap();
+    let embed = common::run_embed_p2g(dir.path(), &[]);
+    let abc_dir = dir.path().join("abc");
+    std::fs::create_dir(&abc_dir).unwrap();
+    let abc = run_method(&abc_dir, write_fixture(&abc_dir), "abc", &[]);
+
+    let run = Run::open(&[embed, abc]).unwrap();
+    assert!(run.has_embedding);
+    assert_eq!(run.methods[0].name, "p2g abc");
+    assert_eq!(run.measure("p2g abc").unwrap(), Measure::Method(0));
+    assert_eq!(run.measure("abc").unwrap(), Measure::Abc);
+    assert_eq!(run.measures().len(), Measure::ALL.len() + 1);
+    let locus = run.locus(0, Measure::Corr, None).unwrap();
+    assert!(locus.rows[0].method.is_some());
+    assert_eq!(locus.rows[1].label, "All cells");
+    assert_eq!(run.row_of("all").unwrap(), 1);
+    // corr is marginal: drawn in the row of all the cells only
+    for row in &locus.rows[2..] {
+        assert!(row.value.iter().all(|&v| v == 0.0), "{}", row.label);
+    }
+}

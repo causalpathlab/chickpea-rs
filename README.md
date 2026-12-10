@@ -157,7 +157,10 @@ browser (space marks several; each is told RNA, ATAC or both and paired by
 name), and the other flags as a form, with the mouse as well as the keys.
 `chickpea view out/embed_p2g` ranks genes by their links, genome-wide, and draws a
 gene's locus (arcs over each group's accessibility); `--pdf`, `--png` and
-`--text` write either figure without the screen. Both run as detachable
+`--text` write either figure without the screen. `--with out/natto,out/ols`
+puts peak-to-gene runs beside it: each method a row of the locus above the
+groups', its links marginal, over all the cells (natto's from PIP 0.1, a z
+from the gene's Bonferroni cutoff); a peak-to-gene run opens alone too. Both run as detachable
 sessions (`chickpea attach`, `sessions`, `kill`, `rename`).
 
 ### Agents (MCP)
@@ -327,7 +330,8 @@ chickpea link \
   -o out/link
 ```
 
-`chickpea view out/link` shows each link's PIP beside its score.
+`chickpea view out/link` shows natto's links as a row of each locus, above
+the embedding's rows by group.
 
 ## Installation
 

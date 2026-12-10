@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 /// A run on the fixture, its genes reaching their own peaks only.
 fn run(dir: &std::path::Path) -> Run {
-    Run::open(&run_embed_p2g(dir, &[])).unwrap()
+    Run::open(&[run_embed_p2g(dir, &[])]).unwrap()
 }
 
 #[test]

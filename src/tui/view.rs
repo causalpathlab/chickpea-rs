@@ -258,7 +258,8 @@ impl Screen {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('/') => self.search = Some(String::new()),
             KeyCode::Char('m') => {
-                self.state.settings.measure = self.state.settings.measure.next();
+                self.state.settings.measure =
+                    self.state.run.next_measure(self.state.settings.measure);
                 self.rank();
             }
             KeyCode::Char('f') => self.figure = !self.figure,
@@ -449,7 +450,7 @@ fn draw(f: &mut Frame, s: &mut Screen) {
         run.prefix,
         run.genes.len(),
         run.n_pairs(),
-        s.state.settings.measure.name(),
+        run.measure_name(s.state.settings.measure),
     );
     f.render_widget(Paragraph::new(Span::styled(title, look.bold)), head);
     let [left, right] =
@@ -531,41 +532,43 @@ fn locus(f: &mut Frame, s: &Screen, area: Rect, look: &Look) {
     };
     let run = &s.state.run;
     let m = s.state.settings.measure;
-    let mut links = run.links(g);
-    links.sort_by(|a, b| b.get(m).total_cmp(&a.get(m)));
+    let links = run.ranked_links(g, m);
     let top = links
         .iter()
         .map(|l| l.get(m).abs())
         .fold(0f32, f32::max)
         .max(f32::MIN_POSITIVE);
-    // PIP, when the run took causal links: a column more before the bar.
-    let pip_col = if links.iter().any(|l| l.pip.is_some()) {
-        "     pip"
-    } else {
-        ""
-    };
+    // A column per measure: the embedding's, when it is open, then each
+    // method's.
+    let measures = run.measures();
+    let cols: String = measures
+        .iter()
+        .map(|&c| {
+            let h: String = run.measure_name(c).chars().take(8).collect();
+            format!(" {h:>8}")
+        })
+        .collect();
     let bar_w = (area.width as usize)
-        .saturating_sub(70 + pip_col.len())
+        .saturating_sub(40 + cols.len())
         .clamp(4, 40);
     let mut lines = vec![Line::styled(
-        format!(
-            "{:<28} {:>9} {:>7} {:>7} {:>7} {:>7}{pip_col}",
-            "peak", "distance", "score", "gate", "corr", "abc"
-        ),
+        format!("{:<28} {:>9}{cols}", "peak", "distance"),
         look.bold,
     )];
     lines.extend(links.iter().map(|l| {
         let filled = ((l.get(m).abs() / top) * bar_w as f32).round() as usize;
-        let pip = l.pip.map_or(String::new(), |p| format!("{p:>7.3} "));
+        let values: String = measures
+            .iter()
+            .map(|&c| match l.get(c) {
+                v if v.is_finite() => format!(" {v:>8.3}"),
+                _ => format!(" {:>8}", "·"),
+            })
+            .collect();
         Line::from(vec![
             Span::raw(format!(
-                "{:<28} {:>9} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {pip}",
+                "{:<28} {:>9}{values} ",
                 l.peak.chars().take(28).collect::<String>(),
                 l.distance,
-                l.score,
-                l.gate,
-                l.corr,
-                l.abc
             )),
             Span::styled("█".repeat(filled.min(bar_w)), look.bold),
         ])
@@ -583,7 +586,7 @@ fn locus(f: &mut Frame, s: &Screen, area: Rect, look: &Look) {
         " {}{place} · {} candidates, by {} ",
         run.genes[g],
         links.len(),
-        m.name()
+        run.measure_name(m)
     );
     let block = Block::default()
         .borders(Borders::ALL)

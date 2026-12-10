@@ -52,9 +52,13 @@ fn link_runs_both_steps_under_one_prefix() {
     }
     #[cfg(feature = "tui")]
     {
-        let run = chickpea::view::data::Run::open(&out).unwrap();
+        // The prefix holds both runs: the embedding, and natto's row.
+        let run = chickpea::view::data::Run::open(std::slice::from_ref(&out)).unwrap();
+        assert!(run.has_embedding);
+        assert_eq!(run.methods.len(), 1);
+        assert_eq!(run.methods[0].name, "natto");
         let g = run.gene(&links.gene[0]).unwrap();
-        assert!(run.links(g).iter().all(|l| l.pip.is_some()));
+        assert!(run.links(g).iter().all(|l| l.methods[0].is_finite()));
     }
 }
 

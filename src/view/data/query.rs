@@ -12,14 +12,20 @@ impl Run {
 
     /// Gene `g`'s locus by `m`: `half` bp each side of its TSS (by default
     /// its farthest link and a tenth more, at least 20 kb; never under
-    /// 1 kb), its links' values in all the cells and in each cluster. In a row, a link's share is its weight
-    /// (the gate, or the ABC prior for [`Measure::Abc`]) times its peak's
-    /// accessibility there, over the gene's candidates (as
-    /// `links_by_cluster` has it); [`Measure::Score`] is that share times the
-    /// link's corr, and [`Measure::Corr`] is the corr alone, where the peak
-    /// is open. Without the accessibility, every row has the run's values.
+    /// 1 kb). Its rows: each method's links, marginal, over all the cells;
+    /// then the embedding's in all the cells and in each cluster, by `m`
+    /// (by the score when `m` is a method).
+    ///
+    /// In an embedding row, a link's share is its weight (the gate, or the
+    /// ABC prior for [`Measure::Abc`]) times its peak's accessibility there,
+    /// over the gene's candidates (as `links_by_cluster` has it);
+    /// [`Measure::Score`] is that share times the link's corr. The corr is
+    /// marginal, one per link, so [`Measure::Corr`] is drawn in the row of
+    /// all the cells only (where the peak is open). Without the
+    /// accessibility, every row has the run's values.
     #[must_use]
     pub fn locus(&self, g: usize, m: Measure, half: Option<i64>) -> Option<Locus> {
+        let m = m.of_embedding();
         let tss = self.tss[g].clone()?;
         let rows_of_g = self.by_gene[g].clone();
         let far = rows_of_g
@@ -60,31 +66,54 @@ impl Run {
                 .collect()
         });
 
-        let n_rows = self.n_rows();
-        let rows = (0..n_rows)
-            .map(|r| {
-                let (label, cells) = match r {
-                    0 => ("All cells".to_string(), Some(self.n_cells)),
-                    r => (
-                        self.cluster_names
-                            .get(r - 1)
-                            .cloned()
-                            .unwrap_or_else(|| format!("C{}", r - 1)),
-                        self.cluster_sizes.get(r - 1).copied(),
-                    ),
-                };
-                let activity = self.activity(g, m, r);
-                let value = self.values(&shown, m, r, activity);
-                let rate = peaks.iter().map(|&p| self.rate(p, r)).collect();
-                Row {
-                    label,
-                    cells,
-                    value,
-                    rate,
-                    activity,
-                }
-            })
-            .collect();
+        // A method's row: all the cells' accessibility, where it was kept.
+        let all_rates: Vec<f32> = self.rates.as_ref().map_or_else(Vec::new, |_| {
+            peaks.iter().map(|&p| self.rate(p, 0)).collect()
+        });
+        let method_rows = self.methods.iter().map(|method| {
+            let value: Vec<f32> = shown.iter().map(|&k| method.values[k]).collect();
+            let scale = match method.value {
+                methods::Value::Pip => 1.0,
+                _ => super::super::figure::row_strongest(&value),
+            };
+            Row {
+                label: method.name.clone(),
+                cells: None,
+                method: Some(RowMethod {
+                    value: method.value,
+                    floor: method.floor(rows_of_g.clone()),
+                }),
+                scale: Some(scale),
+                value,
+                rate: all_rates.clone(),
+                activity: 0.0,
+            }
+        });
+        let embedding_rows = (0..self.n_embedding_rows()).map(|r| {
+            let (label, cells) = match r {
+                0 => ("All cells".to_string(), Some(self.n_cells)),
+                r => (
+                    self.cluster_names
+                        .get(r - 1)
+                        .cloned()
+                        .unwrap_or_else(|| format!("C{}", r - 1)),
+                    self.cluster_sizes.get(r - 1).copied(),
+                ),
+            };
+            let activity = self.activity(g, m, r);
+            let value = self.values(&shown, m, r, activity);
+            let rate = peaks.iter().map(|&p| self.rate(p, r)).collect();
+            Row {
+                label,
+                cells,
+                method: None,
+                scale: None,
+                value,
+                rate,
+                activity,
+            }
+        });
+        let rows = method_rows.chain(embedding_rows).collect();
         Some(Locus {
             gene: self.genes[g].clone(),
             tss,
@@ -143,15 +172,21 @@ impl Run {
             .iter()
             .map(|&k| {
                 let open = self.rate(self.link_peak[k], r);
+                // A pair only a method scored has no corr here.
+                let corr = if self.corr[k].is_finite() {
+                    self.corr[k]
+                } else {
+                    0.0
+                };
                 let share = if total > 0.0 {
                     weight[k] * open / total
                 } else {
                     0.0
                 };
                 match m {
-                    Measure::Score => share * self.corr[k],
+                    Measure::Score | Measure::Method(_) => share * corr,
                     Measure::Gate | Measure::Abc => share,
-                    Measure::Corr if open > 0.0 => self.corr[k],
+                    Measure::Corr if r == 0 && open > 0.0 => corr,
                     Measure::Corr => 0.0,
                 }
             })
@@ -185,53 +220,126 @@ impl Run {
             .collect()
     }
 
-    /// The locus row `name` names: `all` (all the cells), a group's name
-    /// (any case), or a row's number as the locus lists it (0 all the
-    /// cells, 1 the first group).
+    /// The locus row `name` names: a method's name, `all` (all the
+    /// cells), a group's name (any case), or a row's number as the locus
+    /// lists them (the methods first).
     pub fn row_of(&self, name: &str) -> anyhow::Result<usize> {
         let n = name.trim();
-        if n.eq_ignore_ascii_case("all") || n.eq_ignore_ascii_case("all cells") {
-            return Ok(0);
-        }
-        let r = match self
-            .cluster_names
-            .iter()
-            .position(|g| g.eq_ignore_ascii_case(n))
-        {
-            Some(k) => k + 1,
-            None => match n.parse::<usize>() {
-                Ok(r) if r <= self.cluster_names.len() => r,
-                _ => anyhow::bail!(
-                    "no row {n:?}: all, or one of the groups ({})",
-                    self.cluster_names.join(", ")
-                ),
-            },
+        let n = if n.eq_ignore_ascii_case("all cells") {
+            "all"
+        } else {
+            n
         };
+        let names = self.row_names();
+        if let Some(r) = names.iter().position(|x| x.eq_ignore_ascii_case(n)) {
+            return Ok(r);
+        }
+        if let Some(r) = n.parse::<usize>().ok().filter(|&r| r < names.len()) {
+            return Ok(r);
+        }
         anyhow::ensure!(
-            r < self.n_rows(),
-            "no row {n:?}: this run kept no peak_rates, so a locus has only the row `all`"
+            !(self.has_embedding && self.cluster_names.iter().any(|g| g.eq_ignore_ascii_case(n))),
+            "no row {n:?}: this run kept no peak_rates, so a locus has no group rows"
         );
-        Ok(r)
+        anyhow::bail!("no row {n:?}: one of {}", names.join(", "))
     }
 
-    /// Rows in each locus: all the cells, then each group when the run kept
-    /// its peaks' accessibility.
+    /// Rows of the embedding in each locus: none without one; else all the
+    /// cells, then each group when the run kept its peaks' accessibility.
+    fn n_embedding_rows(&self) -> usize {
+        if self.has_embedding {
+            1 + self.rates.as_ref().map_or(0, |r| r.clusters.len())
+        } else {
+            0
+        }
+    }
+
+    /// Rows in each locus: each method's, then the embedding's.
     #[must_use]
     pub fn n_rows(&self) -> usize {
-        1 + self.rates.as_ref().map_or(0, |r| r.clusters.len())
+        self.methods.len() + self.n_embedding_rows()
     }
 
     /// Row `r`'s name, as [`Run::row_of`] reads it.
     #[must_use]
     pub fn row_name(&self, r: usize) -> String {
-        match r {
-            0 => "all".into(),
-            r => self
-                .cluster_names
-                .get(r - 1)
-                .cloned()
-                .unwrap_or_else(|| r.to_string()),
+        let mut names = self.row_names();
+        if r < names.len() {
+            names.swap_remove(r)
+        } else {
+            r.to_string()
         }
+    }
+
+    /// Every locus row's name, in order: the methods', `all`, then the
+    /// groups kept.
+    fn row_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.methods.iter().map(|m| m.name.clone()).collect();
+        if self.has_embedding {
+            names.push("all".into());
+            names.extend(
+                self.cluster_names
+                    .iter()
+                    .take(self.n_embedding_rows() - 1)
+                    .cloned(),
+            );
+        }
+        names
+    }
+
+    /// What links can be measured by: the embedding's measures, when it is
+    /// open, then each method.
+    #[must_use]
+    pub fn measures(&self) -> Vec<Measure> {
+        let embedding = if self.has_embedding {
+            &Measure::ALL[..]
+        } else {
+            &[]
+        };
+        embedding
+            .iter()
+            .copied()
+            .chain((0..self.methods.len()).map(|i| Measure::Method(i as u8)))
+            .collect()
+    }
+
+    /// The measure links are first shown by: the score, or without an
+    /// embedding, the first method.
+    #[must_use]
+    pub fn first_measure(&self) -> Measure {
+        self.measures().first().copied().unwrap_or(Measure::Score)
+    }
+
+    /// The measure after `m` in [`Run::measures`], round to the first.
+    #[must_use]
+    pub fn next_measure(&self, m: Measure) -> Measure {
+        let all = self.measures();
+        let i = all.iter().position(|&o| o == m).map_or(0, |i| i + 1);
+        all.get(i % all.len().max(1)).copied().unwrap_or(m)
+    }
+
+    /// `m`'s name: the embedding's (`score`), or a method's (`natto`).
+    #[must_use]
+    pub fn measure_name(&self, m: Measure) -> String {
+        match m {
+            Measure::Method(i) => self
+                .methods
+                .get(usize::from(i))
+                .map_or_else(|| "method".into(), |m| m.name.clone()),
+            m => m.name().into(),
+        }
+    }
+
+    /// The measure named `s`, among [`Run::measures`].
+    pub fn measure(&self, s: &str) -> anyhow::Result<Measure> {
+        let all = self.measures();
+        all.iter()
+            .copied()
+            .find(|&m| self.measure_name(m).eq_ignore_ascii_case(s.trim()))
+            .with_context(|| {
+                let names: Vec<String> = all.iter().map(|&m| self.measure_name(m)).collect();
+                format!("measure {s:?}: one of {}", names.join(", "))
+            })
     }
 
     #[must_use]
@@ -243,6 +351,14 @@ impl Run {
     #[must_use]
     pub fn gene(&self, name: &str) -> Option<usize> {
         self.gene_of.get(name).copied()
+    }
+
+    /// Gene `g`'s links by `m`, the strongest first ([`Measure::size`]).
+    #[must_use]
+    pub fn ranked_links(&self, g: usize, m: Measure) -> Vec<Link> {
+        let mut links = self.links(g);
+        links.sort_by(|a, b| m.size(b.get(m)).total_cmp(&m.size(a.get(m))));
+        links
     }
 
     /// Gene `g`'s links, nearest first.
@@ -261,7 +377,7 @@ impl Run {
             gate: self.gate[r],
             corr: self.corr[r],
             abc: self.abc[r],
-            pip: self.pip.as_ref().map(|p| p[r]),
+            methods: self.methods.iter().map(|m| m.values[r]).collect(),
         }
     }
 
@@ -292,13 +408,22 @@ impl Run {
         }
     }
 
-    /// Gene `g`'s links in one number.
+    /// Gene `g`'s links in one number. By a method, a z counts by its size,
+    /// and a link counts only past the gene's floor too.
     #[must_use]
     pub fn summary(&self, g: usize, m: Measure, how: Summary) -> f32 {
-        let values = self.by_gene[g].clone().map(|r| self.column(m)[r]);
+        let links = self.by_gene[g].clone();
+        let floor = match m {
+            Measure::Method(i) => self.methods[usize::from(i)].floor(links.clone()),
+            _ => f32::NEG_INFINITY,
+        };
+        let column = self.column(m);
+        let values = links
+            .map(|r| m.size(column[r]))
+            .filter(|&v| v > f32::NEG_INFINITY);
         match how {
-            Summary::Best => values.filter(|v| !v.is_nan()).fold(f32::NAN, f32::max),
-            Summary::Count(cut) => values.filter(|&v| v >= cut).count() as f32,
+            Summary::Best => values.fold(f32::NAN, f32::max),
+            Summary::Count(cut) => values.filter(|&v| v >= cut.max(floor)).count() as f32,
         }
     }
 
@@ -333,6 +458,7 @@ impl Run {
             Measure::Gate => &self.gate,
             Measure::Corr => &self.corr,
             Measure::Abc => &self.abc,
+            Measure::Method(i) => &self.methods[usize::from(i)].values,
         }
     }
 
@@ -361,6 +487,7 @@ impl Run {
             chroms: self.chroms.clone(),
             points,
             measure: m,
+            measure_name: self.measure_name(m),
             summary: how,
         }
     }
@@ -385,7 +512,13 @@ impl Run {
             "groups": self.cluster_names,
             "peak_rates": self.has_rates(),
             "group_cells": self.cluster_sizes,
-            "measures": Measure::ALL.map(Measure::name),
+            "measures": self.measures().into_iter().map(|m| self.measure_name(m)).collect::<Vec<_>>(),
+            "methods": self.methods.iter().map(|m| serde_json::json!({
+                "name": m.name,
+                "value": m.value.name(),
+                "run": m.from,
+            })).collect::<Vec<_>>(),
+            "embedding": self.has_embedding,
         })
     }
 }
