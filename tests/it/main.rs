@@ -9,5 +9,6 @@ mod joint_embedding;
 mod link_tables;
 mod links_by_cluster;
 mod mcp;
+mod peak_to_gene;
 #[cfg(feature = "tui")]
 mod view;

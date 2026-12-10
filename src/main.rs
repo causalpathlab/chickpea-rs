@@ -1,5 +1,5 @@
 use chickpea::common::*;
-use chickpea::{embed_peak_to_gene, mcp, steps};
+use chickpea::{embed_peak_to_gene, mcp, peak_to_gene, steps};
 use colored::Colorize;
 
 const LOGO: &str = include_str!("../logo.txt");
@@ -89,6 +89,43 @@ enum Commands {
         aliases = steps::EMBED_P2G_ALIASES
     )]
     EmbedPeakToGene(Box<embed_peak_to_gene::EmbedPeakToGeneArgs>),
+
+    /// Causal cis links: fine-map each gene's cis peaks on cells
+    #[command(
+        long_about = "Causal cis links: fine-map each gene's cis peaks on cells.\n\
+                      \n\
+                      Each cis peak's accessibility is a treatment of its gene's\n\
+                      expression. Its effect is a Hajek contrast at each of its break\n\
+                      points, weighted by cross-fitted propensities on the confounders:\n\
+                      each cell's RNA and ATAC depth, batch, covariate shares (mito,\n\
+                      ribo) and module scores, expression PCs and accessibility LSI;\n\
+                      module scores, PCs and LSI over the other chromosomes' genes\n\
+                      and peaks only (never the embedding). Peaks are selected one\n\
+                      effect at a time, SuSiE-like, each selection entering the other\n\
+                      peaks' propensities, until no peak passes the cutoff; each\n\
+                      effect gets a credible set and each peak a PIP.\n\
+                      \n\
+                      Each cell that passes QC is a unit: within a cell state, a\n\
+                      peak's accessibility varies from cell to cell, and that is\n\
+                      what tells a causal peak from its neighbours. A peak's break\n\
+                      points are its counts 1, 2, ... (--break-points; default 1:\n\
+                      open or not). Genes are taken in blocks of --block-genes\n\
+                      consecutive genes; each peak's first propensities are fitted\n\
+                      once per block and shared by the block's genes in cis of it.\n\
+                      \n\
+                      {out}.causal_links.parquet has gene, peak, distance, theta, se,\n\
+                      z, pip and effect (the credible set holding the peak, -1 for\n\
+                      none); causal_effects, causal_break_points and causal_genes\n\
+                      hold the credible sets, break points and genes, and\n\
+                      {out}.causal.run.json the samples and flags.\n\
+                      \n\
+                      Example:\n\
+                      \x20 chickpea p2g --rna s.rna.zarr --atac s.atac.zarr \\\n\
+                      \x20     --gene-coords s.gene_coords.tsv.gz -o out/p2g",
+        after_long_help = ENV_HELP,
+        aliases = steps::P2G_ALIASES
+    )]
+    PeakToGene(Box<peak_to_gene::PeakToGeneArgs>),
 
     /// A finished run's per-group tables again, for other cell groups
     #[command(
@@ -242,6 +279,7 @@ fn main() -> anyhow::Result<()> {
     match &cli.commands {
         Commands::EmbedPeakToGene(args) => embed_peak_to_gene::run_embed_peak_to_gene(args),
         Commands::Regroup(args) => embed_peak_to_gene::run_regroup(args),
+        Commands::PeakToGene(args) => peak_to_gene::run_peak_to_gene(args),
         Commands::Mcp => legume_mcp::serve_in_project(
             legume_mcp::ServerInfo {
                 name: mcp::SERVER.into(),

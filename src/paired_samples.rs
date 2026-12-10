@@ -56,6 +56,20 @@ impl Sample {
     }
 }
 
+/// The samples of a command line: `data` told apart and paired by reading
+/// the files' rows, or else `rna` and `atac` paired by position.
+pub fn samples_of(
+    data: &[Box<str>],
+    rna: &[Box<str>],
+    atac: &[Box<str>],
+) -> anyhow::Result<Vec<Sample>> {
+    if data.is_empty() {
+        pair(rna, atac)
+    } else {
+        infer(data)
+    }
+}
+
 /// The samples of `rna` and `atac`, paired by position and named after
 /// their files.
 pub fn pair(rna: &[Box<str>], atac: &[Box<str>]) -> anyhow::Result<Vec<Sample>> {

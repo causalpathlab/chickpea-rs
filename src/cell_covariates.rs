@@ -13,7 +13,7 @@ use crate::paired_samples::Side;
 use data_beans::alg::random_projection::RandProjOps;
 use data_beans::bipartite_graph_embedding_input::BipartiteEmbeddingCells;
 use genomic_data::covariate::{
-    files, plain_batch, score_covariates, ColumnBlocks, CovariateArgs, Modelled,
+    files, plain_batch, score_covariates, ColumnBlocks, CovariateArgs, Modelled, Scored,
 };
 use nalgebra_sparse::CscMatrix;
 use rustc_hash::FxHashMap;
@@ -55,6 +55,36 @@ pub fn rna_rows(names: &[Box<str>]) -> Vec<usize> {
         .collect()
 }
 
+/// Every cell of `data` scored on `args`' covariates, on its RNA rows
+/// alone (`{gene}/rna`), so no block carries the peaks, but for the rows
+/// `leave_out` (such as one chromosome's genes, so no score carries a
+/// tested gene); `None` when no covariate is asked for or none scores (the
+/// reason logged).
+///
+/// # Errors
+/// A malformed `--covariate`, a covariate named that cannot be scored, or
+/// counts that cannot be read.
+pub fn score_rna_rows(
+    data: &SparseIoVec,
+    args: &CovariateArgs,
+    leave_out: &[usize],
+) -> anyhow::Result<Option<Scored>> {
+    if !args.is_on()? {
+        return Ok(None);
+    }
+    let rna = rna_rows(&data.row_names()?);
+    if rna.is_empty() {
+        args.unsupported("no RNA rows to score")?;
+        return Ok(None);
+    }
+    let mut genes = data.clone_for_collapse();
+    let mut keep = vec![false; data.num_rows()];
+    rna.iter().for_each(|&r| keep[r] = true);
+    leave_out.iter().for_each(|&r| keep[r] = false);
+    genes.mask_rows(&keep)?;
+    score_covariates(&Blocks(&genes), args, None, BLOCK)
+}
+
 /// Model `args`' covariates on `unified`'s cells and give each its
 /// `batch|cvK` label in place of its batch (the condition axis too, when it
 /// copied the batch axis). The cells are scored first; only when some
@@ -87,20 +117,9 @@ pub fn relabel_batches(
     }
     let plain = unified.batch_labels();
     let data = unified.count_backend();
-    let rna = rna_rows(&data.row_names()?);
-    if rna.is_empty() {
-        args.unsupported("no RNA rows to score")?;
-        return Ok(None);
-    }
-    // Scored on a view of the RNA rows alone, so no block carries the peaks.
-    let mut genes = data.clone_for_collapse();
-    let mut keep = vec![false; data.num_rows()];
-    rna.iter().for_each(|&r| keep[r] = true);
-    genes.mask_rows(&keep)?;
-    let Some(scored) = score_covariates(&Blocks(&genes), args, None, BLOCK)? else {
+    let Some(scored) = score_rna_rows(data, args, &[])? else {
         return Ok(None);
     };
-    drop(genes);
     // Over every row, peaks too: the like-cell groups are the cells' states.
     let proj_kn = data
         .project_columns_with_batch_correction_seeded(proj_dim, Some(BLOCK), Some(&plain), seed)?

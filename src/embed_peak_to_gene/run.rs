@@ -3,15 +3,12 @@
 use super::joint_embedding::{JointEmbeddingConfig, JointEmbeddingInput};
 use super::link_tables::{run_links, table, tables, LinkConfig, LINKS};
 use crate::cell_covariates;
+use crate::cell_qc::qc_passing_cells;
 use crate::cis_candidates::AbcKernel;
 use crate::common::*;
-use crate::gene_positions::load_gene_coords_tsv;
-use crate::paired_samples::{infer, pair, peak_rows, same_rows, Sample, Side};
+use crate::gene_positions::load_positions;
+use crate::paired_samples::{pair, same_rows, samples_of, Sample, Side};
 use crate::run_record::{run_record, write_run_record};
-use data_beans::qc_lib::QcReport;
-use data_beans::sparse_io::open_sparse_matrix_by_path;
-use genomic_data::coordinates::load_gene_tss;
-use rustc_hash::FxHashSet;
 
 #[derive(Args, Debug, serde::Serialize)]
 #[command(group = clap::ArgGroup::new("positions")
@@ -261,11 +258,7 @@ impl EmbedPeakToGeneArgs {
     /// The samples: `--data` told apart and paired by reading the files'
     /// rows, or `--rna` and `--atac` paired by position.
     pub fn samples(&self) -> anyhow::Result<Vec<Sample>> {
-        if self.data.is_empty() {
-            pair(&self.rna, &self.atac)
-        } else {
-            infer(&self.data)
-        }
+        samples_of(&self.data, &self.rna, &self.atac)
     }
 
     /// Refuse `--rna` and `--atac` that do not pair, reading no file (the
@@ -318,70 +311,12 @@ pub fn run_embed_peak_to_gene(args: &EmbedPeakToGeneArgs) -> anyhow::Result<()> 
     let samples = args.samples()?;
     let gene_names = same_rows(&samples, Side::Rna)?;
     let peak_names = same_rows(&samples, Side::Atac)?;
-    let positions = match (&args.gene_coords, &args.gff_file) {
-        (Some(tsv), _) => load_gene_coords_tsv(tsv, &gene_names)?,
-        (None, Some(gff)) => load_gene_tss(gff, &gene_names)?,
-        (None, None) => unreachable!("clap requires --gene-coords or --gff-file"),
-    };
-    let placed = positions.iter().filter(|p| p.is_some()).count();
-    info!(
-        "Gene positions: {placed} of {} RNA genes placed",
-        gene_names.len()
-    );
-    anyhow::ensure!(
-        placed > 0,
-        "none of the {} RNA genes has a position in {}: do the gene names match?",
-        gene_names.len(),
-        args.gene_coords
-            .as_deref()
-            .or(args.gff_file.as_deref())
-            .unwrap_or("the gene positions")
-    );
-
-    let keep: Option<FxHashSet<Box<str>>> = match args.qc.to_config() {
-        Some(cfg) => {
-            // Each sample by itself, its cells named as the run names them.
-            let mut keep = FxHashSet::default();
-            let mut all: Option<(Vec<Box<str>>, QcReport)> = None;
-            for s in &samples {
-                let rna = open_sparse_matrix_by_path(&s.rna)?;
-                let barcodes: Vec<Box<str>> = rna
-                    .column_names()?
-                    .iter()
-                    .map(|b| s.cell(b).into())
-                    .collect();
-                // A mixed file's genes alone: its peaks are not genes.
-                let genes = s.mixed().then(|| rna.row_names()).transpose()?;
-                let mut v = SparseIoVec::new();
-                v.push(Arc::from(rna), None)?;
-                if let Some(names) = genes {
-                    let keep: Vec<bool> = peak_rows(&names).iter().map(|p| !p).collect();
-                    v.mask_rows(&keep)?;
-                }
-                let report = data_beans::qc_lib::compute_qc(&v, &cfg, None)?;
-                keep.extend(
-                    report
-                        .emit_idx_unmasked()
-                        .into_iter()
-                        .map(|c| barcodes[c].clone()),
-                );
-                all = Some(match all {
-                    None => (barcodes, report),
-                    Some((mut cells, mut both)) => {
-                        cells.extend(barcodes);
-                        append(&mut both, report);
-                        (cells, both)
-                    }
-                });
-            }
-            if let (Some(path), Some((cells, report))) = (&args.qc.qc_report, &all) {
-                data_beans::qc_lib::write_qc_report(path, cells, report)?;
-                info!("Wrote the per-cell QC report: {path}");
-            }
-            Some(keep)
-        }
-        None => None,
-    };
+    let positions = load_positions(
+        args.gene_coords.as_deref(),
+        args.gff_file.as_deref(),
+        &gene_names,
+    )?;
+    let keep = qc_passing_cells(&samples, &args.qc)?;
 
     let kernel = AbcKernel {
         window: args.cis_window,
@@ -431,24 +366,6 @@ pub fn run_embed_peak_to_gene(args: &EmbedPeakToGeneArgs) -> anyhow::Result<()> 
         table(&args.out, LINKS)
     );
     write_run_record(&args.out, &samples, args.groups.as_deref(), args.flags())
-}
-
-/// `more`'s cells after `report`'s: the samples' reports as one, of the
-/// same genes.
-fn append(report: &mut QcReport, more: QcReport) {
-    report.train_keep.extend(more.train_keep);
-    report.near_empty.extend(more.near_empty);
-    report.n_genes.extend(more.n_genes);
-    report.total_counts.extend(more.total_counts);
-    for (to, from) in [
-        (&mut report.mito_frac, more.mito_frac),
-        (&mut report.ribo_frac, more.ribo_frac),
-    ] {
-        if let (Some(to), Some(from)) = (to.as_mut(), from) {
-            to.extend(from);
-        }
-    }
-    report.n_cells_dropped += more.n_cells_dropped;
 }
 
 #[cfg(test)]

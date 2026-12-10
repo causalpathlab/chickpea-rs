@@ -6,6 +6,7 @@
 
 use crate::embed_peak_to_gene::link_tables::{is_run, prefix_of};
 use crate::embed_peak_to_gene::{EmbedPeakToGeneArgs, RegroupArgs};
+use crate::peak_to_gene::PeakToGeneArgs;
 use clap::{Arg, ArgMatches, Args, Command, FromArgMatches, ValueHint};
 use legume_mcp::cli::settable;
 use std::path::{Path, PathBuf};
@@ -51,6 +52,20 @@ pub const EMBED_P2G: Step = Step {
     data: true,
 };
 
+/// peak-to-gene's other names on the command line.
+pub const P2G_ALIASES: [&str; 1] = ["p2g"];
+
+/// peak-to-gene: causal cis links.
+pub const P2G: Step = Step {
+    name: "peak-to-gene",
+    aliases: &P2G_ALIASES,
+    about: "Causal cis links: fine-map each gene's cis peaks on cells",
+    build: built::<PeakToGeneArgs>,
+    outputs: p2g_outputs,
+    inputs: &["gene-coords", "gff-file", "batch", "out"],
+    data: true,
+};
+
 /// regroup.
 pub const REGROUP: Step = Step {
     name: "regroup",
@@ -63,7 +78,7 @@ pub const REGROUP: Step = Step {
 };
 
 /// The steps, in the order `chickpea run` offers them.
-pub const STEPS: &[Step] = &[EMBED_P2G, REGROUP];
+pub const STEPS: &[Step] = &[EMBED_P2G, REGROUP, P2G];
 
 /// The step named `name` (a subcommand or one of its aliases).
 pub fn step(name: &str) -> anyhow::Result<&'static Step> {
@@ -88,6 +103,14 @@ pub fn built<A: Args>(name: &'static str) -> Command {
 /// before a run, its `--rna` and `--atac` paired.
 pub fn embed_p2g_outputs(m: &ArgMatches) -> anyhow::Result<Vec<PathBuf>> {
     let args = EmbedPeakToGeneArgs::from_arg_matches(m)?;
+    args.check_pairs()?;
+    Ok(args.outputs())
+}
+
+/// The files a peak-to-gene line, parsed as `m`,
+/// writes: checked as before a run, its `--rna` and `--atac` paired.
+pub fn p2g_outputs(m: &ArgMatches) -> anyhow::Result<Vec<PathBuf>> {
+    let args = PeakToGeneArgs::from_arg_matches(m)?;
     args.check_pairs()?;
     Ok(args.outputs())
 }
@@ -180,7 +203,7 @@ mod tests {
     #[test]
     fn a_step_is_found_by_its_alias() {
         assert_eq!(step("embed-p2g").unwrap().name, "embed-peak-to-gene");
-        assert!(step("p2g").is_err() && step("peak-to-gene").is_err());
+        assert_eq!(step("p2g").unwrap().name, "peak-to-gene");
         assert!(step("nope").is_err());
     }
 
