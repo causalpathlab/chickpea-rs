@@ -99,7 +99,7 @@ fn every_method_scores_every_cis_pair() {
     for (method, stem, extra) in [
         ("abc", "abc", &[][..]),
         ("corr", "corr", &[]),
-        ("ols", "ols", &["--num-pcs", "2"]),
+        ("ols", "ols", &[]),
         ("scarlink", "scarlink", &[]),
     ] {
         let out = run_method(dir.path(), fixture.clone(), method, extra);
@@ -118,10 +118,50 @@ fn every_method_scores_every_cis_pair() {
         }
         let record = std::fs::read_to_string(format!("{out}.{stem}.run.json")).unwrap();
         let record: serde_json::Value = serde_json::from_str(&record).unwrap();
-        assert_eq!(record["flags"]["num_pcs"].is_null(), method != "ols");
+        // no confounders, so none recorded
+        assert!(record["flags"]["num_pcs"].is_null(), "{method}");
+        if method == "ols" {
+            assert_eq!(record["flags"]["adjust"], false);
+        }
         // no causal tables
         assert!(!std::path::Path::new(&format!("{out}.causal_links.parquet")).exists());
     }
+}
+
+#[test]
+fn ols_adjusts_for_the_confounders_only_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = write_fixture(dir.path());
+    let genes = write_gene_coords(dir.path());
+    let ols = |out: &str, flags: &[&str]| {
+        chickpea()
+            .args(["p2g", "ols"])
+            .args(flags)
+            .args(["--rna", &fixture.0, "--atac", &fixture.1])
+            .args(["--gene-coords", &genes, "--cis-window", "10000", "-o", out])
+            .output()
+            .unwrap()
+    };
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let (plain, adjusted) = (path("plain"), path("adjusted"));
+    assert_ok(&ols(&plain, &[]));
+    // the same confounder flags (their defaults), now used
+    assert_ok(&ols(&adjusted, &["--adjust"]));
+    let (_, p) = read(&plain, "ols_links", &[], &["score", "z"]);
+    let (_, a) = read(&adjusted, "ols_links", &[], &["score", "z"]);
+    assert_eq!(p[0].len(), a[0].len());
+    assert!(p[0].iter().chain(&a[0]).all(|v| v.is_finite()));
+    assert_ne!(p[0], a[0], "--adjust changes the effects");
+    for (out, adjust) in [(&plain, false), (&adjusted, true)] {
+        let record = std::fs::read_to_string(format!("{out}.ols.run.json")).unwrap();
+        let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(record["flags"]["adjust"], adjust);
+        assert_eq!(record["flags"]["num_pcs"].is_null(), !adjust);
+    }
+    // a confounder flag without --adjust is refused, not ignored
+    let st = ols(&path("refused"), &["--num-pcs", "2"]);
+    assert!(!st.status.success());
+    assert!(String::from_utf8_lossy(&st.stderr).contains("--adjust"));
 }
 
 #[test]

@@ -97,7 +97,7 @@ enum Commands {
                       \n\
                       \x20 natto     causal links fine-mapped on cells (PIPs, credible sets)\n\
                       \x20 scarlink  SCARlink's non-negative Poisson model of each gene\n\
-                      \x20 ols       least squares on each peak, adjusted for the confounders\n\
+                      \x20 ols       least squares on each peak (--adjust: and the confounders)\n\
                       \x20 corr      Pearson correlation of expression and accessibility\n\
                       \x20 corr-bg   that against matched background peaks (as Signac)\n\
                       \x20 abc       the ABC contact share (distance alone)\n\
