@@ -1,24 +1,31 @@
-//! `chickpea peak-to-gene` as a user runs it, on the shared fixture.
+//! `chickpea peak-to-gene <method>` as a user runs it, on the shared fixture.
 
 use crate::common::{
     self, assert_ok, chickpea, write_fixture, write_fixture_with_background, write_gene_coords,
 };
 use legume_numeric::matrix::parquet::read_table_columns;
 
-/// `chickpea peak-to-gene` on the fixture written to `dir`, with a window
-/// that reaches each gene's own two peaks only, then `extra`; the out prefix.
+/// `chickpea peak-to-gene natto` on the fixture written to `dir`, with a
+/// window that reaches each gene's own two peaks only, then `extra`; the
+/// out prefix.
 fn run_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
-    run_p2g_on(dir, write_fixture(dir), extra)
+    let natto = ["--num-pcs", "2", "--min-arm", "5", "--min-ess", "5"];
+    run_method(dir, write_fixture(dir), "natto", &[&natto, extra].concat())
 }
 
-/// [`run_p2g`] on the fixture `(rna, atac)` already written to `dir`.
-fn run_p2g_on(dir: &std::path::Path, (rna, atac): (String, String), extra: &[&str]) -> String {
+/// `chickpea peak-to-gene {method}` on the fixture `(rna, atac)` already
+/// written to `dir`, with that window, then `extra`; the out prefix.
+fn run_method(
+    dir: &std::path::Path,
+    (rna, atac): (String, String),
+    method: &str,
+    extra: &[&str],
+) -> String {
     let genes = write_gene_coords(dir);
     let out = dir.join("run").to_string_lossy().into_owned();
     let st = chickpea()
-        .args(["peak-to-gene", "--rna", &rna, "--atac", &atac])
+        .args(["peak-to-gene", method, "--rna", &rna, "--atac", &atac])
         .args(["--gene-coords", &genes, "--cis-window", "10000", "-o", &out])
-        .args(["--num-pcs", "2", "--min-arm", "5", "--min-ess", "5"])
         .args(extra)
         .output()
         .unwrap();
@@ -66,74 +73,89 @@ fn peak_to_gene_writes_every_gene_and_cis_pair() {
 }
 
 #[test]
-fn baselines_score_the_causal_runs_own_pairs() {
+fn peak_to_gene_needs_a_method() {
     let dir = tempfile::tempdir().unwrap();
-    let out = run_p2g(dir.path(), &["--baselines", "abc,corr,ols,scarlink"]);
-    let (_, links) = read(&out, "causal_links", &[], &["gene_idx", "peak_idx"]);
-    let pairs: std::collections::BTreeSet<(i64, i64)> = links[0]
-        .iter()
-        .zip(&links[1])
-        .map(|(&g, &p)| (g as i64, p as i64))
-        .collect();
-    let (s, n) = read(
-        &out,
-        "causal_baselines",
-        &["method"],
-        &["gene_idx", "peak_idx", "score", "z", "fit"],
-    );
-    for method in ["abc", "corr", "ols", "scarlink"] {
-        let rows: Vec<usize> = (0..s[0].len()).filter(|&i| &*s[0][i] == method).collect();
-        let got: std::collections::BTreeSet<(i64, i64)> = rows
-            .iter()
-            .map(|&i| (n[0][i] as i64, n[1][i] as i64))
-            .collect();
-        assert_eq!(got, pairs, "{method}: the causal run's pairs");
-        assert_eq!(rows.len(), pairs.len(), "{method}: each pair once");
-        let finite = rows.iter().filter(|&&i| n[2][i].is_finite()).count();
-        assert!(finite > 0, "{method}: no score");
-        if method == "scarlink" {
-            assert!(rows.iter().any(|&i| n[4][i].is_finite()), "no fit");
-        } else {
-            assert!(rows.iter().all(|&i| n[4][i].is_nan()), "{method}: a fit");
-        }
+    let (rna, atac) = write_fixture(dir.path());
+    let st = chickpea()
+        .args(["peak-to-gene", "--rna", &rna, "--atac", &atac])
+        .output()
+        .unwrap();
+    assert!(!st.status.success());
+    let err = String::from_utf8_lossy(&st.stderr);
+    assert!(err.contains("<METHOD>"), "{err}");
+    // named alone, it lists them
+    let st = chickpea().arg("p2g").output().unwrap();
+    let help = String::from_utf8_lossy(&st.stderr);
+    for m in ["natto", "scarlink", "ols", "corr", "corr-bg", "abc"] {
+        assert!(help.contains(m), "{m}: {help}");
     }
-    let record = std::fs::read_to_string(format!("{out}.causal.run.json")).unwrap();
-    let record: serde_json::Value = serde_json::from_str(&record).unwrap();
-    assert_eq!(
-        record["flags"]["baselines"],
-        serde_json::json!(["abc", "corr", "ols", "scarlink"])
-    );
+}
+
+#[test]
+fn every_method_scores_every_cis_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = write_fixture(dir.path());
+    let pairs = common::N_GENES * common::PEAKS_PER_GENE;
+    for (method, stem, extra) in [
+        ("abc", "abc", &[][..]),
+        ("corr", "corr", &[]),
+        ("ols", "ols", &["--num-pcs", "2"]),
+        ("scarlink", "scarlink", &[]),
+    ] {
+        let out = run_method(dir.path(), fixture.clone(), method, extra);
+        let mut nums = vec!["gene_idx", "peak_idx", "score", "z"];
+        if method == "scarlink" {
+            nums.push("fit");
+        }
+        let (_, n) = read(&out, &format!("{stem}_links"), &["gene", "peak"], &nums);
+        assert_eq!(n[0].len(), pairs, "{method}: every pair");
+        for (&g, &p) in n[0].iter().zip(&n[1]) {
+            assert_eq!(p as usize / common::PEAKS_PER_GENE, g as usize, "{method}");
+        }
+        assert!(n[2].iter().all(|v| v.is_finite()), "{method}: {:?}", n[2]);
+        if method == "scarlink" {
+            assert!(n[4].iter().any(|f| f.is_finite()), "no fit");
+        }
+        let record = std::fs::read_to_string(format!("{out}.{stem}.run.json")).unwrap();
+        let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(record["flags"]["num_pcs"].is_null(), method != "ols");
+        // no causal tables
+        assert!(!std::path::Path::new(&format!("{out}.causal_links.parquet")).exists());
+    }
 }
 
 #[test]
 fn corr_bg_sets_each_pair_against_background_peaks() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = write_fixture_with_background(dir.path(), 40);
-    let out = run_p2g_on(
+    let out = run_method(dir.path(), fixture.clone(), "corr", &[]);
+    run_method(
         dir.path(),
         fixture,
-        &["--baselines", "corr,corr-bg", "--background-peaks", "10"],
+        "corr-bg",
+        &["--background-peaks", "10"],
     );
-    let (s, n) = read(
+    let (sc, c) = read(
         &out,
-        "causal_baselines",
-        &["method", "peak"],
+        "corr_links",
+        &["peak"],
+        &["gene_idx", "peak_idx", "score"],
+    );
+    let (sb, b) = read(
+        &out,
+        "corr_bg_links",
+        &["peak"],
         &["gene_idx", "peak_idx", "score", "z"],
     );
-    let rows = |m: &str| -> Vec<usize> { (0..s[0].len()).filter(|&i| &*s[0][i] == m).collect() };
-    let (corr, bg) = (rows("corr"), rows("corr-bg"));
-    assert_eq!(corr.len(), bg.len());
-    assert!(!bg.is_empty());
-    for (&c, &b) in corr.iter().zip(&bg) {
-        // the same pair, the same correlation
-        assert_eq!((n[0][c], n[1][c]), (n[0][b], n[1][b]));
-        assert_eq!(n[2][c], n[2][b]);
-        // the pairs are the planted cis peaks, never the chr2 background
-        assert!(s[1][b].starts_with("chr1:"), "{}", s[1][b]);
-    }
+    assert!(!b[0].is_empty());
+    // the same pairs, the same correlations
+    assert_eq!(c, b[..3]);
+    assert_eq!(sc, sb);
+    // the pairs are the planted cis peaks, never the chr2 background
+    assert!(sb[0].iter().all(|p| p.starts_with("chr1:")), "{:?}", sb[0]);
     // each planted peak tracks its program; the background is open at
     // random, so each z stands far above it
-    let z: Vec<f64> = bg.iter().map(|&i| n[3][i]).collect();
+    let z = &b[3];
     assert!(z.iter().all(|z| z.is_finite()), "{z:?}");
     assert!(z.iter().all(|&z| z > 5.0), "{z:?}");
 }
@@ -146,15 +168,14 @@ fn corr_bg_needs_peaks_on_other_chromosomes() {
     let genes = write_gene_coords(dir.path());
     let out = dir.path().join("run").to_string_lossy().into_owned();
     let st = chickpea()
-        .args(["peak-to-gene", "--rna", &rna, "--atac", &atac])
+        .args(["p2g", "corr-bg", "--rna", &rna, "--atac", &atac])
         .args(["--gene-coords", &genes, "--cis-window", "10000", "-o", &out])
-        .args(["--baselines", "corr-bg"])
         .output()
         .unwrap();
     assert!(!st.status.success());
     let err = String::from_utf8_lossy(&st.stderr);
     assert!(err.contains("--background-peaks"), "{err}");
-    assert!(!std::path::Path::new(&format!("{out}.causal_links.parquet")).exists());
+    assert!(!std::path::Path::new(&format!("{out}.corr_bg_links.parquet")).exists());
 }
 
 #[test]

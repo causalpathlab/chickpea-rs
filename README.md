@@ -6,9 +6,11 @@
 Peak-to-gene cis-regulatory linkage from paired single-cell RNA + ATAC, two
 ways: `chickpea embed-peak-to-gene` learns a joint gene, peak and cell
 embedding and reads links off it (which cis peaks co-vary with a gene);
-`chickpea peak-to-gene` fine-maps each gene's cis peaks causally, on cells
-(which cis peaks drive it; see [Causal links](#causal-links-peak-to-gene)).
-`chickpea link` runs the second, then the first over its causal links.
+`chickpea peak-to-gene <method>` links them by one of its methods: `natto`
+fine-maps each gene's cis peaks causally, on cells (which cis peaks drive
+it), and `scarlink`, `ols`, `corr`, `corr-bg` and `abc` score every cis pair
+(see [Peak-to-gene](#peak-to-gene-links-by-method)). `chickpea link` runs
+`peak-to-gene natto`, then the embedding over its causal links.
 
 RNA genes and ATAC peaks share one multiome feature axis, embedded like
 `senna bge --multiome`: a modality of at least `--module-only-min-rows` rows
@@ -169,7 +171,8 @@ Protocol on stdio:
 | `embed_p2g_run` | runs embed-peak-to-gene as a child `chickpea`, checked first, as a background job by default (follow it with `job_status` / `job_wait`); never writes over a run |
 | `embed_p2g_links` | a run's links, highest `score` first, for all genes or the ones named |
 | `embed_p2g_regroup` | a finished run's per-group tables for other cell groups, as `chickpea regroup` |
-| `p2g_flags`, `p2g_run`, `p2g_links` | the same for peak-to-gene: its flags, a run, and its causal links, highest `pip` first |
+| `p2g_{method}_flags`, `p2g_{method}_run` | the same for each peak-to-gene method (`natto`, `scarlink`, `ols`, `corr`, `corr_bg`, `abc`) |
+| `p2g_links` | a peak-to-gene run's links, the best first: natto's by `pip`, the others' by `\|z\|` (`abc`, `scarlink`: `score`); the method from the file given, or `method` |
 | `link_flags`, `link_run` | the same for `chickpea link` (read its links with `p2g_links` and `embed_p2g_links`) |
 | `view_open` | opens a run to look at: its genes, peaks and cell groups |
 | `view_genome` | the genes ranked genome-wide, as a figure (PNG or text) and a table |
@@ -203,9 +206,30 @@ It writes `{out}.rna.zarr`, `{out}.atac.zarr`, and `{out}.gene_coords.tsv.gz`
 (the `--gene-coords` input above). Optional `--reference-rna`/`--reference-atac`
 switch a modality to NB+copula sampling fitted from a real reference.
 
-## Causal links: peak-to-gene
+## Peak-to-gene: links by method
 
-`chickpea peak-to-gene` (alias `p2g`) treats each cis peak's accessibility
+`chickpea peak-to-gene <method>` (alias `p2g`) links each gene to its cis
+peaks by one method; each takes the same inputs, cell QC, cis window
+(`--cis-window`, `--max-cis`), `--region` and `--block-genes`, and reads the
+same cells and pairs, so a difference between two methods' links is their
+estimator's alone:
+
+| Method | Links | Writes |
+|--------|-------|--------|
+| `natto` | causal: PIPs and credible sets, fine-mapped on cells | `{out}.causal_*.parquet` |
+| `scarlink` | SCARlink's gene model (Mitra et al., *Nat Genet* 2024) | `{out}.scarlink_links.parquet` |
+| `ols` | least squares on each peak, adjusted for natto's confounders | `{out}.ols_links.parquet` |
+| `corr` | Pearson correlation over cells | `{out}.corr_links.parquet` |
+| `corr-bg` | that against matched background peaks, as Signac's `LinkPeaks` | `{out}.corr_bg_links.parquet` |
+| `abc` | the ABC contact share: distance alone | `{out}.abc_links.parquet` |
+
+Each also writes its record, `{out}.causal.run.json` for natto and
+`{out}.{method}.run.json` (`corr_bg` for `corr-bg`) for the others, so one
+prefix can hold every method's run and the embedding's.
+
+### Causal links: natto
+
+`chickpea peak-to-gene natto` treats each cis peak's accessibility
 as a treatment of its gene's expression, cell by cell: within a cell state,
 a peak's accessibility varies from cell to cell, and that tells a causal
 peak from its neighbours (pseudobulks would average it away).
@@ -222,7 +246,7 @@ peak from its neighbours (pseudobulks would average it away).
   (`--coverage`), and the selected effects enter every other peak's
   propensities, until no peak passes the cutoff (Bonferroni at 0.05 over
   the gene's peaks, or `--cutoff`). Each peak gets a PIP.
-- **Confounders**, per cell, never the embedding: log RNA and ATAC depth;
+- **Confounders** (`natto` and `ols`), per cell, never the embedding: log RNA and ATAC depth;
   batch; covariate shares (mito, ribo: `ln(1 + 10⁴ · share)` of the cell's
   whole expression); and, leaving the tested gene's chromosome out,
   covariate module scores (cycle, stress, ...), expression PCs
@@ -236,15 +260,14 @@ peak from its neighbours (pseudobulks would average it away).
   jobs.
 
 ```bash
-chickpea peak-to-gene \
+chickpea peak-to-gene natto \
   --rna sim.rna.zarr --atac sim.atac.zarr \
   --gene-coords sim.gene_coords.tsv.gz \
   -o out/p2g
 ```
 
 Inputs, cell QC and `--covariate` are as for `embed-peak-to-gene`. Outputs,
-all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`
-(so one prefix can hold both commands' runs):
+all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`:
 
 | File | Contents |
 |------|----------|
@@ -253,16 +276,16 @@ all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`
 | `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, and `ess` (effective cells of the thinner arm; no effect below `--min-ess`) |
 | `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds`, `cutoff`, and why it was `skipped` |
 | `causal_rounds` | with `--write-rounds`: every round's estimates |
-| `causal_baselines` | with `--baselines`: per `method`, gene and cis peak, its `score` and `z`, and the gene's `fit` |
 
-### Baselines
+### Scored links: scarlink, ols, corr, corr-bg, abc
 
-`--baselines` (comma-separated) also scores other methods on the same
-pairs and cells, so a difference between them is the estimator's alone:
+The other methods score every cis pair whose peak is open in some cell.
+Their table, `{out}.{method}_links.parquet`, has per pair `gene`, `peak`,
+`distance`, `score` and `z`, and for `scarlink` the gene's `fit`:
 
 | Method | `score` | `z` |
 |--------|---------|-----|
-| `abc` | the pair's ABC contact share (distance alone, no data) | — |
+| `abc` | the pair's ABC contact share among the gene's cis candidates (distance alone, no data) | — |
 | `corr` | Pearson correlation of expression (`log1p` per 10⁴) with the peak's counts | Fisher's `atanh(r)·sqrt(n−3)` |
 | `corr-bg` | the same correlation | against `--background-peaks` (200) peaks on other chromosomes matched on the cells they are open in and their width, as Signac's `LinkPeaks` (which also matches GC content) |
 | `ols` | least-squares effect of the peak open or not, adjusted for the same confounders | its Wald z |
@@ -280,18 +303,20 @@ types; this is the marginal score. For the paper's own comparison, run the
 original package on the same data.
 
 ```bash
-chickpea peak-to-gene ... --baselines abc,corr,corr-bg,ols,scarlink -o out/p2g
+chickpea p2g scarlink --rna sim.rna.zarr --atac sim.atac.zarr \
+  --gene-coords sim.gene_coords.tsv.gz -o out/p2g
+chickpea p2g corr-bg ... --background-peaks 200 -o out/p2g
 ```
 
 ### Causal links as the embedding's prior
 
-`embed-peak-to-gene --links out/p2g` takes a peak-to-gene run's links in
+`embed-peak-to-gene --links out/p2g` takes a peak-to-gene natto run's links in
 place of the ABC contact: each gene pools only its cis pairs with PIP of at
 least `--min-pip` (0.1), its prior each pair's share of the gene's PIP
 (written as `abc`, and the PIP as `pip`); a gene with no such pair pools
 nothing. The causal step
 never reads the embedding, so nothing goes round in a circle.
-`chickpea link` runs both under one prefix, peak-to-gene's flags and the
+`chickpea link` runs both under one prefix, natto's flags and the
 embedding's together (`chickpea link --help`), each step writing its own
 tables and record:
 

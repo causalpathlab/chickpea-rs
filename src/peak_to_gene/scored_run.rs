@@ -1,0 +1,325 @@
+//! `peak-to-gene {scarlink, ols, corr, corr-bg, abc}`: each scores every
+//! cis pair whose peak is open in some cell ([`super::pair_scores`]), in
+//! blocks of consecutive genes, into `{out}.{stem}_links.parquet` (`gene`,
+//! `peak`, their indices, `distance`, `score`, `z`, and for `scarlink` the
+//! gene's `fit`) and the run's record `{out}.{stem}.run.json`, `stem` the
+//! method's name with `_` for `-`.
+
+use super::causal_links::{f32s, Rows};
+use super::pair_scores::{GeneData, MethodSetup, PairScores, PeakFeatures, ScoredMethod, Scorer};
+use super::peak_exposures::SparseCounts;
+use super::run::{record_flags, with_prepared, ConfounderArgs, PeakToGeneArgs, Prepared};
+use crate::common::*;
+use crate::run_record::{run_record, write_run_record, RUN_JSON};
+use legume_numeric::matrix::parquet::{
+    peek_parquet_field_names, read_table_columns, write_table, Column,
+};
+use rayon::prelude::*;
+
+/// ols's flags: with the confounders it adjusts for.
+#[derive(Args, Debug, serde::Serialize)]
+pub struct OlsArgs {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub common: PeakToGeneArgs,
+
+    #[command(flatten, next_help_heading = "Confounders")]
+    #[serde(flatten)]
+    pub confounders: ConfounderArgs,
+}
+
+/// corr-bg's flags: with its background.
+#[derive(Args, Debug, serde::Serialize)]
+pub struct CorrBgArgs {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub common: PeakToGeneArgs,
+
+    #[arg(
+        long,
+        default_value_t = 200,
+        help = "Background peaks each pair's correlation is set against"
+    )]
+    pub background_peaks: usize,
+}
+
+/// A scored method's arguments: [`PeakToGeneArgs`] alone (scarlink, corr,
+/// abc), [`OlsArgs`] or [`CorrBgArgs`].
+pub trait ScoredMethodArgs: serde::Serialize {
+    fn common(&self) -> &PeakToGeneArgs;
+
+    /// The confounders, for the methods that adjust for them.
+    fn confounders(&self) -> Option<&ConfounderArgs> {
+        None
+    }
+
+    /// Background peaks per peak (corr-bg's).
+    fn background_peaks(&self) -> usize {
+        0
+    }
+
+    /// Every file the run is sure to write as `method`: its table, its
+    /// record, and the QC report when QC runs and one is asked for.
+    fn outputs(&self, method: ScoredMethod) -> Vec<std::path::PathBuf> {
+        let mut made = outputs_of(method, &self.common().out);
+        made.extend(self.common().inputs.qc_report());
+        made
+    }
+}
+
+impl ScoredMethodArgs for PeakToGeneArgs {
+    fn common(&self) -> &PeakToGeneArgs {
+        self
+    }
+}
+
+impl ScoredMethodArgs for OlsArgs {
+    fn common(&self) -> &PeakToGeneArgs {
+        &self.common
+    }
+
+    fn confounders(&self) -> Option<&ConfounderArgs> {
+        Some(&self.confounders)
+    }
+}
+
+impl ScoredMethodArgs for CorrBgArgs {
+    fn common(&self) -> &PeakToGeneArgs {
+        &self.common
+    }
+
+    fn background_peaks(&self) -> usize {
+        self.background_peaks
+    }
+}
+
+/// `method`'s links table at output prefix `out`.
+#[must_use]
+pub fn links_table(method: ScoredMethod, out: &str) -> String {
+    format!("{out}.{}_links.parquet", method.stem())
+}
+
+/// Every file a run of `method` at output prefix `out` writes: its table
+/// and its record.
+#[must_use]
+pub fn outputs_of(method: ScoredMethod, out: &str) -> Vec<std::path::PathBuf> {
+    vec![
+        links_table(method, out).into(),
+        run_record(&format!("{out}.{}", method.stem())).into(),
+    ]
+}
+
+/// The method and output prefix of a scored run, given its links table
+/// or its record.
+#[must_use]
+pub fn method_of(given: &str) -> Option<(ScoredMethod, &str)> {
+    ScoredMethod::ALL.into_iter().find_map(|m| {
+        let stem = m.stem();
+        given
+            .strip_suffix(&format!(".{stem}_links.parquet"))
+            .or_else(|| given.strip_suffix(&format!(".{stem}.{RUN_JSON}")))
+            .map(|out| (m, out))
+    })
+}
+
+/// One gene's scored pairs.
+struct GeneScores {
+    gene: usize,
+    peaks: Vec<usize>,
+    distance: Vec<i64>,
+    scores: PairScores,
+}
+
+/// Run `method` as `args` say.
+pub fn run_scored(method: ScoredMethod, args: &impl ScoredMethodArgs) -> anyhow::Result<()> {
+    let common = args.common();
+    with_prepared(common, args.confounders(), 2, |p| {
+        let setup = MethodSetup::new(
+            method,
+            p.counts,
+            (p.peak_rows, p.coords),
+            p.by_chr.keys().copied(),
+            (args.background_peaks(), common.seed),
+        )?;
+        let mut scored = Vec::new();
+        for (chr, chr_genes) in &p.by_chr {
+            let w = p.confounders_of(chr);
+            if let Some((_, names)) = &w {
+                info!("{chr}: confounders {}", names.join(", "));
+            }
+            let scorer = setup.for_chromosome(chr, w.as_ref().map(|(w, _)| w), p.counts)?;
+            for block in chr_genes.chunks(common.block_genes) {
+                scored.extend(score_block(p, &setup, &scorer, block)?);
+            }
+            info!(
+                "{chr}: {} genes done ({} so far)",
+                chr_genes.len(),
+                scored.len()
+            );
+        }
+        let out = &common.out;
+        write_links(method, out, p, &scored)?;
+        let pairs: usize = scored.iter().map(|s| s.peaks.len()).sum();
+        info!(
+            "Done: {pairs} pairs of {} genes → {}",
+            scored.len(),
+            links_table(method, out)
+        );
+        write_run_record(
+            &format!("{out}.{}", method.stem()),
+            p.samples,
+            None,
+            record_flags(args),
+        )
+    })
+}
+
+/// Score the genes `block` (consecutive, indices into the run's genes):
+/// their open cis peaks and expression read once, sparse; abc reads none.
+fn score_block(
+    p: &Prepared,
+    setup: &MethodSetup,
+    scorer: &Scorer,
+    block: &[usize],
+) -> anyhow::Result<Vec<GeneScores>> {
+    // Gene `g` with expression counts `expr` (None for abc).
+    let score_one = |g: usize,
+                     counts: &rustc_hash::FxHashMap<usize, SparseCounts>,
+                     expr: Option<SparseCounts>| {
+        let (mut peaks, mut distance, mut abc) = (Vec::new(), Vec::new(), Vec::new());
+        for (q, k) in p.cis_of(g) {
+            if setup.is_open(q) {
+                peaks.push(q);
+                distance.push(p.pairs.dist[k]);
+                abc.push(f64::from(p.pairs.weight[k]));
+            }
+        }
+        if peaks.is_empty() {
+            return None;
+        }
+        let peak_counts: Vec<&SparseCounts> = peaks.iter().filter_map(|q| counts.get(q)).collect();
+        let features: Vec<PeakFeatures> = peaks.iter().map(|&q| setup.features(q)).collect();
+        let y = expr.map_or_else(Vec::new, |c| p.counts.expression(&c));
+        let scores = scorer.score_gene(&GeneData {
+            y_log: &y,
+            peaks: &peak_counts,
+            abc: &abc,
+            features: &features,
+        });
+        Some(GeneScores {
+            gene: g,
+            peaks,
+            distance,
+            scores,
+        })
+    };
+    if matches!(scorer, Scorer::Abc) {
+        let none = rustc_hash::FxHashMap::default();
+        return Ok(block
+            .iter()
+            .filter_map(|&g| score_one(g, &none, None))
+            .collect());
+    }
+    let (peaks, counts) = p.block_peaks(block, |q| setup.is_open(q))?;
+    let counts = peaks.into_iter().zip(counts).collect();
+    let expr = p.block_gene_counts(block)?;
+    Ok(block
+        .par_iter()
+        .zip(expr)
+        .filter_map(|(&g, c)| score_one(g, &counts, Some(c)))
+        .collect())
+}
+
+fn write_links(
+    method: ScoredMethod,
+    out: &str,
+    p: &Prepared,
+    scored: &[GeneScores],
+) -> anyhow::Result<()> {
+    let mut rows = Rows::default();
+    let mut distance = Vec::new();
+    for s in scored {
+        for (&q, &d) in s.peaks.iter().zip(&s.distance) {
+            rows.push(p.genes, p.peaks, s.gene, q);
+            distance.push(d);
+        }
+    }
+    let score = f32s(scored.iter().flat_map(|s| s.scores.score.iter().copied()));
+    let z = f32s(scored.iter().flat_map(|s| s.scores.z.iter().copied()));
+    let fit = f32s(
+        scored
+            .iter()
+            .flat_map(|s| std::iter::repeat_n(s.scores.fit, s.peaks.len())),
+    );
+    let mut more = vec![
+        ("distance".into(), Column::I64(&distance)),
+        ("score".into(), Column::F32(&score)),
+        ("z".into(), Column::F32(&z)),
+    ];
+    if method == ScoredMethod::Scarlink {
+        more.push(("fit".into(), Column::F32(&fit)));
+    }
+    write_table(&links_table(method, out), &rows.columns(more))
+}
+
+/// A scored run's links table as it has them, a row per pair.
+#[derive(Clone, Debug, Default)]
+pub struct ScoredLinkColumns {
+    pub gene: Vec<Box<str>>,
+    pub peak: Vec<Box<str>>,
+    pub distance: Vec<f64>,
+    pub score: Vec<f64>,
+    pub z: Vec<f64>,
+    /// scarlink's per-gene fit, on each of its rows.
+    pub fit: Option<Vec<f64>>,
+}
+
+/// Read a scored run's links table `file`.
+///
+/// # Errors
+/// A missing or malformed table.
+pub fn read_links(file: &str) -> anyhow::Result<ScoredLinkColumns> {
+    let read = || -> anyhow::Result<ScoredLinkColumns> {
+        let has_fit = peek_parquet_field_names(file)?
+            .iter()
+            .any(|f| f.as_ref() == "fit");
+        let mut nums = vec!["distance", "score", "z"];
+        if has_fit {
+            nums.push("fit");
+        }
+        let (s, mut n) = read_table_columns(file, &["gene", "peak"], &nums)?;
+        let fit = if has_fit { n.pop() } else { None };
+        let (Ok([gene, peak]), Ok([distance, score, z])) =
+            (<[_; 2]>::try_from(s), <[_; 3]>::try_from(n))
+        else {
+            unreachable!("the columns asked for")
+        };
+        Ok(ScoredLinkColumns {
+            gene,
+            peak,
+            distance,
+            score,
+            z,
+            fit,
+        })
+    };
+    read().map_err(|e| anyhow::anyhow!("{file}: {e:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_runs_method_and_prefix_are_found_from_its_files() {
+        assert_eq!(
+            method_of("out/r.corr_bg_links.parquet"),
+            Some((ScoredMethod::CorrBg, "out/r"))
+        );
+        assert_eq!(
+            method_of("out/r.scarlink.run.json"),
+            Some((ScoredMethod::Scarlink, "out/r"))
+        );
+        assert_eq!(method_of("out/r.causal_links.parquet"), None);
+    }
+}

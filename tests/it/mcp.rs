@@ -140,8 +140,13 @@ fn lists_its_tools() {
         "embed_p2g_flags",
         "embed_p2g_run",
         "embed_p2g_links",
-        "p2g_flags",
-        "p2g_run",
+        "p2g_natto_flags",
+        "p2g_natto_run",
+        "p2g_scarlink_run",
+        "p2g_ols_run",
+        "p2g_corr_run",
+        "p2g_corr_bg_run",
+        "p2g_abc_run",
         "p2g_links",
         "link_flags",
         "link_run",
@@ -524,19 +529,19 @@ fn a_causal_run_then_the_embedding_over_it() {
     p2g["flags"] = json!({"cis-window": 10000, "num-pcs": 2, "min-arm": 5, "min-ess": 5});
     p2g["background"] = json!(false);
     let err = s
-        .call("p2g_run", {
+        .call("p2g_natto_run", {
             let mut a = p2g.clone();
             a["groups"] = json!("g.tsv");
             a
         })
         .unwrap_err();
     assert!(err.contains("takes no groups"), "{err}");
-    let done = s.call("p2g_run", p2g.clone()).unwrap();
+    let done = s.call("p2g_natto_run", p2g.clone()).unwrap();
     assert!(
         done["command"]
             .as_str()
             .unwrap()
-            .starts_with("chickpea peak-to-gene "),
+            .starts_with("chickpea peak-to-gene natto "),
         "{done}"
     );
     let links = s.call("p2g_links", json!({"out": out, "top": 5})).unwrap();
@@ -545,8 +550,58 @@ fn a_causal_run_then_the_embedding_over_it() {
     let pip: Vec<f64> = rows.iter().map(|r| r["pip"].as_f64().unwrap()).collect();
     assert!(pip.windows(2).all(|w| w[0] >= w[1]), "{pip:?}");
     // a second run is never written over the first
-    let err = s.call("p2g_run", p2g).unwrap_err();
+    let err = s.call("p2g_natto_run", p2g).unwrap_err();
     assert!(err.contains("exists"), "{err}");
+
+    // another method at the same prefix, read by the same tool
+    let mut corr = inputs.clone();
+    corr["flags"] = json!({"cis-window": 10000});
+    corr["background"] = json!(false);
+    let done = s.call("p2g_corr_run", corr).unwrap();
+    assert!(
+        done["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("chickpea peak-to-gene corr "),
+        "{done}"
+    );
+    // its note points at its own table
+    let note = done["note"].as_str().unwrap();
+    assert!(note.contains(".corr_links.parquet"), "{note}");
+    let links = s
+        .call("p2g_links", json!({"out": out, "method": "corr", "top": 3}))
+        .unwrap();
+    assert_eq!(links["method"], "corr");
+    let z: Vec<f64> = links["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["z"].as_f64().unwrap())
+        .collect();
+    assert_eq!(z.len(), 3);
+    assert!(z.windows(2).all(|w| w[0].abs() >= w[1].abs()), "{z:?}");
+    let by_file = s
+        .call(
+            "p2g_links",
+            json!({"out": format!("{out}.corr_links.parquet"), "top": 3}),
+        )
+        .unwrap();
+    assert_eq!(by_file["links"], links["links"]);
+    // a file names its method: another asked of it is refused
+    let err = s
+        .call(
+            "p2g_links",
+            json!({"out": format!("{out}.causal_links.parquet"), "method": "corr"}),
+        )
+        .unwrap_err();
+    assert!(err.contains("natto run's, not corr's"), "{err}");
+    let err = s
+        .call(
+            "p2g_links",
+            json!({"out": format!("{out}.corr_links.parquet"), "method": "ols"}),
+        )
+        .unwrap_err();
+    assert!(err.contains("not ols"), "{err}");
 
     // the embedding over the causal links, at the same prefix
     let mut embed = inputs.clone();

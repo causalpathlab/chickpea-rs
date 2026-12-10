@@ -12,7 +12,7 @@ pub mod draw;
 pub mod pick;
 pub mod worker;
 
-pub use crate::steps::{step, Step, STEPS};
+pub use crate::steps::{step, step_of_line, Step, STEPS};
 use clap::Args;
 use std::path::PathBuf;
 
@@ -20,19 +20,30 @@ use std::path::PathBuf;
 /// checked as chickpea parses it and its files to read there; clap's
 /// complaint, on one line, if it refuses the line.
 pub fn checked(step: &Step, argv: &[String]) -> Result<Vec<PathBuf>, String> {
+    let cmd = step.command();
+    let m = parse(step, &cmd, argv)?;
+    crate::steps::checked(step, &cmd, &m)
+}
+
+/// `argv` (`step`'s flags) as its command line `cmd` parses them; clap's
+/// complaint, on one line, if it refuses them.
+pub fn parse(
+    step: &Step,
+    cmd: &clap::Command,
+    argv: &[String],
+) -> Result<clap::ArgMatches, String> {
+    // clap takes the first word for the program's name
     let line: Vec<String> = std::iter::once(step.name.to_string())
         .chain(argv.iter().cloned())
         .collect();
-    let cmd = step.command();
-    let m = legume_tui::form::parse(&cmd, &line)?;
-    crate::steps::checked(step, &cmd, &m)
+    legume_tui::form::parse(cmd, &line)
 }
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
     /// A step to run at once, as typed after `chickpea`:
     /// `-- embed-peak-to-gene --rna r.zarr --atac a.zarr ...`; its name alone
-    /// (`-- regroup`) opens its form
+    /// (`-- regroup`, `-- p2g natto`) opens its form
     #[arg(last = true, value_name = "STEP")]
     pub step: Vec<String>,
 
@@ -41,10 +52,10 @@ pub struct RunArgs {
 }
 
 impl RunArgs {
-    /// The session to run in. A step given starts a new one; started with
-    /// none, live sessions are offered first.
-    pub fn session(&self) -> legume_tui::Options {
-        self.session.options(self.step.len() > 1)
+    /// The session to run in: a step `given` whole starts a new one;
+    /// started with none, live sessions are offered first.
+    pub fn session(&self, given: bool) -> legume_tui::Options {
+        self.session.options(given)
     }
 }
 

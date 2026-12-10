@@ -90,48 +90,38 @@ enum Commands {
     )]
     EmbedPeakToGene(Box<embed_peak_to_gene::EmbedPeakToGeneArgs>),
 
-    /// Causal cis links: fine-map each gene's cis peaks on cells
+    /// Peak-to-gene links by one of its methods: natto, scarlink, ols, corr, corr-bg, abc
     #[command(
-        long_about = "Causal cis links: fine-map each gene's cis peaks on cells.\n\
+        long_about = "Peak-to-gene links of each gene's cis peaks by one of its methods,\n\
+                      each on the same cells (those that pass QC) and cis pairs:\n\
                       \n\
-                      Each cis peak's accessibility is a treatment of its gene's\n\
-                      expression. Its effect is a Hajek contrast at each of its break\n\
-                      points, weighted by cross-fitted propensities on the confounders:\n\
-                      each cell's RNA and ATAC depth, batch, covariate shares (mito,\n\
-                      ribo) and module scores, expression PCs and accessibility LSI;\n\
-                      module scores, PCs and LSI over the other chromosomes' genes\n\
-                      and peaks only (never the embedding). Peaks are selected one\n\
-                      effect at a time, SuSiE-like, each selection entering the other\n\
-                      peaks' propensities, until no peak passes the cutoff; each\n\
-                      effect gets a credible set and each peak a PIP.\n\
-                      \n\
-                      Each cell that passes QC is a unit: within a cell state, a\n\
-                      peak's accessibility varies from cell to cell, and that is\n\
-                      what tells a causal peak from its neighbours. A peak's break\n\
-                      points are its counts 1, 2, ... (--break-points; default 1:\n\
-                      open or not). Genes are taken in blocks of --block-genes\n\
-                      consecutive genes; each peak's first propensities are fitted\n\
-                      once per block and shared by the block's genes in cis of it.\n\
-                      \n\
-                      {out}.causal_links.parquet has gene, peak, distance, theta, se,\n\
-                      z, pip and effect (the credible set holding the peak, -1 for\n\
-                      none); causal_effects, causal_break_points and causal_genes\n\
-                      hold the credible sets, break points and genes, and\n\
-                      {out}.causal.run.json the samples and flags.\n\
+                      \x20 natto     causal links fine-mapped on cells (PIPs, credible sets)\n\
+                      \x20 scarlink  SCARlink's non-negative Poisson model of each gene\n\
+                      \x20 ols       least squares on each peak, adjusted for the confounders\n\
+                      \x20 corr      Pearson correlation of expression and accessibility\n\
+                      \x20 corr-bg   that against matched background peaks (as Signac)\n\
+                      \x20 abc       the ABC contact share (distance alone)\n\
                       \n\
                       Example:\n\
-                      \x20 chickpea p2g --rna s.rna.zarr --atac s.atac.zarr \\\n\
+                      \x20 chickpea p2g natto --rna s.rna.zarr --atac s.atac.zarr \\\n\
                       \x20     --gene-coords s.gene_coords.tsv.gz -o out/p2g",
         after_long_help = ENV_HELP,
-        aliases = steps::P2G_ALIASES
+        aliases = steps::P2G_ALIASES,
+        subcommand_required = true,
+        arg_required_else_help = true,
+        subcommand_value_name = "METHOD",
+        subcommand_help_heading = "Methods"
     )]
-    PeakToGene(Box<peak_to_gene::PeakToGeneArgs>),
+    PeakToGene {
+        #[command(subcommand)]
+        method: peak_to_gene::PeakToGeneMethod,
+    },
 
     /// Causal cis links, then the embedding with them as its gate prior
     #[command(
         long_about = "Causal cis links, then the embedding with them as its gate prior.\n\
                       \n\
-                      Runs peak-to-gene, then embed-peak-to-gene --links on its\n\
+                      Runs peak-to-gene natto, then embed-peak-to-gene --links on its\n\
                       causal links, under one output prefix: the embedding pools\n\
                       each gene's cis pairs with PIP at least --min-pip, its prior\n\
                       each pair's share of the gene's PIP, in place of the ABC\n\
@@ -299,7 +289,7 @@ fn main() -> anyhow::Result<()> {
     match &cli.commands {
         Commands::EmbedPeakToGene(args) => embed_peak_to_gene::run_embed_peak_to_gene(args),
         Commands::Regroup(args) => embed_peak_to_gene::run_regroup(args),
-        Commands::PeakToGene(args) => peak_to_gene::run_peak_to_gene(args),
+        Commands::PeakToGene { method } => peak_to_gene::run_peak_to_gene(method),
         Commands::Link(args) => chickpea::link::run_link(args),
         Commands::Mcp => legume_mcp::serve_in_project(
             legume_mcp::ServerInfo {

@@ -1,8 +1,8 @@
-//! The baselines `peak-to-gene --baselines` scores beside the causal
-//! fine-mapping, on its own pairs and cells, so any difference is the
-//! estimator's:
+//! The methods of `peak-to-gene` other than natto, each scoring every cis
+//! pair of a gene from the same cells:
 //!
-//! - `abc`: the pair's ABC contact share (distance alone), no data;
+//! - `abc`: the pair's ABC contact share among the gene's cis candidates
+//!   (distance alone), no data;
 //! - `corr`: Pearson correlation over the cells of the gene's expression
 //!   (`log1p` per 10^4) with the peak's counts; `z` is Fisher's
 //!   `atanh(r) sqrt(n - 3)`;
@@ -10,14 +10,12 @@
 //!   `LinkPeaks`: `z = (r - mean) / sd` of the gene's correlations with
 //!   peaks on other chromosomes matched on the cells they are open in and
 //!   their width (Signac matches GC content too; there is no sequence here);
-//! - `ols`: least squares of expression on the peak open or not (at its
-//!   first break point) and the causal run's confounders `W`, with its Wald
-//!   `z`: the same confounders and exposure, a parametric outcome model in
-//!   place of the propensity-weighted contrast;
+//! - `ols`: least squares of expression on the peak open or not and the
+//!   confounders `W`, as natto adjusts for them, with its Wald `z`;
 //! - `scarlink`: SCARlink's gene model ([`super::scarlink`]).
 //!
-//! A run's [`BaselineSetup`] makes each chromosome's [`Scorers`]: every
-//! method with what it reads for that chromosome's genes.
+//! A run's [`MethodSetup`] makes each chromosome's [`Scorer`]: the method
+//! with what it reads for that chromosome's genes.
 
 use super::cell_counts::CellCounts;
 use super::peak_exposures::SparseCounts;
@@ -26,12 +24,10 @@ use super::scarlink::{scarlink_gene, CellSplit};
 use genomic_data::coordinates::{chr_stripped, PeakCoord};
 use nalgebra::{DMatrix, DVector};
 use statrs::statistics::Statistics;
-use std::cell::OnceCell;
 
-/// A baseline method.
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Baseline {
+/// A method that scores pairs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScoredMethod {
     Abc,
     Corr,
     CorrBg,
@@ -39,22 +35,56 @@ pub enum Baseline {
     Scarlink,
 }
 
-impl Baseline {
-    /// Its name, as the flag and the table have it.
+impl ScoredMethod {
+    /// Every one, in the order `peak-to-gene` lists them.
+    pub const ALL: [Self; 5] = [
+        Self::Scarlink,
+        Self::Ols,
+        Self::Corr,
+        Self::CorrBg,
+        Self::Abc,
+    ];
+
+    /// The one whose subcommand is `name`.
     #[must_use]
-    pub fn name(self) -> Box<str> {
-        clap::ValueEnum::to_possible_value(&self)
-            .expect("no variant is skipped")
-            .get_name()
-            .into()
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.name() == name)
+    }
+
+    /// Its subcommand.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Abc => "abc",
+            Self::Corr => "corr",
+            Self::CorrBg => "corr-bg",
+            Self::Ols => "ols",
+            Self::Scarlink => "scarlink",
+        }
+    }
+
+    /// Its files' stem: `{out}.{stem}_links.parquet`, `{out}.{stem}.run.json`
+    /// (its name, `_` for `-`).
+    #[must_use]
+    pub fn stem(self) -> &'static str {
+        match self {
+            Self::CorrBg => "corr_bg",
+            m => m.name(),
+        }
+    }
+
+    /// Whether its links rank by `z` (else by `score`: `abc` has no `z`,
+    /// and `scarlink`'s is its score standardized per gene).
+    #[must_use]
+    pub fn ranks_by_z(self) -> bool {
+        matches!(self, Self::Corr | Self::CorrBg | Self::Ols)
     }
 }
 
-/// One method's scores of a gene's peaks.
+/// A method's scores of a gene's pairs.
 #[derive(Debug, Clone)]
-pub struct MethodScores {
-    pub method: Baseline,
-    /// Per peak: the method's score (`abc` share, `r`, OLS effect, mean
+pub struct PairScores {
+    /// Per pair: the method's score (`abc` share, `r`, OLS effect, mean
     /// absolute Shapley value) and its `z` (NaN for `abc`).
     pub score: Vec<f64>,
     pub z: Vec<f64>,
@@ -74,10 +104,9 @@ struct Site {
     features: PeakFeatures,
 }
 
-/// What a run's baselines share over its chromosomes.
-pub struct BaselineSetup {
-    /// The methods asked for, each once, in order.
-    methods: Vec<Baseline>,
+/// What a run's method shares over its chromosomes.
+pub struct MethodSetup {
+    method: ScoredMethod,
     /// Per run peak: its site, when it is loaded, placed and open in some
     /// cell.
     sites: Vec<Option<Site>>,
@@ -87,21 +116,17 @@ pub struct BaselineSetup {
     k: usize,
 }
 
-impl BaselineSetup {
-    /// For `methods` (any order, repeats allowed) on the kept cells of
-    /// `counts`, the run's peaks at `peak_rows` and `coords`; for
-    /// `corr-bg`, an error unless each of `chrs` has `k` (at least 2) open
-    /// peaks on the other chromosomes.
+impl MethodSetup {
+    /// For `method` on the kept cells of `counts`, the run's peaks at
+    /// `peak_rows` and `coords`; for `corr-bg`, an error unless each of
+    /// `chrs` has `k` (at least 2) open peaks on the other chromosomes.
     pub fn new<'c>(
-        methods: &[Baseline],
+        method: ScoredMethod,
         counts: &CellCounts,
         (peak_rows, coords): (&[Option<usize>], &[Option<PeakCoord>]),
         chrs: impl Iterator<Item = &'c str>,
         (k, seed): (usize, u64),
     ) -> anyhow::Result<Self> {
-        let mut methods = methods.to_vec();
-        methods.sort_unstable();
-        methods.dedup();
         let sites: Vec<Option<Site>> = peak_rows
             .iter()
             .zip(coords)
@@ -115,7 +140,7 @@ impl BaselineSetup {
                 })
             })
             .collect();
-        if methods.contains(&Baseline::CorrBg) {
+        if method == ScoredMethod::CorrBg {
             anyhow::ensure!(k >= 2, "--background-peaks must be at least 2");
             let total = sites.iter().flatten().count();
             for chr in chrs {
@@ -128,20 +153,20 @@ impl BaselineSetup {
                 );
             }
         }
-        let split = methods
-            .contains(&Baseline::Scarlink)
-            .then(|| CellSplit::new(counts.len(), seed));
+        let split = (method == ScoredMethod::Scarlink).then(|| CellSplit::new(counts.len(), seed));
         Ok(Self {
-            methods,
+            method,
             sites,
             split,
             k,
         })
     }
 
+    /// Whether run peak `p` is open in some cell (and placed): a pair it
+    /// is in is scored.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.methods.is_empty()
+    pub fn is_open(&self, p: usize) -> bool {
+        self.sites[p].is_some()
     }
 
     /// Run peak `p`'s features (for `corr-bg`; zeros where it has none).
@@ -150,31 +175,26 @@ impl BaselineSetup {
         self.sites[p].as_ref().map_or([0.0; 2], |s| s.features)
     }
 
-    /// The scorers of the genes on `chr`, whose confounders are `w`.
+    /// The scorer of the genes on `chr`, whose confounders are `w` (for
+    /// `ols`).
     pub fn for_chromosome<'a>(
         &'a self,
         chr: &str,
-        w: &DMatrix<f64>,
+        w: Option<&DMatrix<f64>>,
         counts: &'a CellCounts,
-    ) -> anyhow::Result<Scorers<'a>> {
-        let scorers = self
-            .methods
-            .iter()
-            .map(|&m| {
-                Ok(match m {
-                    Baseline::Abc => Scorer::Abc,
-                    Baseline::Corr => Scorer::Corr,
-                    Baseline::CorrBg => Scorer::CorrBg(self.background_pool(chr, counts)?),
-                    Baseline::Ols => Scorer::Ols(OlsBasis::new(w)),
-                    Baseline::Scarlink => {
-                        Scorer::Scarlink(self.split.as_ref().expect("made with scarlink"))
-                    }
-                })
-            })
-            .collect::<anyhow::Result<_>>()?;
-        Ok(Scorers {
-            scorers,
-            atac_depth: counts.atac_depths(),
+    ) -> anyhow::Result<Scorer<'a>> {
+        Ok(match self.method {
+            ScoredMethod::Abc => Scorer::Abc,
+            ScoredMethod::Corr => Scorer::Corr,
+            ScoredMethod::CorrBg => Scorer::CorrBg(self.background_pool(chr, counts)?),
+            ScoredMethod::Ols => {
+                let w = w.ok_or_else(|| anyhow::anyhow!("ols needs the confounders"))?;
+                Scorer::Ols(OlsBasis::new(w))
+            }
+            ScoredMethod::Scarlink => Scorer::Scarlink {
+                split: self.split.as_ref().expect("made for scarlink"),
+                atac_depth: counts.atac_depths(),
+            },
         })
     }
 
@@ -204,129 +224,95 @@ impl BaselineSetup {
 const POOL_PER_MATCH: usize = 5;
 
 /// A method, with what it reads for the genes of one chromosome.
-enum Scorer<'a> {
+pub enum Scorer<'a> {
     Abc,
     Corr,
     CorrBg(BackgroundPool),
     Ols(OlsBasis),
-    Scarlink(&'a CellSplit),
+    Scarlink {
+        split: &'a CellSplit,
+        /// Each cell's ATAC counts.
+        atac_depth: &'a [f64],
+    },
 }
 
-impl Scorer<'_> {
-    fn method(&self) -> Baseline {
-        match self {
-            Self::Abc => Baseline::Abc,
-            Self::Corr => Baseline::Corr,
-            Self::CorrBg(_) => Baseline::CorrBg,
-            Self::Ols(_) => Baseline::Ols,
-            Self::Scarlink(_) => Baseline::Scarlink,
-        }
-    }
-}
-
-/// Every method of a run, for the genes of one chromosome.
-pub struct Scorers<'a> {
-    scorers: Vec<Scorer<'a>>,
-    /// Each cell's ATAC counts, for `scarlink`.
-    atac_depth: &'a [f64],
-}
-
-/// One gene's data.
+/// One gene's data: for abc its ABC shares alone (`y_log` and `peaks`
+/// empty).
 pub struct GeneData<'a> {
     /// `log1p` expression per 10^4, per cell.
     pub y_log: &'a [f64],
-    /// Its peaks' counts, and per peak its ABC share, features and first
-    /// break point.
+    /// Its peaks' counts, and per peak its ABC share and features.
     pub peaks: &'a [&'a SparseCounts],
     pub abc: &'a [f64],
     pub features: &'a [PeakFeatures],
-    pub first_break: &'a [f64],
 }
 
-impl Scorers<'_> {
+impl Scorer<'_> {
+    /// The scores of one gene's pairs.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.scorers.is_empty()
-    }
-
-    /// Every method on one gene (in the order of the methods).
-    #[must_use]
-    pub fn score_gene(&self, data: &GeneData) -> Vec<MethodScores> {
+    pub fn score_gene(&self, data: &GeneData) -> PairScores {
         let n = data.y_log.len();
-        let nan = || vec![f64::NAN; data.peaks.len()];
-        let centered = Centered::new(data.y_log);
-        let corr = OnceCell::new();
-        let corr = || -> Vec<f64> {
-            corr.get_or_init(|| {
-                data.peaks
-                    .iter()
-                    .map(|p| centered.pearson(p, sums(p)))
-                    .collect::<Vec<f64>>()
-            })
-            .clone()
+        // one per pair: abc reads no counts, so its `peaks` are empty
+        let nan = || vec![f64::NAN; data.abc.len()];
+        let corr = |centered: &Centered| -> Vec<f64> {
+            data.peaks
+                .iter()
+                .map(|p| centered.pearson(p, sums(p)))
+                .collect()
         };
-        self.scorers
-            .iter()
-            .map(|scorer| {
-                let (score, z, fit) = match scorer {
-                    Scorer::Abc => (data.abc.to_vec(), nan(), f64::NAN),
-                    Scorer::Corr => {
-                        let r = corr();
-                        let z = r.iter().map(|&r| fisher_z(r, n)).collect();
-                        (r, z, f64::NAN)
-                    }
-                    Scorer::CorrBg(pool) => {
-                        let r_pool: Vec<f64> = pool
-                            .peaks
-                            .iter()
-                            .zip(&pool.sums)
-                            .map(|(p, &s)| centered.pearson(p, s))
+        let (score, z, fit) = match self {
+            Scorer::Abc => (data.abc.to_vec(), nan(), f64::NAN),
+            Scorer::Corr => {
+                let r = corr(&Centered::new(data.y_log));
+                let z = r.iter().map(|&r| fisher_z(r, n)).collect();
+                (r, z, f64::NAN)
+            }
+            Scorer::CorrBg(pool) => {
+                let centered = Centered::new(data.y_log);
+                let r_pool: Vec<f64> = pool
+                    .peaks
+                    .iter()
+                    .zip(&pool.sums)
+                    .map(|(p, &s)| centered.pearson(p, s))
+                    .collect();
+                let r = corr(&centered);
+                let z = r
+                    .iter()
+                    .zip(data.features)
+                    .map(|(&r, &f)| background_z(r, &pool.matched(f), &r_pool))
+                    .collect();
+                (r, z, f64::NAN)
+            }
+            Scorer::Ols(basis) => {
+                let r_y = basis.residual(data.y_log);
+                let rss: f64 = r_y.iter().map(|v| v * v).sum();
+                let (theta, z) = data
+                    .peaks
+                    .iter()
+                    .map(|p| {
+                        // open: at least one count, natto's first break point
+                        let open: Vec<usize> = p
+                            .nonzeros()
+                            .filter(|&(_, v)| v >= 1.0)
+                            .map(|(i, _)| i)
                             .collect();
-                        let r = corr();
-                        let z = r
-                            .iter()
-                            .zip(data.features)
-                            .map(|(&r, &f)| background_z(r, &pool.matched(f), &r_pool))
-                            .collect();
-                        (r, z, f64::NAN)
-                    }
-                    Scorer::Ols(basis) => {
-                        let r_y = basis.residual(data.y_log);
-                        let rss: f64 = r_y.iter().map(|v| v * v).sum();
-                        let (theta, z) = data
-                            .peaks
-                            .iter()
-                            .zip(data.first_break)
-                            .map(|(p, &tau)| {
-                                let open: Vec<usize> = p
-                                    .nonzeros()
-                                    .filter(|&(_, v)| v >= tau)
-                                    .map(|(i, _)| i)
-                                    .collect();
-                                let (t, se) = basis.effect(&open, &r_y, rss);
-                                (t, if se > 0.0 { t / se } else { f64::NAN })
-                            })
-                            .unzip();
-                        (theta, z, f64::NAN)
-                    }
-                    Scorer::Scarlink(split) => {
-                        // counts per 10^4, back from log1p
-                        let y: Vec<f64> = data.y_log.iter().map(|v| v.exp_m1()).collect();
-                        let x = depth_scaled(data.peaks, self.atac_depth);
-                        match scarlink_gene(&y, &x, split) {
-                            Some(f) => (f.score, f.z, f.test_spearman),
-                            None => (nan(), nan(), f64::NAN),
-                        }
-                    }
-                };
-                MethodScores {
-                    method: scorer.method(),
-                    score,
-                    z,
-                    fit,
+                        let (t, se) = basis.effect(&open, &r_y, rss);
+                        (t, if se > 0.0 { t / se } else { f64::NAN })
+                    })
+                    .unzip();
+                (theta, z, f64::NAN)
+            }
+            Scorer::Scarlink { split, atac_depth } => {
+                // counts per 10^4, back from log1p
+                let y: Vec<f64> = data.y_log.iter().map(|v| v.exp_m1()).collect();
+                let x = depth_scaled(data.peaks, atac_depth);
+                match scarlink_gene(&y, &x, split) {
+                    Some(f) => (f.score, f.z, f.test_spearman),
+                    None => (nan(), nan(), f64::NAN),
                 }
-            })
-            .collect()
+            }
+        };
+        PairScores { score, z, fit }
     }
 }
 

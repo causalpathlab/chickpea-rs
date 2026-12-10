@@ -14,16 +14,17 @@ pub fn run(args: &crate::run::RunArgs) -> anyhow::Result<()> {
     legume_tui::view::need_terminal(
         "run the step itself (chickpea embed-peak-to-gene ...), or embed_p2g_run on chickpea mcp",
     )?;
-    let (step, argv): (&'static Step, &[String]) = match args.step.split_first() {
-        Some((name, rest)) => (crate::run::step(name)?, rest),
-        None => (&STEPS[0], &[]),
+    let (step, argv): (&'static Step, &[String]) = if args.step.is_empty() {
+        (&STEPS[0], &[])
+    } else {
+        crate::run::step_of_line(&args.step)?
     };
     // A step given whole, from `chickpea mcp` say: the screen ends with it,
     // and its log and end go to its job, also when it cannot start. A step
     // named alone opens its form.
-    let given = args.step.len() > 1;
+    let given = !argv.is_empty();
     let reporter = given.then(Reporter::from_env).flatten();
-    let session = TOOL.session("run", &args.session())?;
+    let session = TOOL.session("run", &args.session(given))?;
     let env = session.child_env();
     let refused = |why: String| {
         if let Some(r) = &reporter {

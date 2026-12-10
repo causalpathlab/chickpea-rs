@@ -1,5 +1,6 @@
 //! `chickpea mcp`: chickpea as a Model Context Protocol server. Its tools
-//! list each step's flags (embed-peak-to-gene, peak-to-gene, link), run it
+//! list each step's flags (embed-peak-to-gene, each peak-to-gene method,
+//! link), run it
 //! as a child `chickpea` (a background job unless asked otherwise, since a
 //! run takes minutes to hours) in the project's records, and read the links
 //! a run wrote.
@@ -7,9 +8,13 @@
 use crate::embed_peak_to_gene::link_tables::{prefix_of, read_links, table, trained_run, LINKS};
 use crate::embed_peak_to_gene::{EmbedPeakToGeneArgs, RegroupArgs};
 use crate::link::LinkArgs;
-use crate::peak_to_gene::PeakToGeneArgs;
+use crate::peak_to_gene::scored_run::{self, method_of};
+use crate::peak_to_gene::{NattoArgs, ScoredMethod};
 use crate::run_record::tidy;
-use crate::steps::{self, not_over, takes_path, Step, EMBED_P2G, LINK, P2G, REGROUP};
+use crate::steps::{
+    self, not_over, takes_path, Step, EMBED_P2G, LINK, P2G_ABC, P2G_CORR, P2G_CORR_BG, P2G_NATTO,
+    P2G_OLS, P2G_SCARLINK, REGROUP,
+};
 use anyhow::Context;
 use legume_mcp::cli::{check, describe, find, settable, to_argv};
 use legume_mcp::{command_line, parse_args, shown_path, Call, Content, Handler, ToolSpec};
@@ -76,15 +81,20 @@ a finished run's groups in minutes with `embed_p2g_regroup`. To look at a run as
 their links and `view_locus` shows one gene's cis peaks; `view_export` writes \
 either as PDF or PNG.\n\
 \n\
-Causal links: `p2g_run` runs peak-to-gene on the same inputs, fine-mapping \
-each gene's cis peaks on cells (its flags from `p2g_flags`), and `p2g_links` \
-reads its links (theta, se, z, pip, effect), highest PIP first. `link_run` \
-runs peak-to-gene, then embed-peak-to-gene with its causal links as the gate \
-prior, under one out prefix (its flags from `link_flags`); read its causal \
-links with `p2g_links` and the embedding's with `embed_p2g_links`.";
+Peak-to-gene links by one method each, on the same inputs: `p2g_natto_run` \
+fine-maps each gene's cis peaks on cells (causal links: theta, se, z, pip, \
+effect), and `p2g_scarlink_run`, `p2g_ols_run`, `p2g_corr_run`, \
+`p2g_corr_bg_run` and `p2g_abc_run` score every cis pair by SCARlink's gene \
+model, least squares on the confounders, correlation, correlation against \
+matched background peaks, and the ABC contact share (score, z); each step's \
+flags from its `_flags` tool. `p2g_links` reads any of their links, the best \
+first. `link_run` runs peak-to-gene natto, then embed-peak-to-gene with its \
+causal links as the gate prior, under one out prefix (its flags from \
+`link_flags`); read its causal links with `p2g_links` and the embedding's \
+with `embed_p2g_links`.";
 
 /// A run's own arguments, by clap id, which is also how the run tools
-/// (`embed_p2g_run`, `p2g_run`, `link_run`) name them: given by name, never
+/// (`embed_p2g_run`, `p2g_natto_run`, ..., `link_run`) name them: given by name, never
 /// as flags.
 const OWN: [&str; 8] = [
     "data",
@@ -106,8 +116,12 @@ struct Runnable {
     tool: &'static str,
     /// Every file a run at a prefix may write.
     outputs_of: fn(&str) -> Vec<PathBuf>,
-    /// The tools that read what a run of it wrote.
+    /// The calls that read what a run of it wrote: each a tool and its
+    /// argument, `{out}` its out prefix.
     read_with: &'static [&'static str],
+    /// What a run does, and what its out prefix names: its tools' help.
+    about: &'static str,
+    writes: &'static str,
 }
 
 impl Runnable {
@@ -122,27 +136,105 @@ const EMBED_RUN: Runnable = Runnable {
     tool: "embed_p2g",
     outputs_of: EmbedPeakToGeneArgs::outputs_of,
     read_with: &EMBED_READERS,
+    about: "Link cis peaks to genes: chickpea embed-peak-to-gene on paired RNA and ATAC counts",
+    writes: "{out}.links.parquet and the rest",
 };
 
-const P2G_RUN: Runnable = Runnable {
-    step: &P2G,
-    tool: "p2g",
-    outputs_of: PeakToGeneArgs::outputs_of,
-    read_with: &["p2g_links"],
+const P2G_NATTO_RUN: Runnable = Runnable {
+    step: &P2G_NATTO,
+    tool: "p2g_natto",
+    outputs_of: NattoArgs::outputs_of,
+    read_with: &["p2g_links {out}"],
+    about: "Causal cis links: chickpea peak-to-gene natto, fine-mapping each gene's cis peaks \
+            on the cells of paired RNA and ATAC counts (PIPs and credible sets)",
+    writes: "{out}.causal_links.parquet and the rest",
 };
+
+/// The run of a method that scores pairs, `$method`, whose files' stem is
+/// `$stem` (its `stem()`): tools `p2g_{stem}_*`, read from its links table.
+macro_rules! scored_runnable {
+    ($step:expr, $stem:literal, $method:expr, $about:literal) => {
+        Runnable {
+            step: &$step,
+            tool: concat!("p2g_", $stem),
+            outputs_of: |out| scored_run::outputs_of($method, out),
+            read_with: &[concat!("p2g_links {out}.", $stem, "_links.parquet")],
+            about: $about,
+            writes: concat!("{out}.", $stem, "_links.parquet"),
+        }
+    };
+}
+
+const P2G_SCARLINK_RUN: Runnable = scored_runnable!(
+    P2G_SCARLINK,
+    "scarlink",
+    ScoredMethod::Scarlink,
+    "Cis links by SCARlink's gene model: chickpea peak-to-gene scarlink, a non-negative \
+     Poisson regression of each gene's expression on its cis peaks over the cells of paired \
+     RNA and ATAC counts; each pair's mean absolute Shapley value, the gene's held-out \
+     Spearman fit"
+);
+const P2G_OLS_RUN: Runnable = scored_runnable!(
+    P2G_OLS,
+    "ols",
+    ScoredMethod::Ols,
+    "Cis links by least squares: chickpea peak-to-gene ols, each gene's expression on each \
+     cis peak open or not over the cells of paired RNA and ATAC counts, adjusted for natto's \
+     confounders; its effect and Wald z"
+);
+const P2G_CORR_RUN: Runnable = scored_runnable!(
+    P2G_CORR,
+    "corr",
+    ScoredMethod::Corr,
+    "Cis links by correlation: chickpea peak-to-gene corr, Pearson's r of each gene's \
+     expression with each cis peak's counts over the cells of paired RNA and ATAC counts, \
+     and Fisher's z"
+);
+const P2G_CORR_BG_RUN: Runnable = scored_runnable!(
+    P2G_CORR_BG,
+    "corr_bg",
+    ScoredMethod::CorrBg,
+    "Cis links by correlation against a background, as Signac's LinkPeaks: chickpea \
+     peak-to-gene corr-bg, each pair's r set against peaks on other chromosomes matched on \
+     openness and width"
+);
+const P2G_ABC_RUN: Runnable = scored_runnable!(
+    P2G_ABC,
+    "abc",
+    ScoredMethod::Abc,
+    "Cis links by distance alone: chickpea peak-to-gene abc, each open pair's ABC contact \
+     share among its gene's cis candidates"
+);
 
 const LINK_RUN: Runnable = Runnable {
     step: &LINK,
     tool: "link",
     outputs_of: LinkArgs::outputs_of,
-    read_with: &["p2g_links", "embed_p2g_links", "view_open"],
+    read_with: &[
+        "p2g_links {out}",
+        "embed_p2g_links {out}",
+        "view_open {out}",
+    ],
+    about: "Causal cis links, then the embedding with them as its gate prior: chickpea link \
+            runs peak-to-gene natto, then embed-peak-to-gene --links, under one out prefix \
+            (its flags both steps')",
+    writes: "both steps' tables",
 };
 
 /// The steps an agent runs.
-const RUNNABLE: [&Runnable; 3] = [&EMBED_RUN, &P2G_RUN, &LINK_RUN];
+const RUNNABLE: [&Runnable; 8] = [
+    &EMBED_RUN,
+    &P2G_NATTO_RUN,
+    &P2G_SCARLINK_RUN,
+    &P2G_OLS_RUN,
+    &P2G_CORR_RUN,
+    &P2G_CORR_BG_RUN,
+    &P2G_ABC_RUN,
+    &LINK_RUN,
+];
 
 /// The tools that read an embed-peak-to-gene (or regrouped) run.
-const EMBED_READERS: [&str; 2] = ["embed_p2g_links", "view_open"];
+const EMBED_READERS: [&str; 2] = ["embed_p2g_links {out}", "view_open {out}"];
 
 /// The tools, and each step's command line to read the flags from and
 /// check a run against.
@@ -259,7 +351,7 @@ impl Handler for Server {
             return Ok(vec![Content::Json(run(r, cli, parse_args(args)?, cx)?)]);
         }
         let reply = match name {
-            "p2g_links" => causal_links(parse_args(args)?)?,
+            "p2g_links" => p2g_links(parse_args(args)?)?,
             "embed_p2g_regroup" => self.regroup(parse_args(args)?, cx)?,
             "embed_p2g_links" => links(parse_args(args)?)?,
             _ => unreachable!("the server answers unknown tools itself"),
@@ -325,10 +417,7 @@ fn run(r: &Runnable, cli: &clap::Command, a: RunArgs, cx: &Call) -> anyhow::Resu
         .flat_map(|p| p.0.iter().map(String::as_str))
         .collect();
     let summary = format!("{} of {}", r.step.name, files.join(", "));
-    let command = [String::from(r.step.name)]
-        .into_iter()
-        .chain(argv)
-        .collect::<Vec<_>>();
+    let command = r.step.line(&argv);
     launch(
         cx,
         &out,
@@ -355,10 +444,7 @@ impl Server {
         argv.extend(["--out".into(), out.clone()]);
         let made = checked_outputs(&REGROUP, &self.regroup, &argv, "give another out")?;
         let summary = format!("{run}'s links regrouped by {}", a.groups);
-        let command = [String::from(REGROUP.name)]
-            .into_iter()
-            .chain(argv)
-            .collect::<Vec<_>>();
+        let command = REGROUP.line(&argv);
         launch(
             cx,
             &out,
@@ -385,7 +471,8 @@ pub fn own_command<S: AsRef<std::ffi::OsStr>>(
 
 /// Run `chickpea {command}`, which writes `made`, in the project's records:
 /// in the background (see [`background`]) or waiting for it; the reply
-/// points to the tools that read what it wrote (`read_with`).
+/// points to the calls that read what it wrote (`read_with`, `{out}` its
+/// out prefix).
 fn launch(
     cx: &Call,
     out: &str,
@@ -398,7 +485,7 @@ fn launch(
     let cmd = own_command(command)?;
     let read = read_with
         .iter()
-        .map(|t| format!("{t} {out}"))
+        .map(|t| t.replace("{out}", out))
         .collect::<Vec<_>>()
         .join(" or ");
     let mut session: Option<String> = None;
@@ -589,15 +676,88 @@ fn links(a: LinksArgs) -> anyhow::Result<Value> {
     ))
 }
 
-/// A peak-to-gene run's causal links, the highest PIP first: all genes',
-/// or those of `genes`.
-fn causal_links(a: LinksArgs) -> anyhow::Result<Value> {
+/// A peak-to-gene run's links, the best first (natto's by PIP): all
+/// genes', or those of `genes`. The method is the one its file names,
+/// else `method`, else natto; the two must agree.
+fn p2g_links(a: P2gLinksArgs) -> anyhow::Result<Value> {
     use crate::peak_to_gene::causal_links as causal;
     let given = shown_path(Path::new(&a.out));
-    let file = causal::table(causal::prefix_of(&given), causal::LINKS);
+    // natto as None
+    let asked = match a.method.as_deref() {
+        None => None,
+        Some("natto") => Some(None),
+        Some(name) => Some(Some(ScoredMethod::named(name).with_context(|| {
+            let names: Vec<&str> = ScoredMethod::ALL.iter().map(|m| m.name()).collect();
+            format!(
+                "no peak-to-gene method {name:?}: natto, {}",
+                names.join(", ")
+            )
+        })?)),
+    };
+    let (found, prefix) = match method_of(&given) {
+        Some((m, prefix)) => (Some(Some(m)), prefix),
+        None => {
+            let prefix = causal::prefix_of(&given);
+            ((prefix != given).then_some(None), prefix)
+        }
+    };
+    if let (Some(found), Some(asked)) = (found, asked) {
+        let name = |m: Option<ScoredMethod>| m.map_or("natto", ScoredMethod::name);
+        anyhow::ensure!(
+            found == asked,
+            "{given} is a peak-to-gene {} run's, not {}'s",
+            name(found),
+            name(asked)
+        );
+    }
+    match found.or(asked).flatten() {
+        Some(m) => scored_links(m, prefix, &a.genes, a.top),
+        None => causal_links(prefix, &a.genes, a.top),
+    }
+}
+
+/// A scored peak-to-gene run's links, by `|z|` (negative links are as
+/// strong as positive ones) or by `score` as `method` ranks them.
+fn scored_links(
+    method: ScoredMethod,
+    prefix: &str,
+    genes: &[String],
+    top: usize,
+) -> anyhow::Result<Value> {
+    let file = scored_run::links_table(method, prefix);
+    let file = shown_path(&tidy(Path::new(&file)));
+    let l = scored_run::read_links(&file)?;
+    let abs_z: Vec<f64>;
+    let rank = if method.ranks_by_z() {
+        abs_z = l.z.iter().map(|z| z.abs()).collect();
+        &abs_z
+    } else {
+        &l.score
+    };
+    let mut reply = links_reply(&file, &l.gene, rank, genes, top, |i| {
+        let mut row = json!({
+            "gene": l.gene[i],
+            "peak": l.peak[i],
+            "distance": l.distance[i] as i64,
+            "score": l.score[i],
+            "z": l.z[i],
+        });
+        if let Some(fit) = &l.fit {
+            row["fit"] = json!(fit[i]);
+        }
+        row
+    });
+    reply["method"] = json!(method.name());
+    Ok(reply)
+}
+
+/// A natto run's causal links, the highest PIP first.
+fn causal_links(prefix: &str, genes: &[String], top: usize) -> anyhow::Result<Value> {
+    use crate::peak_to_gene::causal_links as causal;
+    let file = causal::table(prefix, causal::LINKS);
     let file = shown_path(&tidy(Path::new(&file)));
     let l = causal::read_links(&file)?;
-    Ok(links_reply(&file, &l.gene, &l.pip, &a.genes, a.top, |i| {
+    Ok(links_reply(&file, &l.gene, &l.pip, genes, top, |i| {
         json!({
             "gene": l.gene[i],
             "peak": l.peak[i],
@@ -682,6 +842,18 @@ struct LinksArgs {
     top: usize,
 }
 
+/// `p2g_links`' arguments: a links tool's, and the method.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct P2gLinksArgs {
+    out: String,
+    #[serde(default)]
+    genes: Vec<String>,
+    #[serde(default = "top_links")]
+    top: usize,
+    method: Option<String>,
+}
+
 fn top_links() -> usize {
     20
 }
@@ -689,6 +861,23 @@ fn top_links() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scored_runs_tools_and_table_are_its_methods() {
+        let runs = [
+            (&P2G_SCARLINK_RUN, ScoredMethod::Scarlink),
+            (&P2G_OLS_RUN, ScoredMethod::Ols),
+            (&P2G_CORR_RUN, ScoredMethod::Corr),
+            (&P2G_CORR_BG_RUN, ScoredMethod::CorrBg),
+            (&P2G_ABC_RUN, ScoredMethod::Abc),
+        ];
+        for (r, m) in runs {
+            assert_eq!(r.tool, format!("p2g_{}", m.stem()));
+            assert_eq!(r.step.name, format!("peak-to-gene {}", m.name()));
+            assert_eq!(r.writes, scored_run::links_table(m, "{out}"));
+            assert_eq!(r.read_with, [format!("p2g_links {}", r.writes)]);
+        }
+    }
 
     #[test]
     fn a_groups_file_names_its_regroup() {
