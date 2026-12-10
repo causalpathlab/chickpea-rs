@@ -106,3 +106,49 @@ fn a_named_covariate_without_its_genes_is_refused() {
     let err = try_embed(dir.path(), 5, stress).unwrap_err().to_string();
     assert!(err.contains("stress"), "{err}");
 }
+
+#[test]
+fn rows_left_out_are_not_scored() {
+    use chickpea::cell_covariates::score_rna_rows;
+    use chickpea::paired_counts::load_paired_counts;
+    use chickpea::paired_samples::{same_rows, samples_of, Side};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (rna, atac) =
+        write_fixture_with(dir.path(), &MITO, |c| if high_mito(c) { 20.0 } else { 1.0 });
+    let samples = samples_of(&[], &[rna.into()], &[atac.into()]).unwrap();
+    let genes = same_rows(&samples, Side::Rna).unwrap();
+    let peaks = same_rows(&samples, Side::Atac).unwrap();
+    let cells = load_paired_counts(&samples, &genes, &peaks, None).unwrap();
+    let data = cells.count_backend();
+    let mito_rows: Vec<usize> = cells
+        .feature_names
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.starts_with("MT-") && n.ends_with("/rna"))
+        .map(|(r, _)| r)
+        .collect();
+    assert_eq!(mito_rows.len(), MITO.len());
+    let all = CovariateArgs {
+        covariates: vec!["all".into()],
+        ..CovariateArgs::default()
+    };
+    let mito = |s: &genomic_data::covariate::Scored| {
+        let k = s
+            .functionals
+            .iter()
+            .position(|f| &*f.label == "mito")
+            .expect("mito scored");
+        s.scores.column(k).into_owned()
+    };
+    let full = score_rna_rows(data, &all, &[]).unwrap().expect("scored");
+    // two mito genes left out: still scored, on the others
+    let most = score_rna_rows(data, &all, &mito_rows[..2])
+        .unwrap()
+        .expect("scored");
+    assert!(most.rows.iter().all(|r| !r.starts_with("MT-ND1/")));
+    assert_ne!(mito(&full), mito(&most));
+    // every mito gene left out: mito is not scored
+    let none = score_rna_rows(data, &all, &mito_rows).unwrap();
+    assert!(none.is_none_or(|s| s.functionals.iter().all(|f| &*f.label != "mito")));
+}

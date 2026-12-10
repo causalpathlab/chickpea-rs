@@ -493,6 +493,22 @@ pub fn crossfit_propensity(
     CrossFit { e, coef }
 }
 
+/// Cross-fitted propensities from each fold's coefficients `coef` (as
+/// [`crossfit_propensity`] returned them, on these `designs`): each sample
+/// predicted by the fit that left its fold out.
+#[must_use]
+pub fn crossfit_predict(designs: &FoldDesigns, coef: &[DVector<f64>]) -> Vec<f64> {
+    let folds = &designs.folds;
+    let n: usize = folds.test.iter().map(Vec::len).sum();
+    let mut e = vec![0.0; n];
+    for ((_, xte), (test, beta)) in designs.designs.iter().zip(folds.test.iter().zip(coef)) {
+        for (&i, t) in test.iter().zip(xte.linear_predictor(beta).iter()) {
+            e[i] = sigmoid(*t);
+        }
+    }
+    e
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,6 +638,7 @@ mod tests {
         let designs = FoldDesigns::new(&w, Arc::new(Folds::new(&label, 3)));
         let fit = crossfit_propensity(&a, None, &designs, &LogitParams::default());
         assert_eq!(fit.coef.len(), 3);
+        assert_eq!(crossfit_predict(&designs, &fit.coef), fit.e);
         assert!(fit.e.iter().all(|&v| v > 0.0 && v < 1.0));
         // a fold's prediction does not depend on its own samples' exposures
         let mut b = a.clone();

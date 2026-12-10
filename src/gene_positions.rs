@@ -80,6 +80,32 @@ pub fn load_gene_coords_tsv(
     Ok(result)
 }
 
+/// The TSS of each of `genes`, from a `gene_coords` table or else a `gff`
+/// annotation; an error when none is placed (the names do not match).
+pub fn load_positions(
+    gene_coords: Option<&str>,
+    gff: Option<&str>,
+    genes: &[Box<str>],
+) -> anyhow::Result<Vec<Option<GeneTss>>> {
+    let positions = match (gene_coords, gff) {
+        (Some(tsv), _) => load_gene_coords_tsv(tsv, genes)?,
+        (None, Some(gff)) => genomic_data::coordinates::load_gene_tss(gff, genes)?,
+        (None, None) => anyhow::bail!("gene positions need --gene-coords or --gff-file"),
+    };
+    let placed = positions.iter().filter(|p| p.is_some()).count();
+    info!(
+        "Gene positions: {placed} of {} RNA genes placed",
+        genes.len()
+    );
+    anyhow::ensure!(
+        placed > 0,
+        "none of the {} RNA genes has a position in {}: do the gene names match?",
+        genes.len(),
+        gene_coords.or(gff).unwrap_or("the gene positions")
+    );
+    Ok(positions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,11 +11,11 @@
 use crate::cell_covariates;
 use crate::cis_candidates::{build_cis_pairs, peak_blocks, AbcKernel, CisPairs};
 use crate::common::*;
-use crate::paired_samples::{self, modality_of, Side, ATAC_TAG, RNA_TAG};
+use crate::paired_counts::{load_paired_counts, FeatureRows};
+use crate::paired_samples;
 use genomic_data::coordinates::{parse_peak_coordinates, GeneTss};
 use graph_embedding_util as ge;
 use legume_numeric::matrix::traits::ConvertMatOps;
-use rustc_hash::{FxHashMap, FxHashSet};
 
 /// ATAC modules are never set aside by size: the background of flat and
 /// near-empty peaks alone (chosen by activity) is flagged, never a link
@@ -153,84 +153,17 @@ pub fn embed_joint(
         pairs.n_unparsed_peaks
     );
 
-    // One axis: RNA genes ∪ ATAC peaks (bge multiome).
-    let mut unified = data_beans::bipartite_graph_embedding_input::load_bipartite_embedding_cells(
-        data_beans::bipartite_graph_embedding_input::LoadBipartiteEmbeddingCellsArgs {
-            data_files: input
-                .samples
-                .iter()
-                .flat_map(|s| [s.rna.clone(), s.atac.clone()])
-                .collect(),
-            batch_files: input.batch_file.map(|b| vec![b.into()]),
-            // Exact: RNA symbols and peak loci are disjoint names. Mixed would
-            // rewrite `GENE_1` → `1` via the gene-symbol rule and break lookup.
-            feature_kind: Some(data_beans::aux::feature_names::FeatureNameKind::Exact),
-            column_alignment: data_beans::sparse_io_vector::ColumnAlignment::Union,
-            per_file_feature_suffix: Some(
-                input
-                    .samples
-                    .iter()
-                    .flat_map(|_| [RNA_TAG.into(), ATAC_TAG.into()])
-                    .collect(),
-            ),
-            // Several samples' cells as {barcode}@{sample}: one barcode in two
-            // samples is two cells. The tags are the batches unless given.
-            per_file_barcode_suffix: (input.samples.len() > 1).then(|| {
-                input
-                    .samples
-                    .iter()
-                    .flat_map(|s| [s.name.clone(), s.name.clone()])
-                    .collect()
-            }),
-            ..Default::default()
-        },
-    )?;
-
-    // A mixed file is read as both sides of its sample: its genes go on
-    // the RNA side only, and its peaks on the ATAC side.
-    if input.samples.iter().any(paired_samples::Sample::mixed) {
-        let genes: FxHashSet<&str> = gene_names.iter().map(AsRef::as_ref).collect();
-        let peaks: FxHashSet<&str> = peak_names.iter().map(AsRef::as_ref).collect();
-        let keep: Vec<usize> = (0..unified.feature_names.len())
-            .filter(|&r| match modality_of(&unified.feature_names[r]) {
-                Some((base, Side::Rna)) => genes.contains(base),
-                Some((base, Side::Atac)) => peaks.contains(base),
-                None => true,
-            })
-            .collect();
-        // Off the backend too, not the fit's axis alone: the projection and
-        // the pseudobulks read the backend's rows.
-        anyhow::ensure!(
-            unified
-                .feature_to_backend_row
-                .iter()
-                .copied()
-                .eq(0..unified.feature_names.len()),
-            "the unified axis is not the backend's rows"
-        );
-        let mut on = vec![false; unified.feature_names.len()];
-        keep.iter().for_each(|&r| on[r] = true);
-        unified.subset_features(&keep);
-        unified.count_backend_mut().mask_rows(&on)?;
-        unified.feature_to_backend_row = (0..keep.len()).collect();
-    }
+    let mut unified = load_paired_counts(input.samples, gene_names, peak_names, input.batch_file)?;
 
     // Covariate bins join the batches before the pseudobulks read them.
     let covariates =
         cell_covariates::relabel_batches(&mut unified, &cfg.covariate, cfg.proj_dim, cfg.seed)?;
 
     let feature_names = &unified.feature_names;
-    let mut rna_feat: FxHashMap<Box<str>, u32> = FxHashMap::default();
-    let mut atac_feat: FxHashMap<Box<str>, u32> = FxHashMap::default();
-    for (r, name) in feature_names.iter().enumerate() {
-        let Some((base, side)) = modality_of(name) else {
-            anyhow::bail!("feature `{name}` carries no modality tag (/{RNA_TAG} or /{ATAC_TAG})");
-        };
-        match side {
-            Side::Rna => rna_feat.insert(base.into(), r as u32),
-            Side::Atac => atac_feat.insert(base.into(), r as u32),
-        };
-    }
+    let FeatureRows {
+        rna: rna_feat,
+        atac: atac_feat,
+    } = FeatureRows::new(feature_names)?;
     warn_module_only(cfg, rna_feat.len(), atac_feat.len());
 
     // ATAC modules stay inside one genomic block; RNA rows have none.

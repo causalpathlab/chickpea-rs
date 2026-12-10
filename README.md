@@ -3,7 +3,11 @@
 **CH**romatin **I**nteractions **C**aptured by **K**nitting **P**eaks with
 **E**xpression **A**nchors.
 
-Peak-to-gene cis-regulatory linkage from paired single-cell RNA + ATAC.
+Peak-to-gene cis-regulatory linkage from paired single-cell RNA + ATAC, two
+ways: `chickpea embed-peak-to-gene` learns a joint gene, peak and cell
+embedding and reads links off it (which cis peaks co-vary with a gene);
+`chickpea peak-to-gene` fine-maps each gene's cis peaks causally, on cells
+(which cis peaks drive it; see [Causal links](#causal-links-peak-to-gene)).
 
 RNA genes and ATAC peaks share one multiome feature axis, embedded like
 `senna bge --multiome`: a modality of at least `--module-only-min-rows` rows
@@ -194,6 +198,57 @@ data-beans-sim multiome \
 It writes `{out}.rna.zarr`, `{out}.atac.zarr`, and `{out}.gene_coords.tsv.gz`
 (the `--gene-coords` input above). Optional `--reference-rna`/`--reference-atac`
 switch a modality to NB+copula sampling fitted from a real reference.
+
+## Causal links: peak-to-gene
+
+`chickpea peak-to-gene` (alias `p2g`) treats each cis peak's accessibility
+as a treatment of its gene's expression, cell by cell: within a cell state,
+a peak's accessibility varies from cell to cell, and that tells a causal
+peak from its neighbours (pseudobulks would average it away).
+
+- **Effects.** A peak's count is cut into binary exposures at its break
+  points (`--break-points`; default 1: open or not). Each exposure's effect
+  is a Hájek contrast weighted by cross-fitted ridge-logistic propensities,
+  with an influence-function variance; a peak's break points are merged by
+  ABF weights into one effect and one Wald z. A break point too thin on
+  either side (`--min-arm` cells in a training fold, `--min-ess` effective
+  cells under the weights) is dropped.
+- **Selection.** Effects are selected one at a time, SuSiE-like: each
+  round's softmax over the peaks' z gives an effect's credible set
+  (`--coverage`), and the selected effects enter every other peak's
+  propensities, until no peak passes the cutoff (Bonferroni at 0.05 over
+  the gene's peaks, or `--cutoff`). Each peak gets a PIP.
+- **Confounders**, per cell, never the embedding: log RNA and ATAC depth;
+  batch; covariate shares (mito, ribo: `ln(1 + 10⁴ · share)` of the cell's
+  whole expression); and, leaving the tested gene's chromosome out,
+  covariate module scores (cycle, stress, ...), expression PCs
+  (`--num-pcs` over the `--pc-genes-per-chr` most variable genes of each
+  chromosome, standardized log1p) and accessibility LSI (`--num-lsi` over
+  TF-IDF of the `--lsi-peaks-per-chr` peaks of each chromosome open in the
+  most cells). Every column is standardized in the propensity fits.
+- **Jobs.** Genes are fine-mapped in blocks of `--block-genes` consecutive
+  genes, sharing their cis peaks' first propensities; counts stay sparse,
+  so `--region chr` or `chr:start-end` (one LD block) splits a genome into
+  jobs.
+
+```bash
+chickpea peak-to-gene \
+  --rna sim.rna.zarr --atac sim.atac.zarr \
+  --gene-coords sim.gene_coords.tsv.gz \
+  -o out/p2g
+```
+
+Inputs, cell QC and `--covariate` are as for `embed-peak-to-gene`. Outputs,
+all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`
+(so one prefix can hold both commands' runs):
+
+| File | Contents |
+|------|----------|
+| `causal_links` | per gene and cis peak: `distance`, `theta` and `se` (adjusted for every selected effect), joint Wald `z`, `pip`, `effect` (the credible set holding it, -1 for none) |
+| `causal_effects` | each effect's credible set, with `alpha` |
+| `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, and `ess` (effective cells of the thinner arm; no effect below `--min-ess`) |
+| `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds`, `cutoff`, and why it was `skipped` |
+| `causal_rounds` | with `--write-rounds`: every round's estimates |
 
 ## Installation
 

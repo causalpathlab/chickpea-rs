@@ -1,6 +1,8 @@
 use super::*;
+use crate::peak_to_gene::peak_exposures::SparseCounts;
 use crate::peak_to_gene::propensity_logistic::sigmoid;
 use crate::peak_to_gene::test_data::{normal, rng};
+use nalgebra::DMatrix;
 use rand::RngExt;
 
 /// A simulated gene: `p` peaks in blocks of `block` correlated peaks (one
@@ -59,8 +61,24 @@ fn run(
     params: &FineMapParams,
 ) -> Result<FineMap> {
     let confounders = Confounders::random_folds(w, 5, 42)?;
-    let input = GeneInput { y, d, break_points };
-    fine_map_gene(&input, &confounders, params)
+    let peaks = peaks_of(d, break_points, &confounders, params)?;
+    let refs: Vec<&PeakExposures> = peaks.iter().collect();
+    fine_map_gene(&GeneInput { y, peaks: &refs }, &confounders, params)
+}
+
+fn peaks_of(
+    d: &DMatrix<f64>,
+    break_points: &[Vec<f64>],
+    confounders: &Confounders,
+    params: &FineMapParams,
+) -> Result<Vec<PeakExposures>> {
+    d.column_iter()
+        .zip(break_points)
+        .map(|(c, bp)| {
+            let c: Vec<f64> = c.iter().copied().collect();
+            confounders.peak(SparseCounts::from_dense(&c)?, bp.clone(), params)
+        })
+        .collect()
 }
 
 /// The simulated gene with one break point per peak at 1.
@@ -144,15 +162,26 @@ fn backfitting_keeps_a_correct_selection() {
 
 #[test]
 fn eta_leaves_out_the_peaks_own_term() {
-    // two samples: D = (1, 2) and (0, 0)
+    // two cells: D = (1, 2) and (0, 0)
     let d = DMatrix::from_row_slice(2, 2, &[1.0, 2.0, 0.0, 0.0]);
-    let pr = Prediction::new(&d, &[1.0, 1.0], &[0.5, 2.0]);
+    let c = Confounders::random_folds(&DMatrix::zeros(2, 0), 2, 1).unwrap();
+    let peaks = peaks_of(&d, &[vec![1.0], vec![1.0]], &c, &FineMapParams::default()).unwrap();
+    let refs: Vec<&PeakExposures> = peaks.iter().collect();
+    let pr = Prediction::new(&refs, 2, &[1.0, 1.0], &[0.5, 2.0]);
     assert_eq!(pr.total, vec![4.5, 0.0]);
-    assert_eq!(pr.without(0, column(&d, 0)), vec![4.0, 0.0]);
+    assert_eq!(pr.without(0, refs[0]), vec![4.0, 0.0]);
     assert_eq!(pr.vanishes, vec![false, false]);
     // a negligible or unselected term vanishes
-    let tiny = Prediction::new(&d, &[1.0, 0.0], &[1e-9, 2.0]);
+    let tiny = Prediction::new(&refs, 2, &[1.0, 0.0], &[1e-9, 2.0]);
     assert_eq!(tiny.vanishes, vec![true, true]);
+}
+
+#[test]
+fn ess_is_the_thinner_arms() {
+    // exposed: weights 2, 2; unexposed: 1/(1 - 0.5) = 2 and 1/(1 - 0.9) = 10
+    let ess = arm_ess(&[true, true, false, false], &[0.5, 0.5, 0.5, 0.9]);
+    assert!((ess - 144.0 / 104.0).abs() < 1e-12, "{ess}");
+    assert_eq!(arm_ess(&[true, true], &[0.5, 0.5]), 0.0);
 }
 
 #[test]
@@ -172,7 +201,7 @@ fn a_rare_break_point_is_dropped() {
     for i in 0..80 {
         d[(i, 0)] = 1.0;
     }
-    d[(0, 0)] = 2.0; // one sample at 2: no arm for D >= 2
+    d[(0, 0)] = 2.0; // one cell at 2: no arm for D >= 2
     let y: Vec<f64> = (0..n).map(|i| f64::from(i as u32 % 7)).collect();
     let w = DMatrix::zeros(n, 0);
     let fm = run(&y, &d, &w, &[vec![1.0, 2.0]], &FineMapParams::default()).unwrap();
@@ -190,9 +219,9 @@ fn bad_inputs_are_errors() {
     let default = FineMapParams::default();
     let err = |r: Result<FineMap>| r.unwrap_err().to_string();
     assert!(err(run(&[1.0; 20], &d, &w, &bp, &default)).contains("constant"));
-    assert!(err(run(&[1.0; 19], &d, &w, &bp, &default)).contains("samples"));
+    assert!(err(run(&[1.0; 19], &d, &w, &bp, &default)).contains("cells"));
     assert!(err(run(&y, &d, &w, &[vec![2.0, 1.0]], &default)).contains("increase"));
-    assert!(err(run(&y, &d, &w, &[], &default)).contains("break points"));
+    assert!(err(run(&y, &d, &w, &[], &default)).contains("no peaks"));
     let clip0 = FineMapParams {
         clip: 0.0,
         ..FineMapParams::default()
@@ -203,17 +232,24 @@ fn bad_inputs_are_errors() {
         ..FineMapParams::default()
     };
     assert!(err(run(&y, &d, &w, &bp, &arm0)).contains("min_arm"));
+    let nan = DMatrix::from_element(20, 1, f64::NAN);
+    assert!(err(run(&y, &nan, &w, &bp, &default)).contains("non-finite"));
 }
 
 #[test]
-fn confounders_check_their_folds() {
-    let w = DMatrix::zeros(10, 1);
-    let err = |r: Result<Confounders>| r.err().map(|e| e.to_string()).unwrap();
-    assert!(err(Confounders::new(&w, vec![0; 10], 1)).contains("2 folds"));
-    assert!(err(Confounders::new(&w, vec![0; 9], 2)).contains("labels"));
-    assert!(err(Confounders::new(&w, vec![0; 10], 2)).contains("no samples"));
-    let mut label = vec![0; 10];
-    label[3] = 5;
-    assert!(err(Confounders::new(&w, label, 2)).contains("fold label"));
-    assert!(Confounders::random_folds(&w, 5, 1).is_ok());
+fn a_peak_made_under_other_confounders_is_refused() {
+    let d = DMatrix::from_fn(40, 1, |i, _| (i % 2) as f64);
+    let w = DMatrix::zeros(40, 0);
+    let y: Vec<f64> = (0..40).map(f64::from).collect();
+    let params = FineMapParams::default();
+    let [made, other] = [1, 2].map(|seed| Confounders::random_folds(&w, 5, seed).unwrap());
+    let peaks = peaks_of(&d, &[vec![1.0]], &made, &params).unwrap();
+    let refs: Vec<&PeakExposures> = peaks.iter().collect();
+    let input = GeneInput {
+        y: &y,
+        peaks: &refs,
+    };
+    assert!(fine_map_gene(&input, &made, &params).is_ok());
+    let err = fine_map_gene(&input, &other, &params).unwrap_err();
+    assert!(err.to_string().contains("other confounders"), "{err}");
 }
