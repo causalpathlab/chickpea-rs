@@ -23,6 +23,7 @@ use super::poisson_regression::SparseColumns;
 use super::scarlink::{scarlink_gene, CellSplit};
 use genomic_data::coordinates::{chr_stripped, PeakCoord};
 use nalgebra::{DMatrix, DVector};
+use rustc_hash::FxHashMap;
 use statrs::statistics::Statistics;
 
 /// A method that scores pairs.
@@ -114,6 +115,9 @@ pub struct MethodSetup {
     split: Option<CellSplit>,
     /// Background peaks per peak, for `corr-bg`.
     k: usize,
+    /// `corr-bg`'s pool for the genome, read once: each chromosome's pool
+    /// is it less its own peaks.
+    pool: Vec<PoolPeak>,
 }
 
 impl MethodSetup {
@@ -140,18 +144,30 @@ impl MethodSetup {
                 })
             })
             .collect();
+        let mut pool = Vec::new();
         if method == ScoredMethod::CorrBg {
             anyhow::ensure!(k >= 2, "--background-peaks must be at least 2");
             let total = sites.iter().flatten().count();
+            let own = per_chromosome(sites.iter().flatten());
+            // per chromosome, the pool it needs: POOL_PER_MATCH · k peaks on
+            // the others, or all of them
+            let mut wants = Vec::new();
             for chr in chrs {
-                let own = sites.iter().flatten().filter(|s| &*s.chr == chr).count();
+                let others = total - own.get(chr).copied().unwrap_or(0);
                 anyhow::ensure!(
-                    total - own >= k,
-                    "corr-bg on {chr}: {} open peaks on other chromosomes for {k} background \
-                     peaks (--background-peaks)",
-                    total - own
+                    others >= k,
+                    "corr-bg on {chr}: {others} open peaks on other chromosomes for {k} \
+                     background peaks (--background-peaks)"
                 );
+                wants.push((chr, (POOL_PER_MATCH * k).min(others)));
             }
+            let picked = genome_pool(&sites, &wants);
+            let rows: Vec<usize> = picked.iter().map(|s| s.row).collect();
+            pool = picked
+                .iter()
+                .zip(counts.rows(&rows)?)
+                .map(|(s, c)| PoolPeak::new(c, s))
+                .collect();
         }
         let split = (method == ScoredMethod::Scarlink).then(|| CellSplit::new(counts.len(), seed));
         Ok(Self {
@@ -159,6 +175,7 @@ impl MethodSetup {
             sites,
             split,
             k,
+            pool,
         })
     }
 
@@ -186,7 +203,7 @@ impl MethodSetup {
         Ok(match self.method {
             ScoredMethod::Abc => Scorer::Abc,
             ScoredMethod::Corr => Scorer::Corr,
-            ScoredMethod::CorrBg => Scorer::CorrBg(self.background_pool(chr, counts)?),
+            ScoredMethod::CorrBg => Scorer::CorrBg(self.background_pool(chr)),
             ScoredMethod::Ols => {
                 let w = w.ok_or_else(|| anyhow::anyhow!("ols needs the confounders"))?;
                 Scorer::Ols(OlsBasis::new(w))
@@ -198,36 +215,62 @@ impl MethodSetup {
         })
     }
 
-    /// `corr-bg`'s pool for the genes on `chr`: `POOL_PER_MATCH · k` of the
-    /// sites on the other chromosomes, spread evenly over how many cells
-    /// they are open in.
-    fn background_pool(&self, chr: &str, counts: &CellCounts) -> anyhow::Result<BackgroundPool> {
-        let mut others: Vec<&Site> = self
-            .sites
-            .iter()
-            .flatten()
-            .filter(|s| &*s.chr != chr)
-            .collect();
-        others.sort_by(|a, b| a.features[0].total_cmp(&b.features[0]));
-        let m = others.len();
-        let size = (POOL_PER_MATCH * self.k).min(m);
-        let picked: Vec<&Site> = (0..size)
-            .map(|i| others[(2 * i + 1) * m / (2 * size)])
-            .collect();
-        let rows: Vec<usize> = picked.iter().map(|s| s.row).collect();
-        let features = picked.iter().map(|s| s.features).collect();
-        Ok(BackgroundPool::new(counts.rows(&rows)?, features, self.k))
+    /// `corr-bg`'s pool for the genes on `chr`: the genome's less the
+    /// peaks on `chr`.
+    fn background_pool(&self, chr: &str) -> BackgroundPool<'_> {
+        let peaks = self.pool.iter().filter(|p| &*p.chr != chr).collect();
+        BackgroundPool::new(peaks, self.k)
     }
 }
 
-/// Background peaks per peak times this many make a chromosome's pool.
+/// `corr-bg`'s pool for the genome: the open peaks among `sites` spread
+/// evenly over how many cells they are open in, enough to leave each
+/// chromosome of `wants` its want of peaks on the others. It starts at the
+/// largest want and at most doubles until then (all peaks, at most).
+fn genome_pool<'s>(sites: &'s [Option<Site>], wants: &[(&str, usize)]) -> Vec<&'s Site> {
+    let mut ranked: Vec<&Site> = sites.iter().flatten().collect();
+    ranked.sort_by(|a, b| a.features[0].total_cmp(&b.features[0]));
+    let m = ranked.len();
+    let most = wants.iter().map(|&(_, w)| w).max().unwrap_or(0);
+    let mut size = most.min(m);
+    loop {
+        let picked: Vec<&Site> = (0..size)
+            .map(|i| ranked[(2 * i + 1) * m / (2 * size)])
+            .collect();
+        let own = per_chromosome(picked.iter().copied());
+        // how far short the chromosome shortest of its want is
+        let short = wants
+            .iter()
+            .map(|&(chr, want)| {
+                let have = size - own.get(chr).copied().unwrap_or(0);
+                want as f64 / have.max(1) as f64
+            })
+            .fold(1.0, f64::max);
+        if short <= 1.0 || size == m {
+            return picked;
+        }
+        size = ((size as f64 * short.min(2.0)).ceil() as usize).min(m);
+    }
+}
+
+/// How many of `sites` lie on each chromosome.
+fn per_chromosome<'s>(sites: impl Iterator<Item = &'s Site>) -> FxHashMap<&'s str, usize> {
+    let mut n = FxHashMap::default();
+    for s in sites {
+        *n.entry(&*s.chr).or_default() += 1;
+    }
+    n
+}
+
+/// Background peaks per peak times this many: the least pool a chromosome
+/// gets (all the other chromosomes' open peaks, if fewer).
 const POOL_PER_MATCH: usize = 5;
 
 /// A method, with what it reads for the genes of one chromosome.
 pub enum Scorer<'a> {
     Abc,
     Corr,
-    CorrBg(BackgroundPool),
+    CorrBg(BackgroundPool<'a>),
     Ols(OlsBasis),
     Scarlink {
         split: &'a CellSplit,
@@ -272,8 +315,7 @@ impl Scorer<'_> {
                 let r_pool: Vec<f64> = pool
                     .peaks
                     .iter()
-                    .zip(&pool.sums)
-                    .map(|(p, &s)| centered.pearson(p, s))
+                    .map(|p| centered.pearson(&p.counts, p.sums))
                     .collect();
                 let r = corr(&centered);
                 let z = r
@@ -391,45 +433,58 @@ impl OlsBasis {
     }
 }
 
-/// The peaks `corr-bg` matches a peak's background from.
-pub struct BackgroundPool {
-    peaks: Vec<SparseCounts>,
-    /// Per pool peak: sum and sum of squares of its counts.
-    sums: Vec<(f64, f64)>,
-    features: Vec<PeakFeatures>,
+/// A peak of `corr-bg`'s pool: its counts, their sum and sum of squares,
+/// and its chromosome and features.
+pub struct PoolPeak {
+    counts: SparseCounts,
+    sums: (f64, f64),
+    chr: Box<str>,
+    features: PeakFeatures,
+}
+
+impl PoolPeak {
+    /// The peak at `site`, whose counts are `counts`.
+    fn new(counts: SparseCounts, site: &Site) -> Self {
+        let sums = sums(&counts);
+        Self {
+            counts,
+            sums,
+            chr: site.chr.clone(),
+            features: site.features,
+        }
+    }
+}
+
+/// The background one chromosome's pairs are set against: pool peaks on
+/// the other chromosomes, each pair matched to the `k` nearest it.
+pub struct BackgroundPool<'a> {
+    peaks: Vec<&'a PoolPeak>,
     /// Spread of each feature over the pool, to standardize distances.
     spread: [f64; 2],
     /// Background peaks per peak.
     k: usize,
 }
 
-impl BackgroundPool {
-    /// From the pool's counts and features; `k` background peaks per peak.
+impl<'a> BackgroundPool<'a> {
+    /// From the pool's peaks; `k` background peaks per peak.
     #[must_use]
-    pub fn new(peaks: Vec<SparseCounts>, features: Vec<PeakFeatures>, k: usize) -> Self {
-        let sums = peaks.iter().map(sums).collect();
+    pub fn new(peaks: Vec<&'a PoolPeak>, k: usize) -> Self {
         let spread = [0, 1].map(|f| {
-            let sd = features.iter().map(|x| x[f]).population_std_dev();
+            let sd = peaks.iter().map(|p| p.features[f]).population_std_dev();
             if sd > 0.0 {
                 sd
             } else {
                 1.0
             }
         });
-        Self {
-            peaks,
-            sums,
-            features,
-            spread,
-            k,
-        }
+        Self { peaks, spread, k }
     }
 
     /// The `k` (at most) pool peaks nearest `f`.
     fn matched(&self, f: PeakFeatures) -> Vec<usize> {
         let dist = |j: usize| -> f64 {
             (0..2)
-                .map(|d| ((self.features[j][d] - f[d]) / self.spread[d]).powi(2))
+                .map(|d| ((self.peaks[j].features[d] - f[d]) / self.spread[d]).powi(2))
                 .sum()
         };
         let mut idx: Vec<usize> = (0..self.peaks.len()).collect();
