@@ -140,6 +140,11 @@ fn lists_its_tools() {
         "embed_p2g_flags",
         "embed_p2g_run",
         "embed_p2g_links",
+        "p2g_flags",
+        "p2g_run",
+        "p2g_links",
+        "link_flags",
+        "link_run",
         "job_status",
         "job_wait",
     ] {
@@ -504,4 +509,56 @@ fn paths_given_as_flags_are_from_the_project_and_inputs_must_exist() {
     let state = s.wait(ran["job"].as_str().unwrap());
     assert_eq!(state["state"], "done", "{state}");
     assert!(report.exists());
+}
+
+#[test]
+fn a_causal_run_then_the_embedding_over_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rna, atac) = write_fixture(dir.path());
+    let genes = write_gene_coords(dir.path());
+    let out = dir.path().join("run").to_string_lossy().into_owned();
+    let mut s = Session::start(dir.path());
+    let inputs = json!({"rna": rna, "atac": atac, "gene_coords": genes, "out": out});
+
+    let mut p2g = inputs.clone();
+    p2g["flags"] = json!({"cis-window": 10000, "num-pcs": 2, "min-arm": 5, "min-ess": 5});
+    p2g["background"] = json!(false);
+    let err = s
+        .call("p2g_run", {
+            let mut a = p2g.clone();
+            a["groups"] = json!("g.tsv");
+            a
+        })
+        .unwrap_err();
+    assert!(err.contains("takes no groups"), "{err}");
+    let done = s.call("p2g_run", p2g.clone()).unwrap();
+    assert!(
+        done["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("chickpea peak-to-gene "),
+        "{done}"
+    );
+    let links = s.call("p2g_links", json!({"out": out, "top": 5})).unwrap();
+    let rows = links["links"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    let pip: Vec<f64> = rows.iter().map(|r| r["pip"].as_f64().unwrap()).collect();
+    assert!(pip.windows(2).all(|w| w[0] >= w[1]), "{pip:?}");
+    // a second run is never written over the first
+    let err = s.call("p2g_run", p2g).unwrap_err();
+    assert!(err.contains("exists"), "{err}");
+
+    // the embedding over the causal links, at the same prefix
+    let mut embed = inputs.clone();
+    let mut flags = small();
+    flags["links"] = json!(out);
+    embed["flags"] = flags;
+    embed["background"] = json!(false);
+    let done = s.call("embed_p2g_run", embed).unwrap();
+    assert!(
+        done["command"].as_str().unwrap().contains("--links"),
+        "{done}"
+    );
+    let links = s.call("embed_p2g_links", json!({"out": out})).unwrap();
+    assert!(links["pairs"].as_u64().unwrap() > 0, "{links}");
 }

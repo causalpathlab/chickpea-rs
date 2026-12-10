@@ -8,8 +8,10 @@ pub mod cis_candidates;
 pub mod common;
 pub mod embed_peak_to_gene;
 pub mod gene_positions;
+pub mod link;
 pub mod mcp;
 pub mod paired_counts;
+pub mod paired_inputs;
 pub mod paired_samples;
 pub mod peak_to_gene;
 #[cfg(feature = "tui")]

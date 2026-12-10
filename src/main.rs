@@ -127,6 +127,26 @@ enum Commands {
     )]
     PeakToGene(Box<peak_to_gene::PeakToGeneArgs>),
 
+    /// Causal cis links, then the embedding with them as its gate prior
+    #[command(
+        long_about = "Causal cis links, then the embedding with them as its gate prior.\n\
+                      \n\
+                      Runs peak-to-gene, then embed-peak-to-gene --links on its\n\
+                      causal links, under one output prefix: the embedding pools\n\
+                      each gene's cis pairs with PIP at least --min-pip, its prior\n\
+                      each pair's share of the gene's PIP, in place of the ABC\n\
+                      contact. Both steps write their own tables and records\n\
+                      ({out}.causal_*.parquet and {out}.causal.run.json, then\n\
+                      {out}.*.parquet and {out}.run.json), and each stays runnable\n\
+                      alone. The flags are both steps' (see their --help).\n\
+                      \n\
+                      Example:\n\
+                      \x20 chickpea link --rna s.rna.zarr --atac s.atac.zarr \\\n\
+                      \x20     --gene-coords s.gene_coords.tsv.gz -o out/link",
+        after_long_help = ENV_HELP
+    )]
+    Link(Box<chickpea::link::LinkArgs>),
+
     /// A finished run's per-group tables again, for other cell groups
     #[command(
         long_about = "A finished run's per-group tables again, for other cell groups.\n\
@@ -280,6 +300,7 @@ fn main() -> anyhow::Result<()> {
         Commands::EmbedPeakToGene(args) => embed_peak_to_gene::run_embed_peak_to_gene(args),
         Commands::Regroup(args) => embed_peak_to_gene::run_regroup(args),
         Commands::PeakToGene(args) => peak_to_gene::run_peak_to_gene(args),
+        Commands::Link(args) => chickpea::link::run_link(args),
         Commands::Mcp => legume_mcp::serve_in_project(
             legume_mcp::ServerInfo {
                 name: mcp::SERVER.into(),

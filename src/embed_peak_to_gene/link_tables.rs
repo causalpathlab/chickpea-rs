@@ -550,20 +550,22 @@ fn write_links(out: &str, emb: &JointEmbedding, w: &[f32]) -> anyhow::Result<()>
         .collect();
     let score: Vec<f32> = w.iter().zip(&emb.gate_corr).map(|(w, c)| w * c).collect();
     let peak_idx: Vec<i32> = pairs.peak.iter().map(|&p| p as i32).collect();
-    write_table(
-        &table(out, LINKS),
-        &[
-            ("gene".into(), Column::Str(&gene)),
-            ("peak".into(), Column::Str(&peak)),
-            ("gene_idx".into(), Column::I32(&gene_idx)),
-            ("peak_idx".into(), Column::I32(&peak_idx)),
-            ("distance".into(), Column::I64(&pairs.dist)),
-            ("abc".into(), Column::F32(&pairs.weight)),
-            ("gate".into(), Column::F32(w)),
-            ("corr".into(), Column::F32(&emb.gate_corr)),
-            ("score".into(), Column::F32(&score)),
-        ],
-    )
+    let mut columns = vec![
+        ("gene".into(), Column::Str(&gene)),
+        ("peak".into(), Column::Str(&peak)),
+        ("gene_idx".into(), Column::I32(&gene_idx)),
+        ("peak_idx".into(), Column::I32(&peak_idx)),
+        ("distance".into(), Column::I64(&pairs.dist)),
+        ("abc".into(), Column::F32(&pairs.weight)),
+        ("gate".into(), Column::F32(w)),
+        ("corr".into(), Column::F32(&emb.gate_corr)),
+        ("score".into(), Column::F32(&score)),
+    ];
+    // The causal step's PIP, when its links were the prior (`--links`).
+    if let Some(pip) = &pairs.pip {
+        columns.push((PIP.into(), Column::F32(pip)));
+    }
+    write_table(&table(out, LINKS), &columns)
 }
 
 /// Each pair's gene.
@@ -646,6 +648,10 @@ mod tests {
     }
 }
 
+/// The links table's column of each pair's causal PIP, in a run whose
+/// prior was a peak-to-gene run's links (`--links`).
+pub const PIP: &str = "pip";
+
 /// A run's links as its `links` table has them, a row per pair.
 #[derive(Clone, Debug, Default)]
 pub struct LinkColumns {
@@ -656,30 +662,37 @@ pub struct LinkColumns {
     pub gate: Vec<f64>,
     pub corr: Vec<f64>,
     pub score: Vec<f64>,
+    /// Each pair's causal PIP, when the run took causal links.
+    pub pip: Option<Vec<f64>>,
 }
 
 /// The links table at `links` (a trained run's `{prefix}.links.parquet`):
-/// its gene, peak, distance, abc, gate, corr and score columns.
+/// its gene, peak, distance, abc, gate, corr and score columns, and pip
+/// when it has one.
 pub fn read_links(links: &str) -> anyhow::Result<LinkColumns> {
     use anyhow::Context as _;
-    let (s, n) = legume_numeric::matrix::parquet::read_table_columns(
-        links,
-        &["gene", "peak"],
-        &["distance", "abc", "gate", "corr", "score"],
-    )
-    .with_context(|| format!("reading {links}"))?;
-    let (Ok([gene, peak]), Ok([distance, abc, gate, corr, score])) =
-        (<[_; 2]>::try_from(s), <[_; 5]>::try_from(n))
-    else {
-        unreachable!("the columns asked for")
-    };
+    use legume_numeric::matrix::parquet::{peek_parquet_field_names, read_table_columns};
+    let has_pip = peek_parquet_field_names(links)
+        .with_context(|| format!("reading {links}"))?
+        .iter()
+        .any(|c| &**c == PIP);
+    let mut numeric = vec!["distance", "abc", "gate", "corr", "score"];
+    if has_pip {
+        numeric.push(PIP);
+    }
+    let (s, n) = read_table_columns(links, &["gene", "peak"], &numeric)
+        .with_context(|| format!("reading {links}"))?;
+    let [gene, peak] = <[_; 2]>::try_from(s).expect("the columns asked for");
+    let mut n = n.into_iter();
+    let mut next = || n.next().expect("the columns asked for");
     Ok(LinkColumns {
         gene,
         peak,
-        distance,
-        abc,
-        gate,
-        corr,
-        score,
+        distance: next(),
+        abc: next(),
+        gate: next(),
+        corr: next(),
+        score: next(),
+        pip: has_pip.then(next),
     })
 }

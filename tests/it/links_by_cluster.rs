@@ -16,6 +16,7 @@ fn pairs() -> CisPairs {
         n_genes_placed: 2,
         n_unparsed_peaks: 0,
         n_unreached_peaks: 0,
+        pip: None,
     }
 }
 

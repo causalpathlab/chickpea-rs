@@ -17,9 +17,9 @@ use crate::cell_covariates::{rna_rows, score_rna_rows};
 use crate::cell_qc::qc_passing_cells;
 use crate::cis_candidates::{build_cis_pairs, AbcKernel, CisPairs};
 use crate::common::*;
-use crate::gene_positions::load_positions;
 use crate::paired_counts::{load_paired_counts, FeatureRows};
-use crate::paired_samples::{pair, same_rows, samples_of, Sample, Side};
+use crate::paired_inputs::{CisWindowArgs, PairedInputArgs};
+use crate::paired_samples::{same_rows, Side};
 use crate::run_record::{run_record, write_run_record};
 use genomic_data::coordinates::{
     chr_stripped, parse_peak_coordinates, parse_region, GeneTss, PeakCoord,
@@ -31,127 +31,73 @@ use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 #[derive(Args, Debug, serde::Serialize)]
-#[command(group = clap::ArgGroup::new("positions")
-    .required(true)
-    .args(["gene_coords", "gff_file"]))]
-#[command(group = clap::ArgGroup::new("counts")
-    .required(true)
-    .multiple(true)
-    .args(["data", "rna"]))]
 pub struct PeakToGeneArgs {
-    /* Input */
-    #[arg(
-        long,
-        num_args = 1..,
-        conflicts_with_all = ["rna", "atac"],
-        value_hint = clap::ValueHint::FilePath,
-        help = "Count files in any order: RNA, ATAC, or both in one file, paired by name",
-        long_help = "Count files (zarr/h5) in any order, in place of --rna and --atac.\n\
-                     Each is told RNA, ATAC, or both (genes and peaks as rows of one\n\
-                     file) by its rows, a peak being named chr:start-end. RNA and\n\
-                     ATAC files are paired by the words of their names, else in the\n\
-                     order given."
-    )]
-    #[serde(skip)]
-    data: Vec<Box<str>>,
-
-    #[arg(
-        long,
-        num_args = 1..,
-        requires = "atac",
-        value_hint = clap::ValueHint::FilePath,
-        help = "RNA gene counts (zarr/h5), one file per sample"
-    )]
-    #[serde(skip)]
-    rna: Vec<Box<str>>,
-
-    #[arg(
-        long,
-        num_args = 1..,
-        requires = "rna",
-        value_hint = clap::ValueHint::FilePath,
-        help = "ATAC peak counts (zarr/h5) for the same barcodes, one file per sample in --rna's order"
-    )]
-    #[serde(skip)]
-    atac: Vec<Box<str>>,
-
-    #[arg(
-        long,
-        value_hint = clap::ValueHint::FilePath,
-        help = "Batch labels, one per cell (default: each sample a batch)"
-    )]
-    batch: Option<Box<str>>,
-
-    /// Per-cell covariate scores (shared with senna and pinto), among the
-    /// confounders: shares (mito, ribo) of each cell's whole expression;
-    /// module scores (cycle, stress, ...) of each chromosome's genes
-    /// without its own genes.
+    /// The data. Covariate shares (mito, ribo) are of each cell's whole
+    /// expression; module scores (cycle, stress, ...) of each chromosome's
+    /// genes leave its own genes out. Cells that fail QC are left out.
     #[command(flatten)]
-    covariate: CovariateArgs,
-
-    /// Shared cell QC, driven by the RNA counts (on by default; `--no-qc`
-    /// to disable). Failed cells are left out.
-    #[command(flatten)]
-    qc: data_beans::qc_lib::QcArgs,
-
-    /* Gene positions (one required) */
-    #[arg(
-        long,
-        value_hint = clap::ValueHint::FilePath,
-        help = "Gene TSS table: gene, chr, tss, with a header"
-    )]
-    gene_coords: Option<Box<str>>,
-
-    #[arg(
-        long,
-        value_hint = clap::ValueHint::FilePath,
-        help = "GFF/GTF annotation for gene TSS"
-    )]
-    gff_file: Option<Box<str>>,
+    #[serde(flatten)]
+    pub inputs: PairedInputArgs,
 
     /* Cis candidates */
-    #[arg(
-        long,
-        default_value_t = 500_000,
-        help = "Max peak-midpoint distance (bp) to a gene's TSS"
-    )]
-    cis_window: i64,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub cis: CisWindowArgs,
+
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub fine_map: FineMapArgs,
 
     #[arg(
         long,
-        default_value_t = 200,
-        help = "Max candidate peaks per gene, nearest first"
+        help = "Fine-map only the genes whose TSS lie here: chr or chr:start-end",
+        long_help = "Fine-map only the genes whose TSS lie in this region: a\n\
+                     chromosome (chr1) or an interval (chr1:1000000-5000000), such\n\
+                     as one LD block. Their cis peaks may lie outside it. Split a\n\
+                     genome into jobs this way; each writes its own tables."
     )]
-    max_cis: usize,
+    pub region: Option<Box<str>>,
 
+    #[arg(long, default_value_t = 42, help = "Random seed")]
+    pub seed: u64,
+
+    #[arg(long, short, help = "Output prefix for {out}.causal_*.parquet")]
+    #[serde(skip)]
+    pub out: Box<str>,
+}
+
+/// peak-to-gene's own flags: its confounders, the fine-mapping and its jobs
+/// (also `chickpea link`'s).
+#[derive(Args, Debug, Clone, serde::Serialize)]
+pub struct FineMapArgs {
     /* Confounders */
     #[arg(
         long,
         default_value_t = 10,
         help = "Expression PCs among the confounders, over the other chromosomes' genes"
     )]
-    num_pcs: usize,
+    pub num_pcs: usize,
 
     #[arg(
         long,
         default_value_t = 100,
         help = "Most variable genes per chromosome the expression PCs are taken over"
     )]
-    pc_genes_per_chr: usize,
+    pub pc_genes_per_chr: usize,
 
     #[arg(
         long,
         default_value_t = 10,
         help = "Accessibility LSI components among the confounders, over the other chromosomes' peaks"
     )]
-    num_lsi: usize,
+    pub num_lsi: usize,
 
     #[arg(
         long,
         default_value_t = 200,
         help = "Peaks per chromosome open in the most cells the LSI is taken over"
     )]
-    lsi_peaks_per_chr: usize,
+    pub lsi_peaks_per_chr: usize,
 
     /* Fine-mapping */
     #[arg(
@@ -163,126 +109,108 @@ pub struct PeakToGeneArgs {
                      open or not). A break point with fewer than --min-arm cells on a\n\
                      side in some training fold is dropped."
     )]
-    break_points: usize,
+    pub break_points: usize,
 
     #[arg(long, default_value_t = 10, help = "Most effects selected per gene")]
-    max_effects: usize,
+    pub max_effects: usize,
 
     #[arg(long, default_value_t = 5, help = "Cross-fitting folds")]
-    num_folds: usize,
+    pub num_folds: usize,
 
     #[arg(long, default_value_t = 0.95, help = "Credible-set level")]
-    coverage: f64,
+    pub coverage: f64,
 
     #[arg(
         long,
         help = "Stopping cutoff on |z| [default: Bonferroni at 0.05 over the gene's peaks]"
     )]
-    cutoff: Option<f64>,
+    pub cutoff: Option<f64>,
 
     #[arg(
         long,
         default_value_t = 10,
         help = "Least cells on each side of a break point in every training fold"
     )]
-    min_arm: usize,
+    pub min_arm: usize,
 
     #[arg(
         long,
         default_value_t = 20.0,
         help = "Least effective cells (under the propensity weights) on each side of a break point"
     )]
-    min_ess: f64,
+    pub min_ess: f64,
 
     #[arg(
         long,
         default_value_t = 0.01,
         help = "Propensities clipped to [clip, 1 - clip]"
     )]
-    clip: f64,
+    pub clip: f64,
 
     #[arg(
         long,
         default_value_t = 0,
         help = "Backfitting sweeps after the forward rounds"
     )]
-    backfit_sweeps: usize,
+    pub backfit_sweeps: usize,
 
     #[arg(
         long,
         help = "Also write {out}.causal_rounds.parquet: every round's estimates"
     )]
-    write_rounds: bool,
+    pub write_rounds: bool,
 
     /* Jobs */
-    #[arg(
-        long,
-        help = "Fine-map only the genes whose TSS lie here: chr or chr:start-end",
-        long_help = "Fine-map only the genes whose TSS lie in this region: a\n\
-                     chromosome (chr1) or an interval (chr1:1000000-5000000), such\n\
-                     as one LD block. Their cis peaks may lie outside it. Split a\n\
-                     genome into jobs this way; each writes its own tables."
-    )]
-    region: Option<Box<str>>,
-
     #[arg(
         long,
         default_value_t = 50,
         help = "Consecutive genes fine-mapped together, sharing their cis peaks' propensities"
     )]
-    block_genes: usize,
-
-    #[arg(long, default_value_t = 42, help = "Random seed")]
-    seed: u64,
-
-    #[arg(long, short, help = "Output prefix for {out}.causal_*.parquet")]
-    #[serde(skip)]
-    out: Box<str>,
+    pub block_genes: usize,
 }
 
 impl PeakToGeneArgs {
-    /// The samples: `--data` told apart and paired by reading the files'
-    /// rows, or `--rna` and `--atac` paired by position.
-    pub fn samples(&self) -> anyhow::Result<Vec<Sample>> {
-        samples_of(&self.data, &self.rna, &self.atac)
+    /// Every file a run with output prefix `out` may write, whatever its
+    /// flags: its tables (the rounds too) and its record, so no prefix that
+    /// holds them is taken for a new run.
+    #[must_use]
+    pub fn outputs_of(out: &str) -> Vec<std::path::PathBuf> {
+        let mut made = Self::always_of(out);
+        made.push(causal_links::table(out, ROUNDS).into());
+        made
     }
 
-    /// Refuse `--rna` and `--atac` that do not pair, reading no file.
-    pub fn check_pairs(&self) -> anyhow::Result<()> {
-        if self.data.is_empty() {
-            pair(&self.rna, &self.atac)?;
-        }
-        Ok(())
+    /// The files every run at `out` writes: its tables and its record.
+    fn always_of(out: &str) -> Vec<std::path::PathBuf> {
+        let mut made: Vec<std::path::PathBuf> = OUTPUT_STEMS
+            .iter()
+            .map(|s| causal_links::table(out, s).into())
+            .collect();
+        made.push(run_record(&causal_links::record_prefix(out)).into());
+        made
     }
 
     /// Every file the run is sure to write: its tables, its record, the
     /// rounds when asked, and the QC report when QC runs and one is asked
     /// for.
     pub fn outputs(&self) -> Vec<std::path::PathBuf> {
-        let mut made: Vec<std::path::PathBuf> = OUTPUT_STEMS
-            .iter()
-            .map(|s| causal_links::table(&self.out, s).into())
-            .collect();
-        if self.write_rounds {
+        let mut made = Self::always_of(&self.out);
+        if self.fine_map.write_rounds {
             made.push(causal_links::table(&self.out, ROUNDS).into());
         }
-        made.push(run_record(&causal_links::record_prefix(&self.out)).into());
-        if self.qc.to_config().is_some() {
-            made.extend(self.qc.qc_report.as_deref().map(Into::into));
-        }
+        made.extend(self.inputs.qc_report());
         made
     }
 
     /// The flags the run's record keeps (not its files or out).
     fn flags(&self) -> serde_json::Value {
         let mut v = serde_json::to_value(self).expect("plain fields");
-        if let Some(qc) = v["qc"].as_object_mut() {
-            qc.remove("qc_report");
-            qc.remove("qc_histogram");
-        }
+        PairedInputArgs::without_reports(&mut v);
         v
     }
+}
 
+impl FineMapArgs {
     fn fine_map_params(&self) -> FineMapParams {
         FineMapParams {
             max_effects: self.max_effects,
@@ -330,21 +258,23 @@ impl Region {
 /// The run: fine-map the cis peaks of every placed gene (in `--region`) on
 /// the cells that pass QC.
 pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
-    anyhow::ensure!(args.block_genes >= 1, "--block-genes must be at least 1");
-    anyhow::ensure!(args.break_points >= 1, "--break-points must be at least 1");
+    anyhow::ensure!(
+        args.fine_map.block_genes >= 1,
+        "--block-genes must be at least 1"
+    );
+    anyhow::ensure!(
+        args.fine_map.break_points >= 1,
+        "--break-points must be at least 1"
+    );
     mkdir_parent(&args.out)?;
     let region = args.region.as_deref().map(Region::parse).transpose()?;
-    let samples = args.samples()?;
+    let samples = args.inputs.samples()?;
     let genes = same_rows(&samples, Side::Rna)?;
     let peaks = same_rows(&samples, Side::Atac)?;
-    let positions = load_positions(
-        args.gene_coords.as_deref(),
-        args.gff_file.as_deref(),
-        &genes,
-    )?;
-    let passing = qc_passing_cells(&samples, &args.qc)?;
+    let positions = args.inputs.positions(&genes)?;
+    let passing = qc_passing_cells(&samples, &args.inputs.qc)?;
 
-    let cells = load_paired_counts(&samples, &genes, &peaks, args.batch.as_deref())?;
+    let cells = load_paired_counts(&samples, &genes, &peaks, args.inputs.batch.as_deref())?;
     let rows = FeatureRows::new(&cells.feature_names)?;
     let data = cells.count_backend();
     let keep: Vec<bool> = cells
@@ -355,9 +285,9 @@ pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
     let n_kept = keep.iter().filter(|&&k| k).count();
     info!("Cells: {n_kept} of {} pass QC", keep.len());
     anyhow::ensure!(
-        n_kept >= 2 * args.num_folds,
+        n_kept >= 2 * args.fine_map.num_folds,
         "{n_kept} cells for {} folds: too few",
-        args.num_folds
+        args.fine_map.num_folds
     );
 
     let mut is_rna = vec![false; data.num_rows()];
@@ -365,10 +295,10 @@ pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
         .into_iter()
         .for_each(|r| is_rna[r] = true);
     let counts = CellCounts::new(data, &keep, &is_rna)?;
-    let scored = score_rna_rows(data, &args.covariate, &[])?;
+    let scored = score_rna_rows(data, &args.inputs.covariate, &[])?;
     let modules = scored
         .as_ref()
-        .and_then(|s| module_args(&args.covariate, s));
+        .and_then(|s| module_args(&args.inputs.covariate, s));
     let gene_rows = rows.of(Side::Rna, &genes);
     let peak_rows = rows.of(Side::Atac, &peaks);
     let coords = parse_peak_coordinates(&peaks);
@@ -385,8 +315,8 @@ pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
         &positions,
         &coords,
         &AbcKernel {
-            window: args.cis_window,
-            max_per_gene: args.max_cis,
+            window: args.cis.cis_window,
+            max_per_gene: args.cis.max_cis,
             ..AbcKernel::default()
         },
     );
@@ -406,7 +336,7 @@ pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
         "Genes with cis peaks: {} on {} chromosomes, in blocks of {}",
         by_chr.values().map(Vec::len).sum::<usize>(),
         by_chr.len(),
-        args.block_genes
+        args.fine_map.block_genes
     );
 
     let ctx = BlockCtx {
@@ -414,9 +344,9 @@ pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
         pairs: &pairs,
         gene_rows: &gene_rows,
         peak_rows: &peak_rows,
-        max_break_points: args.break_points,
-        params: args.fine_map_params(),
-        keep_rounds: args.write_rounds,
+        max_break_points: args.fine_map.break_points,
+        params: args.fine_map.fine_map_params(),
+        keep_rounds: args.fine_map.write_rounds,
     };
     let mut fits = Vec::new();
     for (chr, chr_genes) in &by_chr {
@@ -438,9 +368,9 @@ pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
             chr_genes.len(),
             names.join(", ")
         );
-        let confounders = Confounders::random_folds(&w, args.num_folds, args.seed)?;
+        let confounders = Confounders::random_folds(&w, args.fine_map.num_folds, args.seed)?;
         drop(w); // the folds' designs hold it
-        let blocks = chr_genes.chunks(args.block_genes);
+        let blocks = chr_genes.chunks(args.fine_map.block_genes);
         let n_blocks = blocks.len();
         for (b, block) in blocks.enumerate() {
             fits.extend(ctx.fine_map_block(block, &confounders)?);
@@ -454,7 +384,14 @@ pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
         .iter()
         .map(|p| p.as_ref().map_or("".into(), |p| p.chr.clone()))
         .collect();
-    write_tables(&args.out, &genes, &chr, &peaks, &fits, args.write_rounds)?;
+    write_tables(
+        &args.out,
+        &genes,
+        &chr,
+        &peaks,
+        &fits,
+        args.fine_map.write_rounds,
+    )?;
     let (mut n_ok, mut effects) = (0, 0);
     for fm in fits.iter().filter_map(|f| f.outcome.as_ref().ok()) {
         n_ok += 1;
@@ -619,25 +556,25 @@ fn confounder_base(
     let fixed = DMatrix::from_fn(counts.len(), columns.len(), |i, j| columns[j][i]);
 
     let gene_rows = placed_rows(gene_rows, |g| positions[g].as_ref().map(|p| &*p.chr));
-    let (pc_rows, pc_chr) = best_per_chr(&gene_rows, args.pc_genes_per_chr, |r, k| {
+    let (pc_rows, pc_chr) = best_per_chr(&gene_rows, args.fine_map.pc_genes_per_chr, |r, k| {
         counts.most_variable(r, k)
     });
     let pcs = LocoPanel::new(
         "pc",
         counts.sparse_expression(&pc_rows)?,
         &pc_chr,
-        args.num_pcs,
+        args.fine_map.num_pcs,
     )?;
 
     let peak_rows = placed_rows(peak_rows, |p| coords[p].as_ref().map(|c| &*c.chr));
-    let (lsi_rows, lsi_chr) = best_per_chr(&peak_rows, args.lsi_peaks_per_chr, |r, k| {
+    let (lsi_rows, lsi_chr) = best_per_chr(&peak_rows, args.fine_map.lsi_peaks_per_chr, |r, k| {
         counts.most_open(r, k)
     });
     let lsi = LocoPanel::new(
         "lsi",
         counts.sparse_tf_idf(&lsi_rows)?,
         &lsi_chr,
-        args.num_lsi,
+        args.fine_map.num_lsi,
     )?;
     info!(
         "Confounder panels: {} genes, {} peaks",

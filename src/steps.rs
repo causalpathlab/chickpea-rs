@@ -6,6 +6,7 @@
 
 use crate::embed_peak_to_gene::link_tables::{is_run, prefix_of};
 use crate::embed_peak_to_gene::{EmbedPeakToGeneArgs, RegroupArgs};
+use crate::link::LinkArgs;
 use crate::peak_to_gene::PeakToGeneArgs;
 use clap::{Arg, ArgMatches, Args, Command, FromArgMatches, ValueHint};
 use legume_mcp::cli::settable;
@@ -66,6 +67,17 @@ pub const P2G: Step = Step {
     data: true,
 };
 
+/// link: peak-to-gene, then the embedding over its causal links.
+pub const LINK: Step = Step {
+    name: "link",
+    aliases: &[],
+    about: "Causal cis links, then the embedding with them as its gate prior",
+    build: built::<LinkArgs>,
+    outputs: link_outputs,
+    inputs: EMBED_P2G.inputs,
+    data: true,
+};
+
 /// regroup.
 pub const REGROUP: Step = Step {
     name: "regroup",
@@ -78,7 +90,7 @@ pub const REGROUP: Step = Step {
 };
 
 /// The steps, in the order `chickpea run` offers them.
-pub const STEPS: &[Step] = &[EMBED_P2G, REGROUP, P2G];
+pub const STEPS: &[Step] = &[EMBED_P2G, REGROUP, P2G, LINK];
 
 /// The step named `name` (a subcommand or one of its aliases).
 pub fn step(name: &str) -> anyhow::Result<&'static Step> {
@@ -103,7 +115,7 @@ pub fn built<A: Args>(name: &'static str) -> Command {
 /// before a run, its `--rna` and `--atac` paired.
 pub fn embed_p2g_outputs(m: &ArgMatches) -> anyhow::Result<Vec<PathBuf>> {
     let args = EmbedPeakToGeneArgs::from_arg_matches(m)?;
-    args.check_pairs()?;
+    args.inputs.check_pairs()?;
     Ok(args.outputs())
 }
 
@@ -111,7 +123,15 @@ pub fn embed_p2g_outputs(m: &ArgMatches) -> anyhow::Result<Vec<PathBuf>> {
 /// writes: checked as before a run, its `--rna` and `--atac` paired.
 pub fn p2g_outputs(m: &ArgMatches) -> anyhow::Result<Vec<PathBuf>> {
     let args = PeakToGeneArgs::from_arg_matches(m)?;
-    args.check_pairs()?;
+    args.inputs.check_pairs()?;
+    Ok(args.outputs())
+}
+
+/// The files a link line, parsed as `m`, writes: both steps' files,
+/// checked as before a run, its `--rna` and `--atac` paired.
+pub fn link_outputs(m: &ArgMatches) -> anyhow::Result<Vec<PathBuf>> {
+    let args = LinkArgs::from_arg_matches(m)?;
+    args.inputs.check_pairs()?;
     Ok(args.outputs())
 }
 
@@ -157,9 +177,11 @@ pub fn takes_path(arg: &Arg) -> bool {
     }
 }
 
-/// Whether `path` is there to read: a file or folder, or a run's prefix.
+/// Whether `path` is there to read: a file or folder, or a run's prefix
+/// (an embedding's or a peak-to-gene's).
 fn is_there(path: &str) -> bool {
-    Path::new(path).exists() || is_run(&prefix_of(path))
+    use crate::peak_to_gene::causal_links;
+    Path::new(path).exists() || is_run(&prefix_of(path)) || causal_links::is_run(path)
 }
 
 /// Why a line parsed as `m` by `cmd` cannot start: the first file given on

@@ -169,14 +169,18 @@ impl Viewer {
             .into_iter()
             .take(a.n.unwrap_or(DEFAULT_N))
             .map(|l| {
-                json!({
+                let mut row = json!({
                     "peak": l.peak,
                     "distance": l.distance,
                     "score": finite(l.score),
                     "gate": finite(l.gate),
                     "corr": finite(l.corr),
                     "abc": finite(l.abc),
-                })
+                });
+                if let Some(pip) = l.pip {
+                    row["pip"] = finite(pip);
+                }
+                row
             })
             .collect();
         let mut reply = json!({
@@ -532,7 +536,8 @@ pub fn specs() -> Vec<ToolSpec> {
              accessibility, and a straight line from each to the TSS at its foot. In a row a \
              link is its gate (or ABC prior) times its peak's accessibility there, over the \
              gene's candidates, times its corr for score. The numbers: the candidates, the best \
-             by the measure first. Every setting stays set.",
+             by the measure first, with each one's PIP when the run took causal links \
+             (--links). Every setting stays set.",
             json!({
                 "type": "object",
                 "properties": {

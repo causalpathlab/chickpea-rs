@@ -57,12 +57,16 @@ pub struct CisPairs {
     pub dist: Vec<i64>,
     /// Contact normalised over the gene's candidates (sums to 1 per gene).
     pub weight: Vec<f32>,
-    /// Genes that had a position.
+    /// Genes that had a position (from a prior: genes with a pair kept).
     pub n_genes_placed: usize,
-    /// Peaks whose name did not parse as a coordinate.
+    /// Peaks whose name did not parse as a coordinate (from a prior: left
+    /// to whoever knows the peaks' coordinates).
     pub n_unparsed_peaks: usize,
     /// Peaks that are no gene's candidate (unparsed ones included).
     pub n_unreached_peaks: usize,
+    /// Each pair's PIP, when the pairs are a causal step's (see
+    /// [`pairs_from_pips`]).
+    pub pip: Option<Vec<f32>>,
 }
 
 impl CisPairs {
@@ -89,6 +93,7 @@ impl CisPairs {
         let mut gene_ptr = Vec::with_capacity(self.n_genes() + 1);
         gene_ptr.push(0);
         let (mut peak, mut dist, mut weight) = (Vec::new(), Vec::new(), Vec::new());
+        let mut pip = self.pip.as_ref().map(|_| Vec::new());
         let mut ki = 0usize;
         for g in 0..self.n_genes() {
             let r = self.gene(g);
@@ -102,6 +107,9 @@ impl CisPairs {
                     peak.push(self.peak[k]);
                     dist.push(self.dist[k]);
                     weight.push(self.weight[k]);
+                    if let (Some(to), Some(from)) = (&mut pip, &self.pip) {
+                        to.push(from[k]);
+                    }
                 }
                 ki += 1;
             }
@@ -121,8 +129,70 @@ impl CisPairs {
             n_genes_placed: self.n_genes_placed,
             n_unparsed_peaks: self.n_unparsed_peaks,
             n_unreached_peaks: self.n_unreached_peaks,
+            pip,
         }
     }
+}
+
+/// Cis pairs from a causal step's PIPs, given per pair by name `(gene,
+/// peak, distance, pip)`: each gene's pairs whose PIP is at least `min`
+/// (and above 0), their weights the gene's shares of its PIP and their
+/// [`CisPairs::pip`] the PIPs; a gene with none pools nothing. Also the
+/// number of pairs naming a gene or peak not among `genes` or `peaks`.
+#[must_use]
+pub fn pairs_from_pips<'a>(
+    genes: &[Box<str>],
+    peaks: &[Box<str>],
+    pips: impl IntoIterator<Item = (&'a str, &'a str, i64, f32)>,
+    min: f32,
+) -> (CisPairs, usize) {
+    let gene_of: FxHashMap<&str, usize> =
+        genes.iter().enumerate().map(|(i, g)| (&**g, i)).collect();
+    let peak_of: FxHashMap<&str, u32> = peaks
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (&**p, i as u32))
+        .collect();
+    let mut per_gene: Vec<Vec<(u32, i64, f32)>> = vec![Vec::new(); genes.len()];
+    let mut unmatched = 0;
+    for (gene, peak, dist, pip) in pips {
+        match (gene_of.get(gene), peak_of.get(peak)) {
+            (Some(&g), Some(&p)) => {
+                if pip >= min && pip > 0.0 {
+                    per_gene[g].push((p, dist, pip));
+                }
+            }
+            _ => unmatched += 1,
+        }
+    }
+    let mut gene_ptr = vec![0];
+    let (mut peak, mut dist, mut weight, mut pip) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut reached = vec![false; peaks.len()];
+    for mut pairs in per_gene {
+        pairs.sort_unstable_by_key(|&(p, _, _)| p);
+        pairs.dedup_by_key(|&mut (p, _, _)| p);
+        let total: f32 = pairs.iter().map(|&(_, _, w)| w).sum();
+        for (p, d, w) in pairs {
+            peak.push(p);
+            dist.push(d);
+            weight.push(w / total);
+            pip.push(w);
+            reached[p as usize] = true;
+        }
+        gene_ptr.push(peak.len());
+    }
+    let pairs = CisPairs {
+        n_genes_placed: gene_ptr.windows(2).filter(|w| w[1] > w[0]).count(),
+        gene_ptr,
+        peak,
+        dist,
+        weight,
+        n_unparsed_peaks: 0,
+        n_unreached_peaks: reached.iter().filter(|&&r| !r).count(),
+        pip: Some(pip),
+    };
+    (pairs, unmatched)
 }
 
 fn midpoint(p: &PeakCoord) -> i64 {
@@ -215,5 +285,6 @@ pub fn build_cis_pairs(
         n_genes_placed,
         n_unparsed_peaks: peaks.iter().filter(|p| p.is_none()).count(),
         n_unreached_peaks: reached.iter().filter(|&&r| !r).count(),
+        pip: None,
     }
 }

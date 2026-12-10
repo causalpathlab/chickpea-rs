@@ -1,0 +1,100 @@
+//! `chickpea link`: peak-to-gene, then embed-peak-to-gene with its causal
+//! links as the gate prior (`--links`), under one output prefix. Both
+//! steps keep their own tables and records there, and each stays runnable
+//! alone.
+
+use crate::common::*;
+use crate::embed_peak_to_gene::{run_embed_peak_to_gene, EmbedPeakToGeneArgs, EmbeddingArgs};
+use crate::paired_inputs::{CisWindowArgs, PairedInputArgs};
+use crate::peak_to_gene::{run_peak_to_gene, FineMapArgs, PeakToGeneArgs};
+
+#[derive(Args, Debug)]
+pub struct LinkArgs {
+    #[command(flatten)]
+    pub inputs: PairedInputArgs,
+
+    #[command(flatten)]
+    pub cis: CisWindowArgs,
+
+    #[command(flatten, next_help_heading = "Causal fine-mapping (peak-to-gene)")]
+    pub fine_map: FineMapArgs,
+
+    #[command(flatten, next_help_heading = "Embedding (embed-peak-to-gene)")]
+    pub embedding: EmbeddingArgs,
+
+    #[arg(
+        long,
+        default_value_t = 0.1,
+        help = "Least PIP of a cis pair the embedding pools"
+    )]
+    pub min_pip: f32,
+
+    #[arg(long, default_value_t = 42, help = "Random seed of both steps")]
+    pub seed: u64,
+
+    #[arg(long, short, help = "Output prefix of both steps' tables")]
+    pub out: Box<str>,
+}
+
+impl LinkArgs {
+    /// The causal step.
+    #[must_use]
+    pub fn peak_to_gene(&self) -> PeakToGeneArgs {
+        PeakToGeneArgs {
+            inputs: self.inputs.clone(),
+            cis: self.cis.clone(),
+            fine_map: self.fine_map.clone(),
+            // Every gene: the embedding is genome-wide.
+            region: None,
+            seed: self.seed,
+            out: self.out.clone(),
+        }
+    }
+
+    /// The embedding, its prior the causal step's links. The QC report,
+    /// the same cells', is the causal step's.
+    #[must_use]
+    pub fn embed(&self) -> EmbedPeakToGeneArgs {
+        let mut inputs = self.inputs.clone();
+        inputs.qc.qc_report = None;
+        EmbedPeakToGeneArgs {
+            inputs,
+            cis: self.cis.clone(),
+            embedding: self.embedding.clone(),
+            links: Some(self.out.clone()),
+            min_pip: self.min_pip,
+            seed: self.seed,
+            out: self.out.clone(),
+        }
+    }
+
+    /// Every file a run with output prefix `out` may write: both steps'.
+    #[must_use]
+    pub fn outputs_of(out: &str) -> Vec<std::path::PathBuf> {
+        let mut made = PeakToGeneArgs::outputs_of(out);
+        made.extend(EmbedPeakToGeneArgs::outputs_of(out));
+        made
+    }
+
+    /// Every file both steps are sure to write.
+    #[must_use]
+    pub fn outputs(&self) -> Vec<std::path::PathBuf> {
+        let mut made = self.peak_to_gene().outputs();
+        for f in self.embed().outputs() {
+            if !made.contains(&f) {
+                made.push(f);
+            }
+        }
+        made
+    }
+}
+
+/// Run peak-to-gene, then the embedding over its causal links.
+pub fn run_link(args: &LinkArgs) -> anyhow::Result<()> {
+    info!(
+        "link: peak-to-gene, then embed-peak-to-gene --links {}",
+        args.out
+    );
+    run_peak_to_gene(&args.peak_to_gene())?;
+    run_embed_peak_to_gene(&args.embed())
+}

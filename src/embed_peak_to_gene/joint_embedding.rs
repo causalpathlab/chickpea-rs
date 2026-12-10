@@ -97,6 +97,10 @@ pub struct JointEmbeddingInput<'a> {
     pub batch_file: Option<&'a str>,
     pub gene_positions: &'a [Option<GeneTss>],
     pub kernel: &'a AbcKernel,
+    /// The cis pairs and their prior, in place of the kernel's ABC contact
+    /// (such as peak-to-gene's causal links); the kernel still gives the
+    /// gates' contact covariate.
+    pub cis_pairs: Option<&'a CisPairs>,
     pub work_prefix: &'a str,
 }
 
@@ -141,7 +145,21 @@ pub fn embed_joint(
         gene_names.len()
     );
     let peaks = parse_peak_coordinates(peak_names);
-    let pairs = build_cis_pairs(input.gene_positions, &peaks, input.kernel);
+    let pairs = match input.cis_pairs {
+        Some(given) => {
+            anyhow::ensure!(
+                given.n_genes() == gene_names.len(),
+                "cis pairs for {} genes, not {}",
+                given.n_genes(),
+                gene_names.len()
+            );
+            CisPairs {
+                n_unparsed_peaks: peaks.iter().filter(|p| p.is_none()).count(),
+                ..given.clone()
+            }
+        }
+        None => build_cis_pairs(input.gene_positions, &peaks, input.kernel),
+    };
     info!(
         "Cis pairs: {} genes placed of {}, {} pairs; {} of {} peaks reach no gene \
          ({} unparsed)",

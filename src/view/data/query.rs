@@ -261,6 +261,7 @@ impl Run {
             gate: self.gate[r],
             corr: self.corr[r],
             abc: self.abc[r],
+            pip: self.pip.as_ref().map(|p| p[r]),
         }
     }
 

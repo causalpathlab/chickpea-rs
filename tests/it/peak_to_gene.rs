@@ -67,3 +67,41 @@ fn region_fine_maps_only_its_genes() {
     let (_, n) = read(&out, "causal_genes", &[], &["gene_idx"]);
     assert_eq!(n[0], [0.0, 1.0, 2.0]);
 }
+
+#[test]
+fn the_embedding_takes_causal_links_as_its_prior() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_p2g(dir.path(), &[]);
+    let (s, n) = read(&out, "causal_links", &["gene", "peak"], &["pip"]);
+    let kept: std::collections::BTreeSet<(Box<str>, Box<str>)> = (0..n[0].len())
+        .filter(|&i| n[0][i] >= 0.1)
+        .map(|i| (s[0][i].clone(), s[1][i].clone()))
+        .collect();
+    assert!(!kept.is_empty(), "the fixture's peaks are causal");
+
+    // the same prefix holds both runs
+    let embedded = common::run_embed_p2g(dir.path(), &["--links", &out]);
+    assert_eq!(embedded, out);
+    let (s, n) = read(&out, "links", &["gene", "peak"], &["abc"]);
+    let pairs: std::collections::BTreeSet<(Box<str>, Box<str>)> =
+        s[0].iter().cloned().zip(s[1].iter().cloned()).collect();
+    assert!(pairs.is_subset(&kept), "only causal pairs are pooled");
+    let mut share: std::collections::HashMap<&str, f64> = Default::default();
+    for (g, w) in s[0].iter().zip(&n[0]) {
+        *share.entry(g).or_default() += w;
+    }
+    assert!(share.values().all(|t| (t - 1.0).abs() < 1e-4), "{share:?}");
+    assert!(std::path::Path::new(&format!("{out}.run.json")).exists());
+    assert!(std::path::Path::new(&format!("{out}.causal.run.json")).exists());
+}
+
+#[test]
+fn an_embedding_with_no_pair_at_its_min_pip_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_p2g(dir.path(), &[]);
+    let (mut cmd, _) = common::embed_p2g_cmd(dir.path(), &["--links", &out, "--min-pip", "1.5"]);
+    let st = cmd.output().unwrap();
+    assert!(!st.status.success());
+    let err = String::from_utf8_lossy(&st.stderr);
+    assert!(err.contains("--min-pip"), "{err}");
+}
