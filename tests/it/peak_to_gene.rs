@@ -1,12 +1,18 @@
 //! `chickpea peak-to-gene` as a user runs it, on the shared fixture.
 
-use crate::common::{self, assert_ok, chickpea, write_fixture, write_gene_coords};
+use crate::common::{
+    self, assert_ok, chickpea, write_fixture, write_fixture_with_background, write_gene_coords,
+};
 use legume_numeric::matrix::parquet::read_table_columns;
 
 /// `chickpea peak-to-gene` on the fixture written to `dir`, with a window
 /// that reaches each gene's own two peaks only, then `extra`; the out prefix.
 fn run_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
-    let (rna, atac) = write_fixture(dir);
+    run_p2g_on(dir, write_fixture(dir), extra)
+}
+
+/// [`run_p2g`] on the fixture `(rna, atac)` already written to `dir`.
+fn run_p2g_on(dir: &std::path::Path, (rna, atac): (String, String), extra: &[&str]) -> String {
     let genes = write_gene_coords(dir);
     let out = dir.join("run").to_string_lossy().into_owned();
     let st = chickpea()
@@ -97,6 +103,39 @@ fn baselines_score_the_causal_runs_own_pairs() {
         record["flags"]["baselines"],
         serde_json::json!(["abc", "corr", "ols", "scarlink"])
     );
+}
+
+#[test]
+fn corr_bg_sets_each_pair_against_background_peaks() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = write_fixture_with_background(dir.path(), 40);
+    let out = run_p2g_on(
+        dir.path(),
+        fixture,
+        &["--baselines", "corr,corr-bg", "--background-peaks", "10"],
+    );
+    let (s, n) = read(
+        &out,
+        "causal_baselines",
+        &["method", "peak"],
+        &["gene_idx", "peak_idx", "score", "z"],
+    );
+    let rows = |m: &str| -> Vec<usize> { (0..s[0].len()).filter(|&i| &*s[0][i] == m).collect() };
+    let (corr, bg) = (rows("corr"), rows("corr-bg"));
+    assert_eq!(corr.len(), bg.len());
+    assert!(!bg.is_empty());
+    for (&c, &b) in corr.iter().zip(&bg) {
+        // the same pair, the same correlation
+        assert_eq!((n[0][c], n[1][c]), (n[0][b], n[1][b]));
+        assert_eq!(n[2][c], n[2][b]);
+        // the pairs are the planted cis peaks, never the chr2 background
+        assert!(s[1][b].starts_with("chr1:"), "{}", s[1][b]);
+    }
+    // each planted peak tracks its program; the background is open at
+    // random, so each z stands far above it
+    let z: Vec<f64> = bg.iter().map(|&i| n[3][i]).collect();
+    assert!(z.iter().all(|z| z.is_finite()), "{z:?}");
+    assert!(z.iter().all(|&z| z > 5.0), "{z:?}");
 }
 
 #[test]
