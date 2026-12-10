@@ -218,7 +218,7 @@ estimator's alone:
 |--------|-------|--------|
 | `natto` | causal: PIPs and credible sets, fine-mapped on cells | `{out}.causal_*.parquet` |
 | `scarlink` | SCARlink's gene model (Mitra et al., *Nat Genet* 2024) | `{out}.scarlink_links.parquet` |
-| `ols` | least squares on each peak, adjusted for natto's confounders | `{out}.ols_links.parquet` |
+| `ols` | least squares on each peak (`--adjust`: and natto's confounders) | `{out}.ols_links.parquet` |
 | `corr` | Pearson correlation over cells | `{out}.corr_links.parquet` |
 | `corr-bg` | that against matched background peaks, as Signac's `LinkPeaks` | `{out}.corr_bg_links.parquet` |
 | `abc` | the ABC contact share: distance alone | `{out}.abc_links.parquet` |
@@ -246,7 +246,7 @@ peak from its neighbours (pseudobulks would average it away).
   (`--coverage`), and the selected effects enter every other peak's
   propensities, until no peak passes the cutoff (Bonferroni at 0.05 over
   the gene's peaks, or `--cutoff`). Each peak gets a PIP.
-- **Confounders** (`natto` and `ols`), per cell, never the embedding: log RNA and ATAC depth;
+- **Confounders** (`natto`, and `ols --adjust`), per cell, never the embedding: log RNA and ATAC depth;
   batch; covariate shares (mito, ribo: `ln(1 + 10⁴ · share)` of the cell's
   whole expression); and, leaving the tested gene's chromosome out,
   covariate module scores (cycle, stress, ...), expression PCs
@@ -288,7 +288,7 @@ Their table, `{out}.{method}_links.parquet`, has per pair `gene`, `peak`,
 | `abc` | the pair's ABC contact share among the gene's cis candidates (distance alone, no data) | — |
 | `corr` | Pearson correlation of expression (`log1p` per 10⁴) with the peak's counts | Fisher's `atanh(r)·sqrt(n−3)` |
 | `corr-bg` | the same correlation | against `--background-peaks` (200) peaks on other chromosomes matched on the cells they are open in and their width, as Signac's `LinkPeaks` (which also matches GC content) |
-| `ols` | least-squares effect of the peak open or not, adjusted for the same confounders | its Wald z |
+| `ols` | least-squares effect of the peak open or not, with an intercept; with `--adjust`, also on natto's confounders | its Wald z |
 | `scarlink` | SCARlink's model (Mitra et al., *Nat Genet* 2024): mean absolute Shapley value of the peak | standardized over the gene's peaks |
 
 `scarlink` follows SCARlink's gene model over the gene's cis peaks in place

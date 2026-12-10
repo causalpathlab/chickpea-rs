@@ -10,8 +10,9 @@
 //!   `LinkPeaks`: `z = (r - mean) / sd` of the gene's correlations with
 //!   peaks on other chromosomes matched on the cells they are open in and
 //!   their width (Signac matches GC content too; there is no sequence here);
-//! - `ols`: least squares of expression on the peak open or not and the
-//!   confounders `W`, as natto adjusts for them, with its Wald `z`;
+//! - `ols`: least squares of expression on the peak open or not, with an
+//!   intercept (and with `--adjust` the confounders `W`, as natto adjusts
+//!   for them), and its Wald `z`;
 //! - `scarlink`: SCARlink's gene model ([`super::scarlink`]).
 //!
 //! A run's [`MethodSetup`] makes each chromosome's [`Scorer`]: the method
@@ -193,7 +194,7 @@ impl MethodSetup {
     }
 
     /// The scorer of the genes on `chr`, whose confounders are `w` (for
-    /// `ols`).
+    /// `ols` with `--adjust`).
     pub fn for_chromosome<'a>(
         &'a self,
         chr: &str,
@@ -204,10 +205,11 @@ impl MethodSetup {
             ScoredMethod::Abc => Scorer::Abc,
             ScoredMethod::Corr => Scorer::Corr,
             ScoredMethod::CorrBg => Scorer::CorrBg(self.background_pool(chr)),
-            ScoredMethod::Ols => {
-                let w = w.ok_or_else(|| anyhow::anyhow!("ols needs the confounders"))?;
-                Scorer::Ols(OlsBasis::new(w))
-            }
+            // an intercept alone, unless asked to adjust
+            ScoredMethod::Ols => Scorer::Ols(match w {
+                Some(w) => OlsBasis::new(w),
+                None => OlsBasis::new(&DMatrix::zeros(counts.len(), 0)),
+            }),
             ScoredMethod::Scarlink => Scorer::Scarlink {
                 split: self.split.as_ref().expect("made for scarlink"),
                 atac_depth: counts.atac_depths(),

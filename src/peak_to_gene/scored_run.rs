@@ -16,14 +16,24 @@ use legume_numeric::matrix::parquet::{
 };
 use rayon::prelude::*;
 
-/// ols's flags: with the confounders it adjusts for.
+/// ols's flags: with the confounders it adjusts for when asked, which
+/// are refused without `--adjust`.
 #[derive(Args, Debug, serde::Serialize)]
+#[command(mut_group("ConfounderArgs", |g| g.requires("adjust")))]
 pub struct OlsArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub common: PeakToGeneArgs,
 
-    #[command(flatten, next_help_heading = "Confounders")]
+    #[arg(
+        long,
+        help_heading = "Confounders (with --adjust)",
+        help = "Adjust for the confounders, as natto does: depth, batch, covariates, \
+                expression PCs and accessibility LSI [default: an intercept only]"
+    )]
+    pub adjust: bool,
+
+    #[command(flatten, next_help_heading = "Confounders (with --adjust)")]
     #[serde(flatten)]
     pub confounders: ConfounderArgs,
 }
@@ -58,6 +68,11 @@ pub trait ScoredMethodArgs: serde::Serialize {
         0
     }
 
+    /// The flags its run's record keeps.
+    fn record(&self) -> serde_json::Value {
+        record_flags(self)
+    }
+
     /// Every file the run is sure to write as `method`: its table, its
     /// record, and the QC report when QC runs and one is asked for.
     fn outputs(&self, method: ScoredMethod) -> Vec<std::path::PathBuf> {
@@ -79,7 +94,19 @@ impl ScoredMethodArgs for OlsArgs {
     }
 
     fn confounders(&self) -> Option<&ConfounderArgs> {
-        Some(&self.confounders)
+        self.adjust.then_some(&self.confounders)
+    }
+
+    /// All its flags, but the confounders' only when it adjusts for them.
+    fn record(&self) -> serde_json::Value {
+        let mut flags = record_flags(self);
+        if !self.adjust {
+            let unused = serde_json::to_value(&self.confounders).expect("flags serialize");
+            if let (Some(flags), Some(unused)) = (flags.as_object_mut(), unused.as_object()) {
+                flags.retain(|k, _| !unused.contains_key(k));
+            }
+        }
+        flags
     }
 }
 
@@ -169,7 +196,7 @@ pub fn run_scored(method: ScoredMethod, args: &impl ScoredMethodArgs) -> anyhow:
             &format!("{out}.{}", method.stem()),
             p.samples,
             None,
-            record_flags(args),
+            args.record(),
         )
     })
 }

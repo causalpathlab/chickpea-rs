@@ -4,8 +4,8 @@
 //! QC and each placed gene's cis pairs (in `--region`), taken chromosome by
 //! chromosome in blocks of consecutive genes, so memory is bounded by a
 //! block and a run can be one LD block, one chromosome, or the genome. The
-//! methods that adjust for confounders (natto, ols) build them per
-//! chromosome: their expression PCs, accessibility LSI and covariate
+//! methods that adjust for confounders (natto, and ols with `--adjust`)
+//! build them per chromosome: their expression PCs, accessibility LSI and covariate
 //! module scores leave the chromosome out.
 
 use super::cell_counts::CellCounts;
@@ -75,10 +75,11 @@ pub enum PeakToGeneMethod {
         Writes {out}.scarlink_links.parquet."
     )]
     Scarlink(Box<PeakToGeneArgs>),
-    /// Least squares of expression on each peak, adjusted for the confounders
+    /// Least squares of expression on each peak (--adjust: and the confounders)
     #[command(
         long_about = "Least squares of each gene's expression on each cis peak open or not,\n\
-        adjusted for the same confounders as natto; its Wald z.\n\
+        with an intercept; its Wald z. With --adjust, also on the same\n\
+        confounders as natto.\n\
         Writes {out}.ols_links.parquet."
     )]
     Ols(Box<OlsArgs>),
@@ -165,13 +166,14 @@ pub struct PeakToGeneArgs {
 
 /// The flags a run's record keeps of `args` (a method's whole arguments):
 /// not its files or out.
-pub(super) fn record_flags(args: &impl serde::Serialize) -> serde_json::Value {
+pub(super) fn record_flags(args: &(impl serde::Serialize + ?Sized)) -> serde_json::Value {
     let mut v = serde_json::to_value(args).expect("plain fields");
     PairedInputArgs::without_reports(&mut v);
     v
 }
 
-/// The confounders `W` of the methods that adjust for them (natto, ols).
+/// The confounders `W` of the methods that adjust for them (natto, and
+/// ols with `--adjust`).
 #[derive(Args, Debug, Clone, serde::Serialize)]
 pub struct ConfounderArgs {
     #[arg(

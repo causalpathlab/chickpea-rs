@@ -85,7 +85,7 @@ Peak-to-gene links by one method each, on the same inputs: `p2g_natto_run` \
 fine-maps each gene's cis peaks on cells (causal links: theta, se, z, pip, \
 effect), and `p2g_scarlink_run`, `p2g_ols_run`, `p2g_corr_run`, \
 `p2g_corr_bg_run` and `p2g_abc_run` score every cis pair by SCARlink's gene \
-model, least squares on the confounders, correlation, correlation against \
+model, least squares (on the confounders with `adjust`), correlation, correlation against \
 matched background peaks, and the ABC contact share (score, z); each step's \
 flags from its `_flags` tool. `p2g_links` reads any of their links, the best \
 first. `link_run` runs peak-to-gene natto, then embed-peak-to-gene with its \
@@ -179,8 +179,8 @@ const P2G_OLS_RUN: Runnable = scored_runnable!(
     "ols",
     ScoredMethod::Ols,
     "Cis links by least squares: chickpea peak-to-gene ols, each gene's expression on each \
-     cis peak open or not over the cells of paired RNA and ATAC counts, adjusted for natto's \
-     confounders; its effect and Wald z"
+     cis peak open or not over the cells of paired RNA and ATAC counts, with an intercept \
+     (with the flag adjust, also on natto's confounders); its effect and Wald z"
 );
 const P2G_CORR_RUN: Runnable = scored_runnable!(
     P2G_CORR,

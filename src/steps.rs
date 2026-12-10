@@ -107,7 +107,7 @@ pub const P2G_SCARLINK: Step = scored_step!(
 );
 pub const P2G_OLS: Step = scored_step!(
     "ols",
-    "Least squares of expression on each cis peak, adjusted for the confounders",
+    "Least squares of expression on each cis peak (--adjust: and the confounders)",
     OlsArgs,
     ScoredMethod::Ols
 );

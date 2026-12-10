@@ -82,30 +82,34 @@ fn corr_is_the_dense_pearson() {
 #[test]
 fn ols_is_the_dense_least_squares() {
     let sim = simulate(400, 3, 1, 2);
-    let s = scores(&sim, &Scorer::Ols(OlsBasis::new(&sim.w)));
     let n = 400;
-    for (j, p) in sim.peaks.iter().enumerate() {
-        let x: Vec<f64> = dense(p, n).iter().map(|&v| f64::from(v >= 1.0)).collect();
-        // [1, W, x]
-        let d = DMatrix::from_fn(n, 4, |i, k| match k {
-            0 => 1.0,
-            1 | 2 => sim.w[(i, k - 1)],
-            _ => x[i],
-        });
-        let y = DVector::from_column_slice(&sim.y);
-        let xtx = d.transpose() * &d;
-        let inv = xtx.try_inverse().unwrap();
-        let beta = &inv * d.transpose() * &y;
-        let resid = &y - &d * &beta;
-        let sigma2 = resid.norm_squared() / (n - 4) as f64;
-        let se = (sigma2 * inv[(3, 3)]).sqrt();
-        assert!(
-            (s.score[j] - beta[3]).abs() < 1e-8,
-            "{j}: {} vs {}",
-            s.score[j],
-            beta[3]
-        );
-        assert!((s.z[j] - beta[3] / se).abs() < 1e-6, "{j}");
+    // with the confounders, and with an intercept alone
+    for w in [sim.w.clone(), DMatrix::zeros(n, 0)] {
+        let s = scores(&sim, &Scorer::Ols(OlsBasis::new(&w)));
+        let q = w.ncols();
+        for (j, p) in sim.peaks.iter().enumerate() {
+            let x: Vec<f64> = dense(p, n).iter().map(|&v| f64::from(v >= 1.0)).collect();
+            // [1, W, x]
+            let d = DMatrix::from_fn(n, q + 2, |i, k| match k {
+                0 => 1.0,
+                k if k <= q => w[(i, k - 1)],
+                _ => x[i],
+            });
+            let y = DVector::from_column_slice(&sim.y);
+            let xtx = d.transpose() * &d;
+            let inv = xtx.try_inverse().unwrap();
+            let beta = &inv * d.transpose() * &y;
+            let resid = &y - &d * &beta;
+            let sigma2 = resid.norm_squared() / (n - q - 2) as f64;
+            let se = (sigma2 * inv[(q + 1, q + 1)]).sqrt();
+            assert!(
+                (s.score[j] - beta[q + 1]).abs() < 1e-8,
+                "q {q}, {j}: {} vs {}",
+                s.score[j],
+                beta[q + 1]
+            );
+            assert!((s.z[j] - beta[q + 1] / se).abs() < 1e-6, "q {q}, {j}");
+        }
     }
 }
 
