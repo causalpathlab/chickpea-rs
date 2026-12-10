@@ -160,6 +160,22 @@ pub fn write_fixture_with(
     extra: &[&str],
     extra_count: impl Fn(usize) -> f32,
 ) -> (String, String) {
+    write_fixture_full(dir, extra, extra_count, 0)
+}
+
+/// [`write_fixture`] with `n` more peaks after the planted ones, on chr2
+/// (where no gene is), each open at random in about a third of the cells:
+/// background for the planted genes on chr1.
+pub fn write_fixture_with_background(dir: &std::path::Path, n: usize) -> (String, String) {
+    write_fixture_full(dir, &[], |_| 0.0, n)
+}
+
+fn write_fixture_full(
+    dir: &std::path::Path,
+    extra: &[&str],
+    extra_count: impl Fn(usize) -> f32,
+    background: usize,
+) -> (String, String) {
     let mut rng = StdRng::seed_from_u64(7);
     let mut count = |on: bool| -> f32 {
         let mean = if on { 8.0 } else { 0.3 };
@@ -194,12 +210,27 @@ pub fn write_fixture_with(
             }
         }
     }
-    let peak_names: Vec<Box<str>> = (0..n_peaks)
+    // background peaks from their own draws, so the planted counts stay
+    let mut bg_rng = StdRng::seed_from_u64(11);
+    for c in 0..N_CELLS {
+        for b in 0..background {
+            let u: f32 = bg_rng.random();
+            if u < 0.35 {
+                atac.push(((n_peaks + b) as u64, c as u64, 1.0 + (3.0 * u).floor()));
+            }
+        }
+    }
+    let mut peak_names: Vec<Box<str>> = (0..n_peaks)
         .map(|p| {
             let mid = tss(p / PEAKS_PER_GENE) - 3_000 * (p % PEAKS_PER_GENE) as i64;
             format!("chr1:{}-{}", mid - 250, mid + 250).into()
         })
         .collect();
+    peak_names.extend((0..background).map(|b| {
+        let start = 1_000_000 + 10_000 * b as i64;
+        // widths 300..800, so matching on width has something to match
+        format!("chr2:{start}-{}", start + 300 + 50 * (b % 11) as i64).into()
+    }));
 
     let write = |name: &str, trip: &[(u64, u64, f32)], rows: &[Box<str>]| -> String {
         let path = dir.join(name).to_string_lossy().into_owned();
