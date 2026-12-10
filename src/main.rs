@@ -1,4 +1,4 @@
-use chickpea::common::*;
+use chickpea::prelude::*;
 use chickpea::{embed_peak_to_gene, mcp, peak_to_gene, steps};
 use colored::Colorize;
 
@@ -208,7 +208,7 @@ enum Commands {
                 .more("The keys in effect are listed at the foot of the screen.")
         )
     ))]
-    Run(chickpea::run::RunArgs),
+    Run(chickpea::tui::run::RunArgs),
 
     /// Look at a run's links, genome-wide and at a gene's locus
     #[cfg(feature = "tui")]
@@ -300,7 +300,7 @@ fn main() -> anyhow::Result<()> {
             mcp::Server::default(),
         ),
         #[cfg(feature = "tui")]
-        Commands::Run(args) => chickpea::run::app::run(args),
+        Commands::Run(args) => chickpea::tui::run::screen_state::run(args),
         #[cfg(feature = "tui")]
         Commands::View(args) => chickpea::view::run_view(args),
         #[cfg(feature = "tui")]

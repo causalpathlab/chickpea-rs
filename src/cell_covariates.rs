@@ -7,9 +7,9 @@
 //! the model. Every loaded cell is binned, QC-failed ones too: they are in
 //! the fit, and so in its δ.
 
-use crate::common::*;
 use crate::paired_samples::modality_of;
 use crate::paired_samples::Side;
+use crate::prelude::*;
 use data_beans::alg::random_projection::RandProjOps;
 use data_beans::bipartite_graph_embedding_input::BipartiteEmbeddingCells;
 use genomic_data::covariate::{
@@ -89,7 +89,7 @@ pub fn score_rna_rows(
 /// `batch|cvK` label in place of its batch (the condition axis too, when it
 /// copied the batch axis). The cells are scored first; only when some
 /// covariate scores is the projection the like-cell guard reads made,
-/// seeded by `seed`. Returns the model, to be written by [`write`] once the
+/// seeded by `seed`. Returns the model, to be written by [`write()`] once the
 /// fit has succeeded; `None`, the batches as they were, when no cell is
 /// binned (the reason logged).
 ///

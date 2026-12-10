@@ -2,9 +2,9 @@
 //! covariates, cell QC and gene positions ([`PairedInputArgs`]), and its
 //! cis window ([`CisWindowArgs`]).
 
-use crate::common::*;
 use crate::gene_positions::load_positions;
 use crate::paired_samples::{pair, samples_of, Sample};
+use crate::prelude::*;
 use genomic_data::coordinates::GeneTss;
 
 /// The data a linking command reads.

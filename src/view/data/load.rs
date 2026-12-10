@@ -28,7 +28,7 @@ impl Run {
             .cloned()
             .collect();
         genes.sort_unstable();
-        let gene_of = crate::common::build_name2index_map(&genes);
+        let gene_of = data_beans::sparse_io::build_name2index_map(&genes);
         let id: Vec<usize> = gene.iter().map(|g| gene_of[g]).collect();
         let mut order: Vec<usize> = (0..gene.len()).collect();
         order.sort_unstable_by(|&i, &j| {

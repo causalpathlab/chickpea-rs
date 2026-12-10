@@ -13,18 +13,26 @@
 //! - `ols`: least squares of expression on the peak open or not, with an
 //!   intercept (and with `--adjust` the confounders `W`, as natto adjusts
 //!   for them), and its Wald `z`;
-//! - `scarlink`: SCARlink's gene model ([`super::scarlink`]).
+//! - `scarlink`: SCARlink's gene model (`scarlink`).
 //!
 //! A run's [`MethodSetup`] makes each chromosome's [`Scorer`]: the method
 //! with what it reads for that chromosome's genes.
 
+mod poisson_regression;
+mod run;
+mod scarlink;
+
 use super::cell_counts::CellCounts;
 use super::peak_exposures::SparseCounts;
-use super::poisson_regression::SparseColumns;
-use super::scarlink::{scarlink_gene, CellSplit};
 use genomic_data::coordinates::{chr_stripped, PeakCoord};
 use nalgebra::{DMatrix, DVector};
+use poisson_regression::SparseColumns;
+pub use run::{
+    links_table, method_of, outputs_of, read_links, run_scored, CorrBgArgs, OlsArgs,
+    ScoredMethodArgs,
+};
 use rustc_hash::FxHashMap;
+use scarlink::{scarlink_gene, CellSplit};
 use statrs::statistics::Statistics;
 
 /// A method that scores pairs.

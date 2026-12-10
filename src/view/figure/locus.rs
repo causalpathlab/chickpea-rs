@@ -1,4 +1,11 @@
-//! The locus figure: a gene's links in each row, as arcs or lines.
+//! The locus figure: one gene's links over its window, a row for all the
+//! cells and one for each group. In each row, arcs run from the gene's
+//! TSS to its linked peaks, darker where the link is stronger, above the
+//! peaks' accessibility in that row; a dashed line marks the TSS and any
+//! position asked for, and the genes of the window and a scale run along
+//! the foot. Laid out as a bipartite graph instead, each row has the peaks
+//! along its top, under their accessibility, and a straight line from each
+//! linked one to the TSS at the row's foot.
 
 use super::*;
 

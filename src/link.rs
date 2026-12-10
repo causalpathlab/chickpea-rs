@@ -3,12 +3,12 @@
 //! steps keep their own tables and records there, and each stays runnable
 //! alone.
 
-use crate::common::*;
 use crate::embed_peak_to_gene::{run_embed_peak_to_gene, EmbedPeakToGeneArgs, EmbeddingArgs};
 use crate::paired_inputs::{CisWindowArgs, PairedInputArgs};
 use crate::peak_to_gene::{
     run_natto, ConfounderArgs, FineMapArgs, NattoArgs, PeakToGeneArgs, BLOCK_GENES,
 };
+use crate::prelude::*;
 
 #[derive(Args, Debug)]
 pub struct LinkArgs {

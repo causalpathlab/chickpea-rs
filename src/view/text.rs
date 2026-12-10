@@ -97,7 +97,7 @@ fn listed(locus: &Locus, style: &FigureStyle, rows: &[usize]) -> Vec<usize> {
 }
 
 /// Lines the grid of `locus` takes with every peak it lists, up to
-/// [`PEAKS_LISTED`] of them.
+/// `PEAKS_LISTED` of them.
 #[must_use]
 pub fn grid_height(locus: &Locus, style: &FigureStyle) -> u16 {
     height_for(listed(locus, style, &style.rows_of(locus)).len())

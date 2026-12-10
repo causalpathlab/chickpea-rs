@@ -2,9 +2,9 @@
 //! the chosen gene's locus, or (tab) the genome-wide view with that gene
 //! ringed.
 
-use super::data::Summary;
-use super::State;
-use crate::tui::{click, key_line, wheel, ListHit, TOOL};
+use super::{click, key_line, wheel, ListHit, TOOL};
+use crate::view::data::Summary;
+use crate::view::State;
 use legume_tui::browse::shown;
 use legume_tui::Look;
 use legume_tui::Round;
@@ -314,7 +314,7 @@ impl Screen {
             KeyCode::Char('e') => self.export(),
             KeyCode::Char('s') => {
                 self.state.settings.summary = match self.state.settings.summary {
-                    Summary::Best => Summary::Count(super::data::COUNT_CUTOFF),
+                    Summary::Best => Summary::Count(crate::view::data::COUNT_CUTOFF),
                     Summary::Count(_) => Summary::Best,
                 };
                 self.rank();
@@ -329,7 +329,7 @@ impl Screen {
 #[derive(Clone, Debug, PartialEq)]
 struct Key {
     genome: bool,
-    settings: super::Settings,
+    settings: crate::view::Settings,
 }
 
 impl Screen {
@@ -374,7 +374,7 @@ impl Screen {
             return;
         };
         let state = &self.state;
-        let saved = super::figure::save(
+        let saved = crate::view::figure::save(
             Some(&path),
             None,
             page,
@@ -615,7 +615,7 @@ fn figure(f: &mut Frame, s: &mut Screen, area: Rect, look: &Look) {
             return;
         };
         let state = &s.state;
-        let drawn = super::figure::on_screen(inner, picker, |frame, font, bold| {
+        let drawn = crate::view::figure::on_screen(inner, picker, |frame, font, bold| {
             state.draw(&fig, frame, font, bold);
         });
         match drawn {
@@ -641,8 +641,8 @@ fn half_blocks(picker: Option<&ratatui_image::picker::Picker>) -> bool {
 
 /// What the figure in characters shows.
 enum TextFigure {
-    Genome(super::data::Genome),
-    Locus(Option<super::data::Locus>),
+    Genome(crate::view::data::Genome),
+    Locus(Option<crate::view::data::Locus>),
 }
 
 /// The locus figure in characters, computed again only when its settings
@@ -663,7 +663,7 @@ fn text_figure(f: &mut Frame, s: &mut Screen, area: Rect, look: &Look) {
         s.text_shown = Some((key, shown));
     }
     match &s.text_shown {
-        Some((_, TextFigure::Genome(g))) => super::text::render_genome(
+        Some((_, TextFigure::Genome(g))) => crate::view::text::render_genome(
             g,
             &s.state.run.genes,
             &s.state.settings.genome_view,
@@ -671,7 +671,7 @@ fn text_figure(f: &mut Frame, s: &mut Screen, area: Rect, look: &Look) {
             f.buffer_mut(),
         ),
         Some((_, TextFigure::Locus(Some(locus)))) => {
-            super::text::render(locus, &s.state.settings.style, inner, f.buffer_mut());
+            crate::view::text::render(locus, &s.state.settings.style, inner, f.buffer_mut());
         }
         _ => {}
     }

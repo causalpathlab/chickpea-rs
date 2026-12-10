@@ -12,6 +12,7 @@
 //! - `causal_rounds` (with `--write-rounds`): every round's estimates.
 
 use super::selection_rounds::{FineMap, RoundStats};
+use crate::peak_to_gene::pair_columns::{f32s, Rows};
 use crate::run_record::RUN_JSON;
 use legume_numeric::matrix::parquet::{read_table_columns, write_table, Column};
 
@@ -113,42 +114,6 @@ pub struct GeneFit {
     /// The fine-mapping (its history only the reported round, unless rounds
     /// are kept), or why the gene was skipped.
     pub outcome: Result<FineMap, String>,
-}
-
-/// Columns of one table, filled row by row.
-#[derive(Default)]
-pub(super) struct Rows {
-    gene: Vec<Box<str>>,
-    peak: Vec<Box<str>>,
-    gene_idx: Vec<i32>,
-    peak_idx: Vec<i32>,
-}
-
-impl Rows {
-    pub(super) fn push(&mut self, genes: &[Box<str>], peaks: &[Box<str>], g: usize, p: usize) {
-        self.gene.push(genes[g].clone());
-        self.peak.push(peaks[p].clone());
-        self.gene_idx.push(g as i32);
-        self.peak_idx.push(p as i32);
-    }
-
-    pub(super) fn columns<'a>(
-        &'a self,
-        more: Vec<(Box<str>, Column<'a>)>,
-    ) -> Vec<(Box<str>, Column<'a>)> {
-        let mut cols = vec![
-            ("gene".into(), Column::Str(&self.gene)),
-            ("peak".into(), Column::Str(&self.peak)),
-            ("gene_idx".into(), Column::I32(&self.gene_idx)),
-            ("peak_idx".into(), Column::I32(&self.peak_idx)),
-        ];
-        cols.extend(more);
-        cols
-    }
-}
-
-pub(super) fn f32s(v: impl Iterator<Item = f64>) -> Vec<f32> {
-    v.map(|x| x as f32).collect()
 }
 
 /// Write the tables of `fits` at `out`; `chr` is each gene's chromosome.

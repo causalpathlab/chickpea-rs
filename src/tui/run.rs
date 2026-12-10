@@ -1,18 +1,18 @@
 //! `chickpea run`: set up a step in the terminal and run it.
 //!
-//! Every step chickpea runs is listed in [`STEPS`] with its command line,
+//! Every step chickpea runs is listed in [`STEPS`](crate::steps::STEPS) with its command line,
 //! so the screen's form, the check before a run and the outputs a run must
 //! not write over all come from clap. A step given whole after `--` runs at
 //! once: that is how `embed_p2g_run` in the background puts a run on this screen
 //! (a session job), and how a person watches one started elsewhere.
 
-pub mod app;
 pub mod data;
 pub mod draw;
 pub mod pick;
+pub mod screen_state;
 pub mod worker;
 
-pub use crate::steps::{step, step_of_line, Step, STEPS};
+use crate::steps::Step;
 use clap::Args;
 use std::path::PathBuf;
 
@@ -73,7 +73,7 @@ mod tests {
         };
         let (r, a, g) = (file("r.zarr"), file("a.zarr"), file("g.tsv"));
         let out = dir.path().join("x").to_string_lossy().into_owned();
-        let s = step(crate::steps::EMBED_P2G.name).unwrap();
+        let s = crate::steps::step(crate::steps::EMBED_P2G.name).unwrap();
         let ok: Vec<String> = ["--rna", &r, "--atac", &a, "--gene-coords", &g, "-o", &out]
             .map(String::from)
             .into();

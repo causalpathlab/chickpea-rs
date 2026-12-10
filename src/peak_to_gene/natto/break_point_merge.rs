@@ -196,7 +196,7 @@ fn normal_upper_quantile_ln(ln_tail: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::peak_to_gene::hajek_contrast::{hajek_contrast, z_score};
+    use crate::peak_to_gene::natto::hajek_contrast::{hajek_contrast, z_score};
     use crate::peak_to_gene::test_data::{normal, rng};
     use rand::RngExt;
 

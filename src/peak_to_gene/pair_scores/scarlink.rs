@@ -17,7 +17,7 @@
 //! need cell types; this is the marginal score. No confounder enters.
 
 use super::poisson_regression::{fit_poisson_regression, FistaParams, PoissonFit, SparseColumns};
-use super::propensity_logistic::Folds;
+use crate::peak_to_gene::propensity_logistic::Folds;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;

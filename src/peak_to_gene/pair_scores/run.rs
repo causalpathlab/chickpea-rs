@@ -1,15 +1,17 @@
 //! `peak-to-gene {scarlink, ols, corr, corr-bg, abc}`: each scores every
-//! cis pair whose peak is open in some cell ([`super::pair_scores`]), in
+//! cis pair whose peak is open in some cell ([`super`]), in
 //! blocks of consecutive genes, into `{out}.{stem}_links.parquet` (`gene`,
 //! `peak`, their indices, `distance`, `score`, `z`, and for `scarlink` the
 //! gene's `fit`) and the run's record `{out}.{stem}.run.json`, `stem` the
 //! method's name with `_` for `-`.
 
-use super::causal_links::{f32s, Rows};
-use super::pair_scores::{GeneData, MethodSetup, PairScores, PeakFeatures, ScoredMethod, Scorer};
-use super::peak_exposures::SparseCounts;
-use super::run::{record_flags, with_prepared, ConfounderArgs, PeakToGeneArgs, Prepared};
-use crate::common::*;
+use super::{GeneData, MethodSetup, PairScores, PeakFeatures, ScoredMethod, Scorer};
+use crate::peak_to_gene::pair_columns::{f32s, Rows};
+use crate::peak_to_gene::peak_exposures::SparseCounts;
+use crate::peak_to_gene::run::{
+    record_flags, with_prepared, ConfounderArgs, PeakToGeneArgs, Prepared,
+};
+use crate::prelude::*;
 use crate::run_record::{run_record, write_run_record, RUN_JSON};
 use legume_numeric::matrix::parquet::{
     peek_parquet_field_names, read_table_columns, write_table, Column,

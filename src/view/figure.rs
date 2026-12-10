@@ -1,11 +1,6 @@
-//! The locus figure: one gene's links over its window, a row for all the
-//! cells and one for each group. In each row, arcs run from the gene's
-//! TSS to its linked peaks, darker where the link is stronger, above the
-//! peaks' accessibility in that row; a dashed line marks the TSS and any
-//! position asked for, and the genes of the window and a scale run along
-//! the foot. Laid out as a bipartite graph instead, each row has the peaks
-//! along its top, under their accessibility, and a straight line from each
-//! linked one to the TSS at the row's foot.
+//! The figures `chickpea view` draws, the locus figure (`locus`) and the
+//! genome-wide one (`genome`), and what they share: their layout and
+//! style, scales and ticks, lines and arcs, and saving them.
 //!
 //! Drawn on a legume-tui frame, as cocoa draws its genome figure, so the
 //! same pixels go on screen (through the terminal's image protocol, or

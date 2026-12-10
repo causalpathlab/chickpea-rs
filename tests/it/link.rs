@@ -32,7 +32,7 @@ fn link_runs_both_steps_under_one_prefix() {
     assert_eq!(record["flags"]["links"], out.as_str());
 
     // The embedding's links carry each pair's PIP, as peak-to-gene wrote it.
-    let causal = chickpea::peak_to_gene::causal_links::read_links(&out).unwrap();
+    let causal = chickpea::peak_to_gene::natto::causal_links::read_links(&out).unwrap();
     let pip_of: std::collections::HashMap<(&str, &str), f64> = (0..causal.gene.len())
         .map(|i| ((&*causal.gene[i], &*causal.peak[i]), causal.pip[i]))
         .collect();

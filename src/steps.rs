@@ -7,7 +7,7 @@
 use crate::embed_peak_to_gene::link_tables::{is_run, prefix_of};
 use crate::embed_peak_to_gene::{EmbedPeakToGeneArgs, RegroupArgs};
 use crate::link::LinkArgs;
-use crate::peak_to_gene::scored_run::ScoredMethodArgs;
+use crate::peak_to_gene::pair_scores::ScoredMethodArgs;
 use crate::peak_to_gene::{CorrBgArgs, NattoArgs, OlsArgs, PeakToGeneArgs, ScoredMethod};
 use clap::{Arg, ArgMatches, Args, Command, FromArgMatches, ValueHint};
 use legume_mcp::cli::settable;
@@ -276,7 +276,7 @@ pub fn takes_path(arg: &Arg) -> bool {
 /// Whether `path` is there to read: a file or folder, or a run's prefix
 /// (an embedding's or a peak-to-gene's).
 fn is_there(path: &str) -> bool {
-    use crate::peak_to_gene::causal_links;
+    use crate::peak_to_gene::natto::causal_links;
     Path::new(path).exists() || is_run(&prefix_of(path)) || causal_links::is_run(path)
 }
 

@@ -1,8 +1,8 @@
 //! The shared cell QC (data-beans' `--qc` flags), driven by each sample's
 //! RNA counts: the cells that pass, named as a run names them.
 
-use crate::common::*;
 use crate::paired_samples::{peak_rows, Sample};
+use crate::prelude::*;
 use data_beans::qc_lib::{compute_qc, write_qc_report, QcArgs, QcReport};
 use data_beans::sparse_io::open_sparse_matrix_by_path;
 use rustc_hash::FxHashSet;
