@@ -41,24 +41,17 @@ fn peak_to_gene_writes_every_gene_and_cis_pair() {
 
     let (_, n) = read(&out, "causal_links", &[], &["gene_idx", "peak_idx", "pip"]);
     assert_eq!(n[0].len(), common::N_GENES * common::PEAKS_PER_GENE);
-    for i in 0..n[0].len() {
-        assert_eq!(n[1][i] as usize / common::PEAKS_PER_GENE, n[0][i] as usize);
-        assert!((0.0..=1.0).contains(&n[2][i]), "pip {}", n[2][i]);
+    for ((&g, &p), &pip) in n[0].iter().zip(&n[1]).zip(&n[2]) {
+        assert_eq!(p as usize / common::PEAKS_PER_GENE, g as usize);
+        assert!((0.0..=1.0).contains(&pip), "pip {pip}");
     }
 
     let (_, n) = read(&out, "causal_break_points", &[], &["tau", "ess", "theta"]);
     assert_eq!(n[0].len(), common::N_GENES * common::PEAKS_PER_GENE);
     assert!(n[0].iter().all(|&t| t == 1.0), "one break point per peak");
-    for i in 0..n[0].len() {
+    for (&ess, &theta) in n[1].iter().zip(&n[2]) {
         // Below --min-ess a break point is listed, with no effect.
-        let kept = n[1][i] >= 5.0;
-        assert_eq!(
-            n[2][i].is_finite(),
-            kept,
-            "ess {} theta {}",
-            n[1][i],
-            n[2][i]
-        );
+        assert_eq!(theta.is_finite(), ess >= 5.0, "ess {ess} theta {theta}");
     }
 
     let record = std::fs::read_to_string(format!("{out}.causal.run.json")).unwrap();
