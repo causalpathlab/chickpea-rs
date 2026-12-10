@@ -1,5 +1,11 @@
-//! A finished embed-peak-to-gene run, as the viewer reads it: its links by gene,
+//! A finished run, as the viewer reads it: an embed-peak-to-gene run, any
+//! peak-to-gene runs beside it ([`methods`]), or both. Their links by gene,
 //! each gene's place on the genome, and summaries for the genome-wide view.
+//!
+//! The embedding's links are per group (a link's value in a group is its
+//! share there); a peak-to-gene method's are marginal, one value over all the
+//! cells. A locus keeps them apart: a row for each method first, then the
+//! embedding's row for all the cells and one for each group.
 //!
 //! What the TUI, the MCP tools and the figures draw all comes from here, so
 //! they show the same numbers.
@@ -16,7 +22,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// A link's numbers, as a run writes them.
+/// What a link is measured by: one of the embedding's numbers, or a
+/// peak-to-gene method's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Measure {
     /// `gate × corr`.
@@ -27,16 +34,23 @@ pub enum Measure {
     Corr,
     /// The fixed contact prior's share.
     Abc,
+    /// Method `i` of [`Run::methods`]: its value for the link, over all
+    /// the cells.
+    Method(u8),
 }
 
 impl Measure {
+    /// The embedding's measures.
     pub const ALL: [Measure; 4] = [Measure::Score, Measure::Gate, Measure::Corr, Measure::Abc];
 
-    /// The measure after it in [`Measure::ALL`], round to the first.
+    /// The embedding's measure a locus's group rows are drawn by: this one,
+    /// or for a method, the score.
     #[must_use]
-    pub fn next(self) -> Self {
-        let i = Self::ALL.iter().position(|&m| m == self).unwrap_or(0);
-        Self::ALL[(i + 1) % Self::ALL.len()]
+    pub fn of_embedding(self) -> Self {
+        match self {
+            Measure::Method(_) => Measure::Score,
+            m => m,
+        }
     }
 
     /// What a locus figure's links show by it (each caller says whether it
@@ -48,9 +62,26 @@ impl Measure {
             Measure::Abc => "ABC prior × accessibility",
             Measure::Gate => "gate × accessibility",
             Measure::Score => "gate × accessibility × corr",
+            Measure::Method(_) => "the method's value, over all the cells",
         }
     }
 
+    /// `v`'s size, as links rank by it: a method's z by its size either
+    /// way; NaN (not scored) below everything.
+    #[must_use]
+    pub fn size(self, v: f32) -> f32 {
+        let v = match self {
+            Measure::Method(_) => v.abs(),
+            _ => v,
+        };
+        if v.is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            v
+        }
+    }
+
+    /// An embedding measure's name ([`Run::measure_name`] names a method's).
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -58,14 +89,8 @@ impl Measure {
             Measure::Gate => "gate",
             Measure::Corr => "corr",
             Measure::Abc => "abc",
+            Measure::Method(_) => "method",
         }
-    }
-
-    pub fn parse(s: &str) -> anyhow::Result<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|m| m.name() == s)
-            .with_context(|| format!("measure {s:?}: one of score, gate, corr, abc"))
     }
 }
 
@@ -126,8 +151,9 @@ pub struct Link {
     pub gate: f32,
     pub corr: f32,
     pub abc: f32,
-    /// Its PIP among the gene's causal links, when the run has them.
-    pub pip: Option<f32>,
+    /// Its value by each of [`Run::methods`]: NaN where that run did not
+    /// score the pair.
+    pub methods: Vec<f32>,
 }
 
 impl Link {
@@ -138,6 +164,11 @@ impl Link {
             Measure::Gate => self.gate,
             Measure::Corr => self.corr,
             Measure::Abc => self.abc,
+            Measure::Method(i) => self
+                .methods
+                .get(usize::from(i))
+                .copied()
+                .unwrap_or(f32::NAN),
         }
     }
 }
@@ -153,6 +184,8 @@ pub struct Genome {
     /// and its value.
     pub points: Vec<(usize, u64, f32)>,
     pub measure: Measure,
+    /// The measure's name, as [`Run::measure_name`] gives it.
+    pub measure_name: String,
     pub summary: Summary,
 }
 
@@ -251,7 +284,9 @@ pub const COUNT_CUTOFF: f32 = 0.1;
 
 /// A finished run.
 pub struct Run {
-    /// Its out prefix.
+    /// The runs opened, as given: the first, then those `--with` added.
+    pub sources: Vec<String>,
+    /// Its out prefix: the embedding's, or the first method's.
     pub prefix: String,
     /// Where its trained tables are: [`Run::prefix`], or for a regrouped
     /// run, the run it regrouped.
@@ -268,8 +303,13 @@ pub struct Run {
     gate: Vec<f32>,
     corr: Vec<f32>,
     abc: Vec<f32>,
-    /// Each link's causal PIP, when the run took causal links (`--links`).
-    pip: Option<Vec<f32>>,
+    /// The peak-to-gene methods beside the embedding (or alone), each with
+    /// its value for every link.
+    pub methods: Vec<methods::Method>,
+    /// Whether an embed-peak-to-gene run is open: without one, a link's
+    /// embedding columns are empty (gate and abc 0, corr and score NaN)
+    /// and a locus has only the methods' rows.
+    pub has_embedding: bool,
     /// Every peak the run names (linked, or in its `peaks`), and where it
     /// is, when it has a place.
     peaks: Vec<Box<str>>,
@@ -327,12 +367,19 @@ impl Rates {
     }
 }
 
-/// A row of the locus figure: all the cells, or one cluster.
+/// A row of the locus figure: a peak-to-gene method's, all the cells or one
+/// cluster.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub label: String,
     /// Its cells, when known.
     pub cells: Option<usize>,
+    /// A method's row: what its values are, and the least that counts.
+    /// Its links are marginal, over all the cells.
+    pub method: Option<RowMethod>,
+    /// Its own scale (a method's row: 1 for a PIP, else its strongest);
+    /// none: the embedding rows' shared one.
+    pub scale: Option<f32>,
     /// Each link's value in this row, in [`Locus::links`] order.
     pub value: Vec<f32>,
     /// Each peak in the window's accessibility in this row, in
@@ -343,6 +390,46 @@ pub struct Row {
     pub activity: f32,
 }
 
+/// What a method's row of a locus holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowMethod {
+    pub value: methods::Value,
+    /// The least |value| drawn (see [`methods::Method`]).
+    pub floor: f32,
+}
+
+impl Row {
+    /// Under its label: its cells, or for a method's row, what its links
+    /// are and the least drawn.
+    #[must_use]
+    pub fn sub_label(&self) -> String {
+        match (&self.method, self.cells) {
+            (Some(m), _) => m.value.floor_text(m.floor),
+            (None, Some(n)) => format!("{n} cells"),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// The scale its links are drawn on: its own, or `shared`, the
+    /// embedding rows'.
+    #[must_use]
+    pub fn scale_or(&self, shared: f32) -> f32 {
+        self.scale.unwrap_or(shared)
+    }
+
+    /// Whether its link `k` is drawn: past the row's floor, and at least
+    /// `cutoff` of its strongest.
+    #[must_use]
+    pub fn draws(&self, k: usize, top: f32, cutoff: f32) -> bool {
+        let v = self.value[k];
+        let floor = self.method.map_or(0.0, |m| m.floor);
+        super::figure::drawn(v, top, cutoff) && v.abs() >= floor
+    }
+}
+
+/// What a locus with no embedding rows draws.
+pub const MARGINAL: &str = "each method's links, over all the cells";
+
 /// A gene's locus, as the figure draws it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Locus {
@@ -351,6 +438,7 @@ pub struct Locus {
     /// The window shown, in bp on the gene's chromosome.
     pub lo: i64,
     pub hi: i64,
+    /// What the embedding's rows are drawn by (never a method).
     pub measure: Measure,
     /// The gene's links with a place in the window.
     pub links: Vec<Link>,
@@ -363,6 +451,14 @@ pub struct Locus {
     /// The linked genes before and after it along the chromosome, as
     /// [`Run::neighbour`] steps to them.
     pub steps: [Option<Box<str>>; 2],
+}
+
+impl Locus {
+    /// Whether it has the embedding's rows, not only the methods'.
+    #[must_use]
+    pub fn has_embedding(&self) -> bool {
+        self.rows.iter().any(|r| r.method.is_none())
+    }
 }
 
 #[cfg(test)]
@@ -397,7 +493,7 @@ impl Locus {
                     gate: score,
                     corr: 1.0,
                     abc: score,
-                    pip: None,
+                    methods: Vec::new(),
                 })
                 .collect(),
             peaks: Vec::new(),
@@ -406,6 +502,8 @@ impl Locus {
                 .map(|&(label, value)| Row {
                     label: label.into(),
                     cells: Some(10),
+                    method: None,
+                    scale: None,
                     value: value.to_vec(),
                     rate: Vec::new(),
                     activity: 1.0,
@@ -420,6 +518,7 @@ impl Locus {
 pub use crate::embed_peak_to_gene::link_tables::prefix_of;
 
 mod load;
+pub mod methods;
 mod query;
 
 #[cfg(test)]
@@ -441,11 +540,5 @@ mod tests {
             c,
             ["chr1", "chr2", "chr10", "chrX", "chrY", "chrM", "chrUn_gl1"]
         );
-    }
-
-    #[test]
-    fn a_measure_is_parsed_by_name() {
-        assert_eq!(Measure::parse("corr").unwrap(), Measure::Corr);
-        assert!(Measure::parse("sum").is_err());
     }
 }

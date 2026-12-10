@@ -47,10 +47,16 @@ impl GenomeView {
 
 /// How a genome-wide figure's values read: `best score`, `links ≥ 0.1 by corr`.
 #[must_use]
-pub fn summary_text(m: Measure, how: Summary) -> String {
-    match how {
-        Summary::Best => format!("best {}", m.name()),
-        Summary::Count(c) => format!("links with {} ≥ {c}", m.name()),
+pub fn summary_text(genome: &Genome) -> String {
+    let m = &genome.measure_name;
+    let floor = if matches!(genome.measure, Measure::Method(_)) {
+        " and its floor"
+    } else {
+        ""
+    };
+    match genome.summary {
+        Summary::Best => format!("best {m}"),
+        Summary::Count(c) => format!("links with {m} ≥ {c}{floor}"),
     }
 }
 
@@ -75,7 +81,7 @@ pub fn draw_genome(
     let muted = to_linear(THEME.muted);
 
     // The raster's font has no ≥ or en dash.
-    let what = summary_text(genome.measure, genome.summary).replace('≥', ">=");
+    let what = summary_text(genome).replace('≥', ">=");
     text::draw(
         frame,
         bold,

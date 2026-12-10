@@ -7,7 +7,7 @@
 //! block characters), into a PNG, and on a PDF page with the text kept as
 //! text.
 
-use super::data::{Genome, Locus, Measure, Summary};
+use super::data::{Genome, Locus, Measure, Summary, MARGINAL};
 use legume_tui::map::colour::{to_linear, Lin, Srgb};
 use legume_tui::map::raster::{edge, ring, stamp, Canvas, Frame, Shape};
 use legume_tui::map::text::{self, Font};
@@ -332,14 +332,18 @@ pub fn row_strongest(values: &[f32]) -> f32 {
         .fold(0f32, f32::max)
 }
 
-/// The scales `rows` of `locus` share: the strongest link, and the most
-/// open peak.
+/// The scales `rows` of `locus` share: the strongest link of the
+/// embedding's rows (a method's row has its own, [`Row::scale`]), and the
+/// most open peak.
+///
+/// [`Row::scale`]: super::data::Row::scale
 #[must_use]
 pub fn scales(locus: &Locus, rows: &[usize]) -> (f32, f32) {
     let top = |v: &mut dyn Iterator<Item = f32>| v.filter(|v| v.is_finite()).fold(0f32, f32::max);
     (
         top(&mut rows
             .iter()
+            .filter(|&&r| locus.rows[r].scale.is_none())
             .flat_map(|&r| locus.rows[r].value.iter())
             .map(|v| v.abs())),
         top(&mut rows
@@ -391,12 +395,18 @@ pub fn short(v: f32) -> String {
 /// link needs to be drawn.
 #[must_use]
 pub fn key_parts(v_max: f32, rate_max: f32, cutoff: f32, layout: Layout) -> Vec<String> {
-    let mut parts = vec![format!("darker: stronger (top {})", short(v_max))];
+    let mut parts = vec![if v_max > 0.0 {
+        format!("darker: stronger (top {})", short(v_max))
+    } else {
+        "darker: stronger, each row on its own scale".into()
+    }];
     if cutoff > 0.0 {
         parts.push(format!("shown: {} of the row's top", short(cutoff)));
     }
     parts.push(layout.key().into());
-    parts.push(format!("bars: accessibility (top {})", short(rate_max)));
+    if rate_max > 0.0 {
+        parts.push(format!("bars: accessibility (top {})", short(rate_max)));
+    }
     parts
 }
 

@@ -3,7 +3,7 @@
 //! calls, as on `chickpea view`, so a call passes only what changes. The
 //! argument names mean what they mean in pinto's and senna's view tools.
 
-use super::data::{Measure, Run, Summary};
+use super::data::{Run, Summary};
 use super::State;
 use legume_mcp::{shown_path, Call, Content, ToolSpec};
 use serde::Deserialize;
@@ -45,8 +45,11 @@ impl Viewer {
     }
 
     fn open(&mut self, a: OpenArgs) -> anyhow::Result<Value> {
-        let path = shown_path(Path::new(&a.prefix));
-        let run = Run::open(&path)?;
+        let paths: Vec<String> = std::iter::once(&a.prefix)
+            .chain(&a.with)
+            .map(|p| shown_path(Path::new(p)))
+            .collect();
+        let run = Run::open(&paths)?;
         let mut reply = run.describe();
         self.state = Some(State::new(run));
         reply["next"] =
@@ -99,7 +102,7 @@ impl Viewer {
             .collect();
         let reply = json!({
             "run": run.prefix,
-            "measure": state.settings.measure.name(),
+            "measure": run.measure_name(state.settings.measure),
             "summary": state.settings.summary.name(),
             "shown": shown_part(&genome, from, span),
             "genes": genes,
@@ -162,30 +165,22 @@ impl Viewer {
             .ok_or_else(|| anyhow::anyhow!("give a gene: view_locus {{\"gene\": \"...\"}}"))?;
         let run = &state.run;
         let m = state.settings.measure;
-        let mut links = run.links(g);
-        links.sort_by(|a, b| b.get(m).total_cmp(&a.get(m)));
+        let links = run.ranked_links(g, m);
         let n = links.len();
         let rows: Vec<Value> = links
             .into_iter()
             .take(a.n.unwrap_or(DEFAULT_N))
             .map(|l| {
-                let mut row = json!({
-                    "peak": l.peak,
-                    "distance": l.distance,
-                    "score": finite(l.score),
-                    "gate": finite(l.gate),
-                    "corr": finite(l.corr),
-                    "abc": finite(l.abc),
-                });
-                if let Some(pip) = l.pip {
-                    row["pip"] = finite(pip);
+                let mut row = json!({"peak": l.peak, "distance": l.distance});
+                for c in run.measures() {
+                    row[run.measure_name(c).as_str()] = finite(l.get(c));
                 }
                 row
             })
             .collect();
         let mut reply = json!({
             "gene": run.genes[g],
-            "measure": m.name(),
+            "measure": run.measure_name(m),
             "candidates": n,
             "links": rows,
             "settings": settings(state),
@@ -208,9 +203,10 @@ impl Viewer {
                 if locus.tss.inferred {
                     reply["tss_inferred"] = true.into();
                 }
-                if !run.has_rates() {
+                if run.has_embedding && !run.has_rates() {
                     reply["note"] =
-                        "this run kept no peak_rates: one row, the run's own values".into();
+                        "this run kept no peak_rates: one embedding row, the run's own values"
+                            .into();
                 }
                 if a.format.as_deref() == Some("text") {
                     let cols = a.width.unwrap_or(120).clamp(40, 400) as u16;
@@ -253,12 +249,14 @@ impl Viewer {
             Some("genome") => true,
             Some(other) => anyhow::bail!("what {other:?}: locus or genome"),
         };
-        let mut argv: Vec<String> = vec![
-            "view".into(),
-            state.run.prefix.clone(),
+        let mut argv: Vec<String> = vec!["view".into(), state.run.sources[0].clone()];
+        for more in &state.run.sources[1..] {
+            argv.extend(["--with".into(), more.clone()]);
+        }
+        argv.extend([
             "--measure".into(),
-            state.settings.measure.name().into(),
-        ];
+            state.run.measure_name(state.settings.measure),
+        ]);
         if let Some(g) = state.settings.gene {
             argv.extend(["--gene".into(), state.run.genes[g].to_string()]);
         }
@@ -384,7 +382,7 @@ fn settings(state: &State) -> Value {
             .collect()
     };
     json!({
-        "measure": state.settings.measure.name(),
+        "measure": state.run.measure_name(state.settings.measure),
         "summary": state.settings.summary.name(),
         "gene": state.settings.gene.map(|g| state.run.genes[g].to_string()),
         "half_window": state.settings.half_window.map_or_else(|| Value::from("the farthest link"), Value::from),
@@ -404,7 +402,7 @@ fn set(
     cutoff: Option<f32>,
 ) -> anyhow::Result<()> {
     if let Some(m) = measure {
-        state.settings.measure = Measure::parse(m)?;
+        state.settings.measure = state.run.measure(m)?;
     }
     state.settings.summary = match (summary, cutoff, state.settings.summary) {
         (Some("best"), _, _) => Summary::Best,
@@ -444,6 +442,8 @@ fn finite(x: f32) -> Value {
 #[serde(deny_unknown_fields)]
 struct OpenArgs {
     prefix: String,
+    #[serde(default)]
+    with: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -488,17 +488,19 @@ struct ExportArgs {
 const MAX_WIDTH: usize = 4096;
 
 pub fn specs() -> Vec<ToolSpec> {
-    let measure = json!({"enum": Measure::ALL.map(Measure::name), "description": "What a link is measured by: score (gate × corr), gate, corr or abc (the fixed contact prior) [default: score; stays set]"});
+    let measure = json!({"type": "string", "description": "What a link is measured by: the embedding's score (gate × corr), gate, corr or abc (the fixed contact prior), or a method view_open lists (natto by PIP, ols, corr and corr-bg by |z|, abc and scarlink by score) [default: score, or without an embedding the first method; stays set]"});
     vec![
         ToolSpec::new(
             "view_open",
-            "Open a finished embed-peak-to-gene run to look at, as chickpea view does: its genes, \
-             pairs, placed peaks and genes, and cell groups (Leiden clusters C0, C1, …, or the \
-             cell types it was given). The view_* tools then look at it.",
+            "Open finished runs to look at, as chickpea view does: an embed-peak-to-gene run, \
+             peak-to-gene runs (natto, abc, corr, corr-bg, ols, scarlink), or both. Gives their \
+             genes, pairs, placed peaks and genes, cell groups (Leiden clusters C0, C1, …, or \
+             the cell types it was given) and methods. The view_* tools then look at them.",
             json!({
                 "type": "object",
                 "properties": {
-                    "prefix": {"type": "string", "description": "The run's out prefix, or one of its tables ({out}.links.parquet)"},
+                    "prefix": {"type": "string", "description": "A run's out prefix, or one of its tables ({out}.links.parquet): every run written there is opened"},
+                    "with": {"type": "array", "items": {"type": "string"}, "description": "More peak-to-gene runs to show beside it (out prefixes, or one method's table)"},
                 },
                 "required": ["prefix"],
                 "additionalProperties": false,
@@ -529,15 +531,18 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec::new(
             "view_locus",
             "One gene's locus in the open run, as a figure (PNG) and its numbers. The figure has \
-             a row for all the cells and one per cell group: arcs from the TSS to the linked peaks, \
+             a row for each peak-to-gene method first, its links marginal, over all the cells \
+             (natto's PIP from 0.1; a z from the gene's Bonferroni cutoff; a score by the \
+             cutoff alone), each on its own scale; then the embedding's row for all the cells \
+             and one per cell group: arcs from the TSS to the linked peaks, \
              darker where stronger, over each peak's accessibility in that row; dashed lines at \
              the TSS and at the marks; the window's genes and a scale at the foot. Layout \
              bipartite draws each row as a graph instead: the peaks along its top, under their \
              accessibility, and a straight line from each to the TSS at its foot. In a row a \
              link is its gate (or ABC prior) times its peak's accessibility there, over the \
-             gene's candidates, times its corr for score. The numbers: the candidates, the best \
-             by the measure first, with each one's PIP when the run took causal links \
-             (--links). Every setting stays set.",
+             gene's candidates, times its corr for score; corr is marginal, so it is drawn in \
+             the row of all the cells only. The numbers: the candidates, the best by the \
+             measure first, with each method's value. Every setting stays set.",
             json!({
                 "type": "object",
                 "properties": {
@@ -547,7 +552,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "cutoff": {"type": "number", "minimum": 0, "maximum": 1, "description": "Leave out links weaker than this share of their row's strongest [default: 0.05]"},
                     "layout": {"enum": super::figure::Layout::names(), "description": "How the picture draws the links: arcs from the gene's TSS, or straight lines from the peaks to the TSS, a bipartite graph [default: arcs]"},
                     "marks": {"type": "array", "items": {"type": "integer"}, "description": "Positions (bp) marked with a dashed line; [] for none"},
-                    "rows": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Rows to show: \"all\" (all the cells) and groups by name (as view_open lists them: C0, … or the run's cell types), or by number as view_locus lists them (0 all, 1 the first group); [] for all"},
+                    "rows": {"type": "array", "items": {"type": ["string", "integer"]}, "description": "Rows to show: methods by name, \"all\" (all the cells) and groups by name (as view_open lists them: C0, … or the run's cell types), or by number as view_locus lists them (the methods first); [] for all"},
                     "n": {"type": "integer", "minimum": 1, "description": "How many links to list [default: 20]"},
                     "format": {"enum": ["png", "text"], "description": "png: the figure as a picture [default]; text: a grid in characters, a line per linked peak and a column per row, the link's value there in blocks, for a client that shows no images"},
                     "width": {"type": "integer", "minimum": 40, "maximum": 4096, "description": "This call only: image width in pixels [default: 1200], or text width in columns [default: 120]"},

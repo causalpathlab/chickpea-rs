@@ -5,8 +5,8 @@
 //! each group), the link's value there in eighth blocks. The genome-wide
 //! view is a scatter in braille, two dots across and four down a cell.
 
-use super::data::{Genome, Locus};
-use super::figure::{bp_text, drawn, row_strongest, scales, short, summary_text};
+use super::data::{Genome, Locus, MARGINAL};
+use super::figure::{bp_text, row_strongest, scales, short, summary_text};
 use super::figure::{GenomeView, Style as FigureStyle};
 use legume_tui::chrome::rgb;
 use legume_tui::map::colour::Srgb;
@@ -89,7 +89,7 @@ fn listed(locus: &Locus, style: &FigureStyle, rows: &[usize]) -> Vec<usize> {
         .filter(|&k| {
             rows.iter()
                 .zip(&tops)
-                .any(|(&r, &top)| drawn(locus.rows[r].value[k], top, style.cutoff))
+                .any(|(&r, &top)| locus.rows[r].draws(k, top, style.cutoff))
         })
         .collect();
     ks.sort_by_key(|&k| start_of(locus, k));
@@ -137,9 +137,23 @@ fn render_listed(
     // Too many to list: the strongest, put back in genome order.
     let hidden = ks.len().saturating_sub(room);
     if hidden > 0 {
+        // Each row's share of its own scale: a PIP of 1 is as strong as
+        // the top z.
+        let scale: Vec<f32> = rows
+            .iter()
+            .map(|&r| locus.rows[r].scale_or(v_max))
+            .collect();
         let strength = |k: usize| {
             rows.iter()
-                .map(|&r| locus.rows[r].value[k].abs())
+                .zip(&scale)
+                .map(|(&r, &s)| {
+                    let v = locus.rows[r].value[k].abs();
+                    if v.is_finite() && s > 0.0 {
+                        v / s
+                    } else {
+                        0.0
+                    }
+                })
                 .fold(0f32, f32::max)
         };
         let mut by: Vec<(f32, usize)> = ks.iter().map(|&k| (strength(k), k)).collect();
@@ -150,13 +164,19 @@ fn render_listed(
 
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let hint = Style::default().fg(HINT);
+    // Without the embedding's rows, no column of its measure.
+    let embedding = locus.has_embedding();
     let title = format!(
         "{} {}:{}-{} · blocks: {}{}",
         locus.gene,
         locus.tss.chr,
         locus.lo,
         locus.hi,
-        locus.measure.shown(),
+        if embedding {
+            locus.measure.shown()
+        } else {
+            MARGINAL
+        },
         if locus.tss.inferred {
             " · TSS inferred"
         } else {
@@ -180,7 +200,15 @@ fn render_listed(
         .collect();
     let value: Vec<String> = ks
         .iter()
-        .map(|&k| format!("{:.3}", locus.links[k].get(m)))
+        .filter(|_| embedding)
+        .map(|&k| {
+            let v = locus.links[k].get(m);
+            if v.is_finite() {
+                format!("{v:.3}")
+            } else {
+                "·".into()
+            }
+        })
         .collect();
     let wide = |v: &[String], head: &str| {
         v.iter()
@@ -189,7 +217,8 @@ fn render_listed(
             .unwrap_or(0)
             .max(head.len())
     };
-    let (dist_w, value_w) = (wide(&dist, "dist"), wide(&value, m.name()));
+    let head = if embedding { m.name() } else { "" };
+    let (dist_w, value_w) = (wide(&dist, "dist"), wide(&value, head));
     // The peak's name gives way to its numbers where it is narrow.
     let peak_w = ks
         .iter()
@@ -213,6 +242,7 @@ fn render_listed(
                 x: *x + GAP,
                 w,
                 top: row_strongest(&locus.rows[r].value),
+                scale: locus.rows[r].scale_or(v_max),
                 r,
                 label,
             };
@@ -228,7 +258,7 @@ fn render_listed(
     let at = |x: usize| area.x + x as u16;
     buf.set_string(at(0), y, "peak", bold);
     buf.set_string(at(dist_x), y, right("dist", dist_w), bold);
-    buf.set_string(at(value_x), y, right(m.name(), value_w), bold);
+    buf.set_string(at(value_x), y, right(head, value_w), bold);
     for c in &columns {
         buf.set_string(at(c.x), y, &c.label, bold);
     }
@@ -237,11 +267,14 @@ fn render_listed(
         let peak = text::middle(&locus.links[k].peak, peak_w);
         buf.set_string(at(0), y, peak, Style::default());
         buf.set_string(at(dist_x), y, right(&dist[i], dist_w), hint);
-        buf.set_string(at(value_x), y, right(&value[i], value_w), Style::default());
+        if let Some(v) = value.get(i) {
+            buf.set_string(at(value_x), y, right(v, value_w), Style::default());
+        }
         for c in &columns {
-            let v = locus.rows[c.r].value[k];
-            if drawn(v, c.top, style.cutoff) && v_max > 0.0 {
-                let s = v.abs() / v_max;
+            let row = &locus.rows[c.r];
+            let v = row.value[k];
+            if row.draws(k, c.top, style.cutoff) && c.scale > 0.0 {
+                let s = (v.abs() / c.scale).min(1.0);
                 let level = ((s * 8.0).ceil() as usize).clamp(1, 8);
                 let mut st =
                     Style::default().fg(mix(FAINT, if v < 0.0 { ARC_NEG } else { ARC }, s.sqrt()));
@@ -299,13 +332,15 @@ fn render_listed(
 }
 
 /// A column of the grid: a row of the locus, where it starts and how wide
-/// it is, its label, and its strongest link (its cutoff is a share of it).
+/// it is, its label, its strongest link (its cutoff is a share of it), and
+/// the scale its links are drawn on.
 struct Column {
     r: usize,
     x: usize,
     w: usize,
     label: String,
     top: f32,
+    scale: f32,
 }
 
 /// Link `k`'s peak's start, for genome order (unplaced last).
@@ -338,7 +373,7 @@ pub fn render_genome(
         );
         return;
     }
-    let what = summary_text(genome.measure, genome.summary);
+    let what = summary_text(genome);
     buf.set_stringn(
         area.x,
         area.y,
