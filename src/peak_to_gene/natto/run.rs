@@ -4,13 +4,16 @@
 //! Per chromosome, the confounders are built once and the cells split
 //! into cross-fitting folds. Its genes are taken in blocks: a block's
 //! genes and cis peaks are read sparse, each peak's round-1 propensities
-//! fitted once, and every gene fine-mapped ([`super::fine_map_gene`]).
+//! fitted once, and every gene fine-mapped
+//! ([`super::selection_rounds::fine_map_gene`]).
 
 use super::causal_links::{self, write_tables, GeneFit, OUTPUT_STEMS, ROUNDS};
-use super::peak_exposures::{Confounders, PeakExposures};
-use super::run::{record_flags, with_prepared, ConfounderArgs, PeakToGeneArgs, Prepared};
 use super::selection_rounds::{fine_map_gene, FineMapParams, GeneInput};
-use crate::common::*;
+use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures};
+use crate::peak_to_gene::run::{
+    record_flags, with_prepared, ConfounderArgs, PeakToGeneArgs, Prepared,
+};
+use crate::prelude::*;
 use crate::run_record::{run_record, write_run_record};
 use rayon::prelude::*;
 

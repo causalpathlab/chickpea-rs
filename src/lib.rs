@@ -5,7 +5,6 @@ pub mod cell_covariates;
 pub mod cell_groups;
 pub mod cell_qc;
 pub mod cis_candidates;
-pub mod common;
 pub mod embed_peak_to_gene;
 pub mod gene_positions;
 pub mod link;
@@ -14,8 +13,7 @@ pub mod paired_counts;
 pub mod paired_inputs;
 pub mod paired_samples;
 pub mod peak_to_gene;
-#[cfg(feature = "tui")]
-pub mod run;
+pub mod prelude;
 pub mod run_record;
 pub mod steps;
 #[cfg(feature = "tui")]

@@ -33,8 +33,8 @@ use super::joint_embedding::{
 use super::links_by_cluster::for_each_cluster_share;
 use crate::cell_groups::Groups;
 use crate::cis_candidates::CisPairs;
-use crate::common::*;
 use crate::paired_samples::{cell, peak_rows};
+use crate::prelude::*;
 use crate::run_record::{folder, located, read_json, regroup_record, REGROUP_JSON};
 use data_beans::sparse_io::open_sparse_matrix_by_path;
 use genomic_data::coordinates::parse_peak_coordinates;

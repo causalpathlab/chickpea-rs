@@ -10,16 +10,16 @@
 
 use super::cell_counts::CellCounts;
 use super::loco_confounders::{with_columns, ConfounderBase, LocoPanel};
-use super::natto_run::{run_natto, NattoArgs};
+use super::natto::{run_natto, NattoArgs};
+use super::pair_scores::{run_scored, CorrBgArgs, OlsArgs};
 use super::peak_exposures::SparseCounts;
-use super::scored_run::{run_scored, CorrBgArgs, OlsArgs};
 use crate::cell_covariates::{rna_rows, score_rna_rows};
 use crate::cell_qc::qc_passing_cells;
 use crate::cis_candidates::{build_cis_pairs, AbcKernel, CisPairs};
-use crate::common::*;
 use crate::paired_counts::{load_paired_counts, FeatureRows};
 use crate::paired_inputs::{CisWindowArgs, PairedInputArgs};
 use crate::paired_samples::{same_rows, Sample, Side};
+use crate::prelude::*;
 use genomic_data::coordinates::{
     chr_stripped, parse_peak_coordinates, parse_region, GeneTss, PeakCoord,
 };

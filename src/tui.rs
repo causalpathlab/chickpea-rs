@@ -1,6 +1,12 @@
 //! What the terminal front ends, `chickpea run` and `chickpea view`, share:
 //! the tool their sessions belong to, the screen modes, list hits and key
-//! hints.
+//! hints. [`run`] is all screen, so all of it is here; of `chickpea view`
+//! only its screen ([`view`]) is: what it shows, the run's data, its
+//! figures and text and its MCP tools, is [`crate::view`], used by
+//! `chickpea mcp` and the exports as much as by the screen.
+
+pub mod run;
+pub mod view;
 
 /// The tool `chickpea run` and `chickpea view` sessions belong to: they are
 /// named `chickpea-run-1`, `chickpea-view-2`, and `chickpea attach` finds

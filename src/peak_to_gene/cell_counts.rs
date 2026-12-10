@@ -8,7 +8,7 @@
 
 use super::loco_confounders::SparseFeatures;
 use super::peak_exposures::SparseCounts;
-use crate::common::*;
+use crate::prelude::*;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
 

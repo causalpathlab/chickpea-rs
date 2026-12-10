@@ -1,6 +1,6 @@
+use super::scarlink::pearson_dense;
 use super::*;
 use crate::peak_to_gene::propensity_logistic::sigmoid;
-use crate::peak_to_gene::scarlink::pearson_dense;
 use crate::peak_to_gene::test_data::{normal, rng};
 use crate::peak_to_gene::{fine_map_gene, Confounders, FineMapParams, GeneInput, PeakExposures};
 use rand::RngExt;

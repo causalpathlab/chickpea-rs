@@ -4,8 +4,8 @@
 //! its counts (sparse), its break points, which of them have both arms in
 //! every fold, and their round-1 propensity coefficients, fitted once.
 
+use super::natto::FineMapParams;
 use super::propensity_logistic::{crossfit_propensity, FoldDesigns, Folds};
-use super::selection_rounds::FineMapParams;
 use anyhow::{ensure, Result};
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;

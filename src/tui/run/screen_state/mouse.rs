@@ -1,6 +1,7 @@
 //! The run screen's mouse: the wheel, a click on a tab or on a row.
 
-use super::{App, Outcome, Pane};
+use super::{App, Pane};
+use crate::tui::run::pick::Outcome;
 use crate::tui::wheel;
 use legume_tui::keys::{is_click_or_wheel, wheel_key};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseEvent};

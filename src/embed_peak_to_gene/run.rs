@@ -1,13 +1,13 @@
 //! `embed-peak-to-gene` CLI arguments and the run.
 
-use super::joint_embedding::{JointEmbeddingConfig, JointEmbeddingInput};
+use super::joint_embedding::{ComputeDevice, JointEmbeddingConfig, JointEmbeddingInput};
 use super::link_tables::{run_links, table, tables, LinkConfig, LINKS};
 use crate::cell_covariates;
 use crate::cell_qc::qc_passing_cells;
 use crate::cis_candidates::{pairs_from_pips, AbcKernel, CisPairs};
-use crate::common::*;
 use crate::paired_inputs::{CisWindowArgs, PairedInputArgs};
 use crate::paired_samples::{same_rows, Side};
+use crate::prelude::*;
 use crate::run_record::{run_record, write_run_record};
 
 #[derive(Args, Debug, serde::Serialize)]
@@ -230,7 +230,7 @@ fn causal_pairs(
     peaks: &[Box<str>],
     min_pip: f32,
 ) -> anyhow::Result<CisPairs> {
-    let read = crate::peak_to_gene::causal_links::read_links(links)?;
+    let read = crate::peak_to_gene::natto::causal_links::read_links(links)?;
     let rows = read.gene.len();
     let (pairs, unmatched) = pairs_from_pips(
         genes,

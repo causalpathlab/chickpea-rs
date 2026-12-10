@@ -10,11 +10,12 @@
 
 use crate::cell_covariates;
 use crate::cis_candidates::{build_cis_pairs, peak_blocks, AbcKernel, CisPairs};
-use crate::common::*;
 use crate::paired_counts::{load_paired_counts, FeatureRows};
 use crate::paired_samples;
+use crate::prelude::*;
 use genomic_data::coordinates::{parse_peak_coordinates, GeneTss};
 use graph_embedding_util as ge;
+use legume_numeric::candle::candle_core;
 use legume_numeric::matrix::traits::ConvertMatOps;
 
 /// ATAC modules are never set aside by size: the background of flat and
@@ -55,7 +56,7 @@ pub struct JointEmbeddingConfig {
     /// pseudobulk rows never decay.
     pub weight_decay: f64,
     pub seed: u64,
-    pub device: crate::common::ComputeDevice,
+    pub device: ComputeDevice,
     pub device_no: usize,
     /// Per-cell covariates binned as a second axis of batch
     /// ([`crate::cell_covariates`]); none here, `all` from the CLI.
@@ -78,7 +79,7 @@ impl Default for JointEmbeddingConfig {
             mix: 0.5,
             weight_decay: 1e-4,
             seed: 42,
-            device: crate::common::ComputeDevice::Cpu,
+            device: ComputeDevice::Cpu,
             device_no: 0,
             covariate: genomic_data::covariate::CovariateArgs::default(),
         }
@@ -90,9 +91,9 @@ pub struct JointEmbeddingInput<'a> {
     /// Each sample's RNA and ATAC; every RNA file has the same genes, and
     /// every ATAC file the same peaks.
     pub samples: &'a [paired_samples::Sample],
-    /// The RNA side's rows ([`paired_samples::same_rows`] of [`Side::Rna`]).
+    /// The RNA side's rows ([`paired_samples::same_rows`] of [`paired_samples::Side::Rna`]).
     pub genes: &'a [Box<str>],
-    /// The ATAC side's rows ([`paired_samples::same_rows`] of [`Side::Atac`]).
+    /// The ATAC side's rows ([`paired_samples::same_rows`] of [`paired_samples::Side::Atac`]).
     pub peaks: &'a [Box<str>],
     pub batch_file: Option<&'a str>,
     pub gene_positions: &'a [Option<GeneTss>],
@@ -421,5 +422,34 @@ fn warn_module_only(cfg: &JointEmbeddingConfig, n_genes: usize, n_peaks: usize) 
             "{n_genes} genes >= --module-only-min-rows {min}: RNA is module-only too, each \
              gene's row its module's"
         );
+    }
+}
+
+/// Compute device for candle-based models.
+#[derive(ValueEnum, Clone, Debug, PartialEq)]
+#[clap(rename_all = "lowercase")]
+pub enum ComputeDevice {
+    Cpu,
+    Cuda,
+    Metal,
+}
+
+impl std::fmt::Display for ComputeDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ComputeDevice::Cpu => "cpu",
+            ComputeDevice::Cuda => "cuda",
+            ComputeDevice::Metal => "metal",
+        })
+    }
+}
+
+impl ComputeDevice {
+    pub fn to_device(&self, device_no: usize) -> anyhow::Result<candle_core::Device> {
+        Ok(match self {
+            ComputeDevice::Cpu => candle_core::Device::Cpu,
+            ComputeDevice::Cuda => candle_core::Device::new_cuda(device_no)?,
+            ComputeDevice::Metal => candle_core::Device::new_metal(device_no)?,
+        })
     }
 }

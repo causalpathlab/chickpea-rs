@@ -22,8 +22,8 @@
 
 use super::break_point_merge::{merge_break_points, normalize_log_weights, Merged};
 use super::hajek_contrast::{hajek_contrast, z_score, Contrast};
-use super::peak_exposures::{Confounders, PeakExposures, Starts};
-use super::propensity_logistic::{
+use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures, Starts};
+use crate::peak_to_gene::propensity_logistic::{
     crossfit_predict, crossfit_propensity, round6, FoldDesigns, LogitParams,
 };
 use anyhow::{ensure, Result};

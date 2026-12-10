@@ -3,16 +3,16 @@
 //!
 //! [`data`] reads a run; [`State`] is what is being looked at (the run, the
 //! gene, the measure, how genes are summarised), kept between calls by the
-//! MCP tools as the screen keeps it between keys; [`tui`] is the screen.
+//! MCP tools as the screen ([`crate::tui::view`]) keeps it between keys;
+//! [`figure`] and [`text`] draw it.
 
 pub mod data;
 pub mod figure;
 pub mod mcp;
 pub mod text;
-pub mod tui;
 
-use crate::common::mkdir_parent;
 use data::{Measure, Run, Summary};
+use legume_numeric::matrix::common_io::mkdir_parent;
 use legume_tui::map::raster::Frame;
 use legume_tui::map::text::Font;
 
@@ -310,7 +310,7 @@ pub fn run_view(args: &ViewArgs) -> anyhow::Result<()> {
     legume_tui::view::need_terminal(
         "add --text COLUMNS to print the figure, or --png FILE / --pdf FILE to write it",
     )?;
-    tui::run(state, &args.session.options(true))
+    crate::tui::view::run(state, &args.session.options(true))
 }
 
 /// Write the figure `state` shows (genome-wide with `--genome`, else the

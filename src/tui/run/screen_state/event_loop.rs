@@ -1,23 +1,24 @@
 //! `chickpea run`'s loop: the screen in a session, a given line started
 //! at once, and its log and end sent to its job.
 
-use super::super::worker::Ended;
-use super::super::{Step, STEPS};
 use super::{App, TICK};
+use crate::steps::{step_of_line, Step, STEPS};
+use crate::tui::run::worker::Ended;
+use crate::tui::run::{checked, draw::draw, RunArgs};
 use crate::tui::TOOL;
 use legume_mcp::job::{End, Reporter};
 use legume_tui::Round;
 use ratatui::crossterm::event::{Event, KeyEventKind};
 
 /// Run the screen for `args`.
-pub fn run(args: &crate::run::RunArgs) -> anyhow::Result<()> {
+pub fn run(args: &RunArgs) -> anyhow::Result<()> {
     legume_tui::view::need_terminal(
         "run the step itself (chickpea embed-peak-to-gene ...), or embed_p2g_run on chickpea mcp",
     )?;
     let (step, argv): (&'static Step, &[String]) = if args.step.is_empty() {
         (&STEPS[0], &[])
     } else {
-        crate::run::step_of_line(&args.step)?
+        step_of_line(&args.step)?
     };
     // A step given whole, from `chickpea mcp` say: the screen ends with it,
     // and its log and end go to its job, also when it cannot start. A step
@@ -35,7 +36,7 @@ pub fn run(args: &crate::run::RunArgs) -> anyhow::Result<()> {
     // Refused as given, by the line itself, before the screen reads any of
     // its files.
     if given {
-        crate::run::checked(step, argv).map_err(refused)?;
+        checked(step, argv).map_err(refused)?;
     }
     // A given line runs as given: at once, its data pane filled meanwhile.
     let mut app = App::new(step, argv);
@@ -72,7 +73,7 @@ pub fn run(args: &crate::run::RunArgs) -> anyhow::Result<()> {
             }
             app.tick();
             session.status(&status(&app));
-            session.draw(terminal, |f| crate::run::draw::draw(f, &app))?;
+            session.draw(terminal, |f| draw(f, &app))?;
             match session.poll(terminal, TICK)? {
                 Round::Stopped => {
                     // `chickpea kill`: the run first, then the screen.

@@ -231,7 +231,7 @@ fn names(paths: &[PathBuf]) -> Vec<std::borrow::Cow<'_, str>> {
 /// not be told.
 pub type Told = Vec<(PathBuf, Result<Holds, String>)>;
 
-/// Each of `files` with what it holds ([`holds`]): slow for a file whose
+/// Each of `files` with what it holds (`holds`): slow for a file whose
 /// name does not say, which is opened.
 #[must_use]
 pub fn told(files: Vec<PathBuf>) -> Told {

@@ -8,7 +8,7 @@
 use crate::embed_peak_to_gene::link_tables::{prefix_of, read_links, table, trained_run, LINKS};
 use crate::embed_peak_to_gene::{EmbedPeakToGeneArgs, RegroupArgs};
 use crate::link::LinkArgs;
-use crate::peak_to_gene::scored_run::{self, method_of};
+use crate::peak_to_gene::pair_scores::{self, method_of};
 use crate::peak_to_gene::{NattoArgs, ScoredMethod};
 use crate::run_record::tidy;
 use crate::steps::{
@@ -157,7 +157,7 @@ macro_rules! scored_runnable {
         Runnable {
             step: &$step,
             tool: concat!("p2g_", $stem),
-            outputs_of: |out| scored_run::outputs_of($method, out),
+            outputs_of: |out| pair_scores::outputs_of($method, out),
             read_with: &[concat!("p2g_links {out}.", $stem, "_links.parquet")],
             about: $about,
             writes: concat!("{out}.", $stem, "_links.parquet"),
@@ -680,7 +680,7 @@ fn links(a: LinksArgs) -> anyhow::Result<Value> {
 /// genes', or those of `genes`. The method is the one its file names,
 /// else `method`, else natto; the two must agree.
 fn p2g_links(a: P2gLinksArgs) -> anyhow::Result<Value> {
-    use crate::peak_to_gene::causal_links as causal;
+    use crate::peak_to_gene::natto::causal_links as causal;
     let given = shown_path(Path::new(&a.out));
     // natto as None
     let asked = match a.method.as_deref() {
@@ -724,9 +724,9 @@ fn scored_links(
     genes: &[String],
     top: usize,
 ) -> anyhow::Result<Value> {
-    let file = scored_run::links_table(method, prefix);
+    let file = pair_scores::links_table(method, prefix);
     let file = shown_path(&tidy(Path::new(&file)));
-    let l = scored_run::read_links(&file)?;
+    let l = pair_scores::read_links(&file)?;
     let abs_z: Vec<f64>;
     let rank = if method.ranks_by_z() {
         abs_z = l.z.iter().map(|z| z.abs()).collect();
@@ -753,7 +753,7 @@ fn scored_links(
 
 /// A natto run's causal links, the highest PIP first.
 fn causal_links(prefix: &str, genes: &[String], top: usize) -> anyhow::Result<Value> {
-    use crate::peak_to_gene::causal_links as causal;
+    use crate::peak_to_gene::natto::causal_links as causal;
     let file = causal::table(prefix, causal::LINKS);
     let file = shown_path(&tidy(Path::new(&file)));
     let l = causal::read_links(&file)?;
@@ -874,7 +874,7 @@ mod tests {
         for (r, m) in runs {
             assert_eq!(r.tool, format!("p2g_{}", m.stem()));
             assert_eq!(r.step.name, format!("peak-to-gene {}", m.name()));
-            assert_eq!(r.writes, scored_run::links_table(m, "{out}"));
+            assert_eq!(r.writes, pair_scores::links_table(m, "{out}"));
             assert_eq!(r.read_with, [format!("p2g_links {}", r.writes)]);
         }
     }

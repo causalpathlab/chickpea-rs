@@ -18,8 +18,8 @@ use super::link_tables::{
 };
 use crate::cell_groups::Groups;
 use crate::cis_candidates::CisPairs;
-use crate::common::*;
 use crate::paired_samples::{tags_of, Sample};
+use crate::prelude::*;
 use crate::run_record::{
     ensure_atac, folder, read_samples, recorded, regroup_record, relative_to, run_record,
     samples_json, with_atac, write_json,

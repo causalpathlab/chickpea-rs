@@ -1,7 +1,7 @@
 //! Gene positions from a table (`gene`, `chr`, `tss`, with a header), as
 //! the multiome simulator writes them.
 
-use crate::common::*;
+use crate::prelude::*;
 use genomic_data::coordinates::{align_gene_tss, GeneTss};
 use legume_numeric::matrix::table::TableReader;
 

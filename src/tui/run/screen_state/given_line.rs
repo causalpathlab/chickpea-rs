@@ -2,7 +2,7 @@
 //! and the files read off the screen's thread for the data pane.
 
 use super::App;
-use crate::run::data::{Pair, Told};
+use crate::tui::run::data::{Pair, Told};
 use legume_tui::work::{Failed, Pending};
 
 /// Files being told apart off the screen's thread.
