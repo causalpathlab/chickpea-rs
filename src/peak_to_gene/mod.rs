@@ -18,17 +18,26 @@
 //! confounders and folds shared by every gene in [`Confounders`], and each
 //! peak's sparse counts and round-1 propensities shared by every gene in
 //! cis of it in [`PeakExposures`].
+//!
+//! With `--baselines`, other methods are scored on the same pairs and
+//! cells (`baselines`): ABC, correlation (plain, and against matched
+//! background peaks), least squares on the same confounders, and SCARlink's
+//! gene model (`scarlink`, fitted by `poisson_regression`).
 
+mod baselines;
 mod break_point_merge;
 pub mod causal_links;
 mod cell_counts;
 mod hajek_contrast;
 mod loco_confounders;
 mod peak_exposures;
+mod poisson_regression;
 mod propensity_logistic;
 mod run;
+mod scarlink;
 mod selection_rounds;
 
+pub use baselines::Baseline;
 pub use peak_exposures::{Confounders, PeakExposures, SparseCounts};
 pub use propensity_logistic::LogitParams;
 pub use run::{run_peak_to_gene, FineMapArgs, PeakToGeneArgs};
@@ -45,6 +54,19 @@ pub(crate) mod test_data {
 
     pub fn rng(seed: u64) -> StdRng {
         StdRng::seed_from_u64(seed)
+    }
+
+    /// A sparse column of `n` cells, each nonzero with probability
+    /// `density`, its value uniform on [0, 1).
+    pub fn sparse_column(r: &mut StdRng, n: usize, density: f64) -> (Vec<u32>, Vec<f64>) {
+        let (mut cells, mut values) = (Vec::new(), Vec::new());
+        for i in 0..n as u32 {
+            if r.random::<f64>() < density {
+                cells.push(i);
+                values.push(r.random());
+            }
+        }
+        (cells, values)
     }
 
     /// A standard normal draw (Box–Muller).

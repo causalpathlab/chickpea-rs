@@ -225,6 +225,18 @@ impl<'a> CellCounts<'a> {
         y
     }
 
+    /// Each kept cell's ATAC counts.
+    #[must_use]
+    pub fn atac_depths(&self) -> &[f64] {
+        &self.atac_depth
+    }
+
+    /// The kept cells row `row` is nonzero in.
+    #[must_use]
+    pub fn open_cells(&self, row: usize) -> f64 {
+        self.row_open[row]
+    }
+
     /// Kept cells × `rows` (RNA rows): their expression, sparse.
     pub fn sparse_expression(&self, rows: &[usize]) -> anyhow::Result<SparseFeatures> {
         self.sparse(rows, |i, v, _| self.normalized(i, v))

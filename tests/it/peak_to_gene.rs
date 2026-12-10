@@ -60,6 +60,65 @@ fn peak_to_gene_writes_every_gene_and_cis_pair() {
 }
 
 #[test]
+fn baselines_score_the_causal_runs_own_pairs() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_p2g(dir.path(), &["--baselines", "abc,corr,ols,scarlink"]);
+    let (_, links) = read(&out, "causal_links", &[], &["gene_idx", "peak_idx"]);
+    let pairs: std::collections::BTreeSet<(i64, i64)> = links[0]
+        .iter()
+        .zip(&links[1])
+        .map(|(&g, &p)| (g as i64, p as i64))
+        .collect();
+    let (s, n) = read(
+        &out,
+        "causal_baselines",
+        &["method"],
+        &["gene_idx", "peak_idx", "score", "z", "fit"],
+    );
+    for method in ["abc", "corr", "ols", "scarlink"] {
+        let rows: Vec<usize> = (0..s[0].len()).filter(|&i| &*s[0][i] == method).collect();
+        let got: std::collections::BTreeSet<(i64, i64)> = rows
+            .iter()
+            .map(|&i| (n[0][i] as i64, n[1][i] as i64))
+            .collect();
+        assert_eq!(got, pairs, "{method}: the causal run's pairs");
+        assert_eq!(rows.len(), pairs.len(), "{method}: each pair once");
+        let finite = rows.iter().filter(|&&i| n[2][i].is_finite()).count();
+        assert!(finite > 0, "{method}: no score");
+        if method == "scarlink" {
+            assert!(rows.iter().any(|&i| n[4][i].is_finite()), "no fit");
+        } else {
+            assert!(rows.iter().all(|&i| n[4][i].is_nan()), "{method}: a fit");
+        }
+    }
+    let record = std::fs::read_to_string(format!("{out}.causal.run.json")).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+    assert_eq!(
+        record["flags"]["baselines"],
+        serde_json::json!(["abc", "corr", "ols", "scarlink"])
+    );
+}
+
+#[test]
+fn corr_bg_needs_peaks_on_other_chromosomes() {
+    // every fixture peak is on chr1
+    let dir = tempfile::tempdir().unwrap();
+    let (rna, atac) = write_fixture(dir.path());
+    let genes = write_gene_coords(dir.path());
+    let out = dir.path().join("run").to_string_lossy().into_owned();
+    let st = chickpea()
+        .args(["peak-to-gene", "--rna", &rna, "--atac", &atac])
+        .args(["--gene-coords", &genes, "--cis-window", "10000", "-o", &out])
+        .args(["--baselines", "corr-bg"])
+        .output()
+        .unwrap();
+    assert!(!st.status.success());
+    let err = String::from_utf8_lossy(&st.stderr);
+    assert!(err.contains("--background-peaks"), "{err}");
+    assert!(!std::path::Path::new(&format!("{out}.causal_links.parquet")).exists());
+}
+
+#[test]
 fn region_fine_maps_only_its_genes() {
     let dir = tempfile::tempdir().unwrap();
     // GENE_1..GENE_3 have their TSS at 100, 200 and 300 kb.
