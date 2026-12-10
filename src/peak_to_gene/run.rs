@@ -8,10 +8,11 @@
 //! ([`super::fine_map_gene`]). Memory is bounded by a block, so a run can
 //! be one LD block (`--region`), one chromosome, or the genome.
 
-use super::causal_links::{self, write_tables, GeneFit, OUTPUT_STEMS, ROUNDS};
+use super::baselines::{Baseline, BaselineSetup, GeneData, PeakFeatures, Scorers};
+use super::causal_links::{self, write_tables, GeneFit, BASELINES, OUTPUT_STEMS, ROUNDS};
 use super::cell_counts::CellCounts;
 use super::loco_confounders::{with_columns, ConfounderBase, LocoPanel};
-use super::peak_exposures::{Confounders, PeakExposures};
+use super::peak_exposures::{Confounders, PeakExposures, SparseCounts};
 use super::selection_rounds::{fine_map_gene, FineMapParams, GeneInput};
 use crate::cell_covariates::{rna_rows, score_rna_rows};
 use crate::cell_qc::qc_passing_cells;
@@ -160,6 +161,29 @@ pub struct FineMapArgs {
     )]
     pub write_rounds: bool,
 
+    /* Baselines */
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        help = "Also score these on the same pairs: abc, corr, corr-bg, ols, scarlink",
+        long_help = "Also score other methods on the same pairs and cells, into\n\
+                     {out}.causal_baselines.parquet (comma-separated):\n\
+                     abc       the ABC contact share (distance alone)\n\
+                     corr      Pearson correlation of expression and accessibility\n\
+                     corr-bg   that against matched background peaks (as Signac)\n\
+                     ols       least squares on the open peak and the same confounders\n\
+                     scarlink  SCARlink's non-negative Poisson model of the gene"
+    )]
+    pub baselines: Vec<Baseline>,
+
+    #[arg(
+        long,
+        default_value_t = 200,
+        help = "Background peaks each peak's corr-bg correlation is set against"
+    )]
+    pub background_peaks: usize,
+
     /* Jobs */
     #[arg(
         long,
@@ -177,6 +201,7 @@ impl PeakToGeneArgs {
     pub fn outputs_of(out: &str) -> Vec<std::path::PathBuf> {
         let mut made = Self::always_of(out);
         made.push(causal_links::table(out, ROUNDS).into());
+        made.push(causal_links::table(out, BASELINES).into());
         made
     }
 
@@ -191,12 +216,15 @@ impl PeakToGeneArgs {
     }
 
     /// Every file the run is sure to write: its tables, its record, the
-    /// rounds when asked, and the QC report when QC runs and one is asked
-    /// for.
+    /// rounds and the baselines when asked, and the QC report when QC runs
+    /// and one is asked for.
     pub fn outputs(&self) -> Vec<std::path::PathBuf> {
         let mut made = Self::always_of(&self.out);
         if self.fine_map.write_rounds {
             made.push(causal_links::table(&self.out, ROUNDS).into());
+        }
+        if !self.fine_map.baselines.is_empty() {
+            made.push(causal_links::table(&self.out, BASELINES).into());
         }
         made.extend(self.inputs.qc_report());
         made
@@ -339,11 +367,19 @@ pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
         args.fine_map.block_genes
     );
 
+    let baselines = BaselineSetup::new(
+        &args.fine_map.baselines,
+        &counts,
+        (&peak_rows, &coords),
+        by_chr.keys().copied(),
+        (args.fine_map.background_peaks, args.seed),
+    )?;
     let ctx = BlockCtx {
         counts: &counts,
         pairs: &pairs,
         gene_rows: &gene_rows,
         peak_rows: &peak_rows,
+        baselines: &baselines,
         max_break_points: args.fine_map.break_points,
         params: args.fine_map.fine_map_params(),
         keep_rounds: args.fine_map.write_rounds,
@@ -369,11 +405,12 @@ pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
             names.join(", ")
         );
         let confounders = Confounders::random_folds(&w, args.fine_map.num_folds, args.seed)?;
+        let scorers = baselines.for_chromosome(chr, &w, &counts)?;
         drop(w); // the folds' designs hold it
         let blocks = chr_genes.chunks(args.fine_map.block_genes);
         let n_blocks = blocks.len();
         for (b, block) in blocks.enumerate() {
-            fits.extend(ctx.fine_map_block(block, &confounders)?);
+            fits.extend(ctx.fine_map_block(block, &confounders, &scorers)?);
             log::debug!("{chr}: block {} of {n_blocks} done", b + 1);
         }
         let done = fits.iter().filter(|f| f.outcome.is_ok()).count();
@@ -391,6 +428,7 @@ pub fn run_peak_to_gene(args: &PeakToGeneArgs) -> anyhow::Result<()> {
         &peaks,
         &fits,
         args.fine_map.write_rounds,
+        !baselines.is_empty(),
     )?;
     let (mut n_ok, mut effects) = (0, 0);
     for fm in fits.iter().filter_map(|f| f.outcome.as_ref().ok()) {
@@ -590,6 +628,7 @@ struct BlockCtx<'a> {
     pairs: &'a CisPairs,
     gene_rows: &'a [Option<usize>],
     peak_rows: &'a [Option<usize>],
+    baselines: &'a BaselineSetup,
     max_break_points: usize,
     params: FineMapParams,
     keep_rounds: bool,
@@ -603,6 +642,7 @@ impl BlockCtx<'_> {
         &self,
         block: &[usize],
         confounders: &Confounders,
+        scorers: &Scorers,
     ) -> anyhow::Result<Vec<GeneFit>> {
         let mut peaks: Vec<usize> = block
             .iter()
@@ -643,7 +683,14 @@ impl BlockCtx<'_> {
         Ok(block
             .par_iter()
             .zip(expr)
-            .map(|(&g, c)| self.fine_map_one(g, &self.counts.expression(&c), &made, confounders))
+            .map(|(&g, c)| {
+                let y = self.counts.expression(&c);
+                let mut fit = self.fine_map_one(g, &y, &made, confounders);
+                if fit.outcome.is_ok() && !scorers.is_empty() {
+                    self.score_baselines(&mut fit, &y, &made, scorers);
+                }
+                fit
+            })
             .collect())
     }
 
@@ -655,12 +702,14 @@ impl BlockCtx<'_> {
         made: &rustc_hash::FxHashMap<usize, PeakExposures>,
         confounders: &Confounders,
     ) -> GeneFit {
-        let (mut peaks, mut distance, mut inputs) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut peaks, mut distance, mut abc, mut inputs) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for k in self.pairs.gene(g) {
             let p = self.pairs.peak[k] as usize;
             if let Some(m) = made.get(&p) {
                 peaks.push(p);
                 distance.push(self.pairs.dist[k]);
+                abc.push(f64::from(self.pairs.weight[k]));
                 inputs.push(m);
             }
         }
@@ -668,9 +717,11 @@ impl BlockCtx<'_> {
             gene: g,
             peaks,
             distance,
+            abc,
             break_points: inputs.iter().map(|m| m.break_points().to_vec()).collect(),
             n_rounds: 0,
             outcome: Err("no cis peak is open in enough cells".into()),
+            baselines: Vec::new(),
         };
         if inputs.is_empty() {
             return fit;
@@ -687,6 +738,32 @@ impl BlockCtx<'_> {
             Err(e) => Err(format!("{e:#}")),
         };
         fit
+    }
+
+    /// Score `fit`'s peaks by every baseline, the gene's expression `y`.
+    fn score_baselines(
+        &self,
+        fit: &mut GeneFit,
+        y: &[f64],
+        made: &rustc_hash::FxHashMap<usize, PeakExposures>,
+        scorers: &Scorers,
+    ) {
+        let peaks: Vec<&PeakExposures> = fit.peaks.iter().map(|p| &made[p]).collect();
+        let counts: Vec<&SparseCounts> = peaks.iter().map(|m| &m.counts).collect();
+        let features: Vec<PeakFeatures> = fit
+            .peaks
+            .iter()
+            .map(|&p| self.baselines.features(p))
+            .collect();
+        let first_break: Vec<f64> = peaks.iter().map(|m| m.break_points()[0]).collect();
+        let data = GeneData {
+            y_log: y,
+            peaks: &counts,
+            abc: &fit.abc,
+            features: &features,
+            first_break: &first_break,
+        };
+        fit.baselines = scorers.score_gene(&data);
     }
 }
 

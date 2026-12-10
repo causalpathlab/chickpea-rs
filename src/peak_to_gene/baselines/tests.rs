@@ -1,0 +1,232 @@
+use super::*;
+use crate::peak_to_gene::propensity_logistic::sigmoid;
+use crate::peak_to_gene::scarlink::pearson_dense;
+use crate::peak_to_gene::test_data::{normal, rng};
+use crate::peak_to_gene::{fine_map_gene, Confounders, FineMapParams, GeneInput, PeakExposures};
+use rand::RngExt;
+
+/// Cells whose state `W0` opens every peak and raises expression: peak
+/// `causal` alone drives the gene. Peaks' counts are 0..=3.
+struct Sim {
+    y: Vec<f64>,
+    peaks: Vec<SparseCounts>,
+    w: DMatrix<f64>,
+    causal: usize,
+}
+
+fn simulate(n: usize, p: usize, causal: usize, seed: u64) -> Sim {
+    let mut r = rng(seed);
+    let w = DMatrix::from_fn(n, 2, |_, _| normal(&mut r));
+    let d = DMatrix::from_fn(n, p, |i, _| {
+        let t = 0.8 * w[(i, 0)] - 0.3;
+        (0..3).filter(|_| r.random::<f64>() < sigmoid(t)).count() as f64
+    });
+    let y = (0..n)
+        .map(|i| {
+            0.6 * f64::from(d[(i, causal)] >= 1.0)
+                + 1.0 * w[(i, 0)]
+                + 0.3 * w[(i, 1)]
+                + normal(&mut r)
+        })
+        .collect();
+    let peaks = d
+        .column_iter()
+        .map(|c| SparseCounts::from_dense(c.as_slice()).unwrap())
+        .collect();
+    Sim {
+        y,
+        peaks,
+        w,
+        causal,
+    }
+}
+
+/// `data` scored by `scorers`, every cell of ATAC depth `depth`.
+fn score(scorers: Vec<Scorer>, depth: f64, data: &GeneData) -> Vec<MethodScores> {
+    let depth = vec![depth; data.y_log.len()];
+    let scorers = Scorers {
+        scorers,
+        atac_depth: &depth,
+    };
+    scorers.score_gene(data)
+}
+
+/// Each peak open at a count of 1.
+fn gene_data<'a>(y: &'a [f64], peaks: &'a [&'a SparseCounts], abc: &'a [f64]) -> GeneData<'a> {
+    let p = peaks.len();
+    GeneData {
+        y_log: y,
+        peaks,
+        abc,
+        features: vec![[0.0, 0.0]; p].leak(),
+        first_break: vec![1.0; p].leak(),
+    }
+}
+
+fn scores(sim: &Sim, scorers: Vec<Scorer>) -> Vec<MethodScores> {
+    let refs: Vec<&SparseCounts> = sim.peaks.iter().collect();
+    let abc = vec![1.0 / refs.len() as f64; refs.len()];
+    score(scorers, 1.0, &gene_data(&sim.y, &refs, &abc))
+}
+
+fn dense(x: &SparseCounts, n: usize) -> Vec<f64> {
+    let mut d = vec![0.0; n];
+    x.nonzeros().for_each(|(i, v)| d[i] = v);
+    d
+}
+
+#[test]
+fn corr_is_the_dense_pearson() {
+    let sim = simulate(500, 4, 0, 1);
+    let s = scores(&sim, vec![Scorer::Corr]);
+    for (j, p) in sim.peaks.iter().enumerate() {
+        let want = pearson_dense(&sim.y, &dense(p, 500));
+        assert!((s[0].score[j] - want).abs() < 1e-12, "{j}");
+    }
+}
+
+#[test]
+fn ols_is_the_dense_least_squares() {
+    let sim = simulate(400, 3, 1, 2);
+    let s = scores(&sim, vec![Scorer::Ols(OlsBasis::new(&sim.w))]);
+    let n = 400;
+    for (j, p) in sim.peaks.iter().enumerate() {
+        let x: Vec<f64> = dense(p, n).iter().map(|&v| f64::from(v >= 1.0)).collect();
+        // [1, W, x]
+        let d = DMatrix::from_fn(n, 4, |i, k| match k {
+            0 => 1.0,
+            1 | 2 => sim.w[(i, k - 1)],
+            _ => x[i],
+        });
+        let y = DVector::from_column_slice(&sim.y);
+        let xtx = d.transpose() * &d;
+        let inv = xtx.try_inverse().unwrap();
+        let beta = &inv * d.transpose() * &y;
+        let resid = &y - &d * &beta;
+        let sigma2 = resid.norm_squared() / (n - 4) as f64;
+        let se = (sigma2 * inv[(3, 3)]).sqrt();
+        assert!(
+            (s[0].score[j] - beta[3]).abs() < 1e-8,
+            "{j}: {} vs {}",
+            s[0].score[j],
+            beta[3]
+        );
+        assert!((s[0].z[j] - beta[3] / se).abs() < 1e-6, "{j}");
+    }
+}
+
+#[test]
+fn background_is_matched_on_features() {
+    let counts = |v: f64| SparseCounts::from_dense(&[v, 0.0, 1.0]).unwrap();
+    let pool = BackgroundPool::new(
+        (0..5).map(|j| counts(j as f64)).collect(),
+        (0..5).map(|j| [j as f64, 0.0]).collect(),
+        2,
+    );
+    let mut m = pool.matched([3.1, 0.0]);
+    m.sort_unstable();
+    assert_eq!(m, [3, 4]);
+    assert!((background_z(1.0, &[0, 1, 2], &[0.0, 1.0, 2.0]) - 0.0).abs() < 1e-12);
+    assert!(background_z(1.0, &[0], &[0.0]).is_nan());
+}
+
+/// The benchmark: under confounding by cell state, correlation finds every
+/// peak; the confounders adjusted for (OLS on `W`, and the causal
+/// fine-mapping) leave the causal peak alone.
+#[test]
+fn adjusting_for_the_confounders_separates_the_causal_peak() {
+    let (n, p) = (3000, 12);
+    let sim = simulate(n, p, 4, 3);
+    let s = scores(&sim, vec![Scorer::Corr, Scorer::Ols(OlsBasis::new(&sim.w))]);
+    let nulls = |z: &[f64]| {
+        (0..p)
+            .filter(|&j| j != sim.causal && z[j].abs() > 4.0)
+            .count()
+    };
+    let (corr, ols) = (&s[0], &s[1]);
+    assert!(nulls(&corr.z) >= p - 2, "corr: {:?}", corr.z);
+    assert_eq!(nulls(&ols.z), 0, "ols: {:?}", ols.z);
+    assert!(
+        ols.z[sim.causal] > 6.0,
+        "ols causal z {}",
+        ols.z[sim.causal]
+    );
+
+    let params = FineMapParams::default();
+    let confounders = Confounders::random_folds(&sim.w, 5, 42).unwrap();
+    let made: Vec<PeakExposures> = sim
+        .peaks
+        .iter()
+        .map(|c| confounders.peak(c.clone(), vec![1.0], &params).unwrap())
+        .collect();
+    let refs: Vec<&PeakExposures> = made.iter().collect();
+    let fm = fine_map_gene(
+        &GeneInput {
+            y: &sim.y,
+            peaks: &refs,
+        },
+        &confounders,
+        &params,
+    )
+    .unwrap();
+    assert!(
+        fm.pip[sim.causal] > 0.9,
+        "causal PIP {}",
+        fm.pip[sim.causal]
+    );
+    let max_null = (0..p)
+        .filter(|&j| j != sim.causal)
+        .map(|j| fm.pip[j])
+        .fold(0.0, f64::max);
+    assert!(max_null < 0.2, "max null PIP {max_null}");
+}
+
+#[test]
+fn scarlink_scores_every_peak_and_abc_passes_its_shares() {
+    let sim = simulate(1200, 4, 2, 4);
+    // counts per 10^4-like: positive rates from the simulated expression
+    let y_scaled: Vec<f64> = sim.y.iter().map(|v| (v + 3.0).max(0.0).round()).collect();
+    let y_log: Vec<f64> = y_scaled.iter().map(|v| v.ln_1p()).collect();
+    let refs: Vec<&SparseCounts> = sim.peaks.iter().collect();
+    let split = CellSplit::new(1200, 9);
+    let abc = [0.4, 0.3, 0.2, 0.1];
+    let s = score(
+        vec![Scorer::Abc, Scorer::Scarlink(&split)],
+        10.0,
+        &gene_data(&y_log, &refs, &abc),
+    );
+    assert_eq!(s[0].score, abc);
+    assert!(s[0].z.iter().all(|z| z.is_nan()));
+    assert_eq!(s[1].score.len(), 4);
+    assert!(
+        s[1].score.iter().all(|v| v.is_finite() && *v >= 0.0),
+        "{:?}",
+        s[1].score
+    );
+    assert!(s[1].fit.is_finite());
+}
+
+#[test]
+fn corr_bg_sets_each_correlation_against_its_matched_pool() {
+    let sim = simulate(600, 6, 0, 5);
+    let n = sim.y.len();
+    // the pool: peaks 2..6, matched on made-up features
+    let pool_features: Vec<PeakFeatures> = (0..4).map(|j| [j as f64, 0.0]).collect();
+    let pool = BackgroundPool::new(sim.peaks[2..].to_vec(), pool_features, 3);
+    let refs: Vec<&SparseCounts> = sim.peaks[..2].iter().collect();
+    let data = GeneData {
+        features: &[[0.0, 0.0], [3.0, 0.0]],
+        ..gene_data(&sim.y, &refs, &[0.5, 0.5])
+    };
+    let s = &score(vec![Scorer::CorrBg(pool)], 1.0, &data)[0];
+    let r_pool: Vec<f64> = sim.peaks[2..]
+        .iter()
+        .map(|p| pearson_dense(&sim.y, &dense(p, n)))
+        .collect();
+    for (j, matched) in [[0, 1, 2], [1, 2, 3]].iter().enumerate() {
+        let r = pearson_dense(&sim.y, &dense(&sim.peaks[j], n));
+        assert!((s.score[j] - r).abs() < 1e-12);
+        let want = background_z(r, matched, &r_pool);
+        assert!((s.z[j] - want).abs() < 1e-9, "{j}: {} vs {want}", s.z[j]);
+    }
+}

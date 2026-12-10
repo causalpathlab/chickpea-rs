@@ -253,6 +253,35 @@ all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`
 | `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, and `ess` (effective cells of the thinner arm; no effect below `--min-ess`) |
 | `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds`, `cutoff`, and why it was `skipped` |
 | `causal_rounds` | with `--write-rounds`: every round's estimates |
+| `causal_baselines` | with `--baselines`: per `method`, gene and cis peak, its `score` and `z`, and the gene's `fit` |
+
+### Baselines
+
+`--baselines` (comma-separated) also scores other methods on the same
+pairs and cells, so a difference between them is the estimator's alone:
+
+| Method | `score` | `z` |
+|--------|---------|-----|
+| `abc` | the pair's ABC contact share (distance alone, no data) | — |
+| `corr` | Pearson correlation of expression (`log1p` per 10⁴) with the peak's counts | Fisher's `atanh(r)·sqrt(n−3)` |
+| `corr-bg` | the same correlation | against `--background-peaks` (200) peaks on other chromosomes matched on the cells they are open in and their width, as Signac's `LinkPeaks` (which also matches GC content) |
+| `ols` | least-squares effect of the peak open or not, adjusted for the same confounders | its Wald z |
+| `scarlink` | SCARlink's model (Mitra et al., *Nat Genet* 2024): mean absolute Shapley value of the peak | standardized over the gene's peaks |
+
+`scarlink` follows SCARlink's gene model over the gene's cis peaks in place
+of its 500 bp tiles: a quarter of the cells held out; on the rest, a
+Poisson regression of counts per 10⁴ on the peaks' accessibility (over the
+cell's ATAC depth, each peak scaled by its largest value) with
+non-negative coefficients and an L2 penalty chosen from SCARlink's grid by
+5-fold Spearman correlation, fitted by FISTA. Its `fit` is the gene's
+Spearman correlation on the held-out cells (SCARlink keeps genes above
+0.1). SCARlink's cell-type Shapley values and its per-tile test need cell
+types; this is the marginal score. For the paper's own comparison, run the
+original package on the same data.
+
+```bash
+chickpea peak-to-gene ... --baselines abc,corr,corr-bg,ols,scarlink -o out/p2g
+```
 
 ### Causal links as the embedding's prior
 

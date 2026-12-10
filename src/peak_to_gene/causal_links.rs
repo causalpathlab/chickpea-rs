@@ -9,8 +9,12 @@
 //!   ABF weights and the effective cells of the thinner arm;
 //! - `causal_genes`: per gene, its peaks, effects, rounds, cutoff, and why
 //!   it was skipped;
-//! - `causal_rounds` (with `--write-rounds`): every round's estimates.
+//! - `causal_rounds` (with `--write-rounds`): every round's estimates;
+//! - `causal_baselines` (with `--baselines`): per method, gene and cis
+//!   peak, the method's `score` and `z`, and the gene's `fit` (see
+//!   [`super::baselines`]).
 
+use super::baselines::MethodScores;
 use super::selection_rounds::{FineMap, RoundStats};
 use crate::run_record::RUN_JSON;
 use legume_numeric::matrix::parquet::{read_table_columns, write_table, Column};
@@ -20,6 +24,7 @@ pub const EFFECTS: &str = "causal_effects";
 pub const BREAK_POINTS: &str = "causal_break_points";
 pub const GENES: &str = "causal_genes";
 pub const ROUNDS: &str = "causal_rounds";
+pub const BASELINES: &str = "causal_baselines";
 
 /// The tables every run writes.
 pub const OUTPUT_STEMS: [&str; 4] = [LINKS, EFFECTS, BREAK_POINTS, GENES];
@@ -42,7 +47,7 @@ pub fn table(out: &str, stem: &str) -> String {
 pub fn prefix_of(given: &str) -> &str {
     OUTPUT_STEMS
         .iter()
-        .chain([&ROUNDS])
+        .chain([&ROUNDS, &BASELINES])
         .find_map(|stem| given.strip_suffix(&format!(".{stem}.parquet")))
         .or_else(|| given.strip_suffix(&format!(".causal.{RUN_JSON}")))
         .unwrap_or(given)
@@ -106,6 +111,8 @@ pub struct GeneFit {
     /// Its cis peaks (indices into the run's peaks) and their distances.
     pub peaks: Vec<usize>,
     pub distance: Vec<i64>,
+    /// Each peak's ABC contact share among the gene's candidates.
+    pub abc: Vec<f64>,
     /// Each peak's break points.
     pub break_points: Vec<Vec<f64>>,
     /// Rounds run.
@@ -113,6 +120,8 @@ pub struct GeneFit {
     /// The fine-mapping (its history only the reported round, unless rounds
     /// are kept), or why the gene was skipped.
     pub outcome: Result<FineMap, String>,
+    /// The baselines' scores of its peaks (none unless asked).
+    pub baselines: Vec<MethodScores>,
 }
 
 /// Columns of one table, filled row by row.
@@ -156,6 +165,7 @@ pub fn write_tables(
     peaks: &[Box<str>],
     fits: &[GeneFit],
     rounds: bool,
+    baselines: bool,
 ) -> anyhow::Result<()> {
     let ok = || {
         fits.iter()
@@ -167,6 +177,9 @@ pub fn write_tables(
     write_genes(out, genes, chr, fits)?;
     if rounds {
         write_rounds(out, genes, peaks, ok())?;
+    }
+    if baselines {
+        write_baselines(out, genes, peaks, ok().map(|(f, _)| f))?;
     }
     Ok(())
 }
@@ -359,6 +372,39 @@ fn write_rounds<'a>(
     )
 }
 
+fn write_baselines<'a>(
+    out: &str,
+    genes: &[Box<str>],
+    peaks: &[Box<str>],
+    fits: impl Iterator<Item = &'a GeneFit>,
+) -> anyhow::Result<()> {
+    let mut rows = Rows::default();
+    let mut method: Vec<Box<str>> = vec![];
+    let (mut distance, mut score, mut z, mut fit) = (vec![], vec![], vec![], vec![]);
+    for f in fits {
+        for m in &f.baselines {
+            for (j, &p) in f.peaks.iter().enumerate() {
+                rows.push(genes, peaks, f.gene, p);
+                method.push(m.method.name());
+                distance.push(f.distance[j]);
+                score.push(m.score[j] as f32);
+                z.push(m.z[j] as f32);
+                fit.push(m.fit as f32);
+            }
+        }
+    }
+    write_table(
+        &table(out, BASELINES),
+        &rows.columns(vec![
+            ("method".into(), Column::Str(&method)),
+            ("distance".into(), Column::I64(&distance)),
+            ("score".into(), Column::F32(&score)),
+            ("z".into(), Column::F32(&z)),
+            ("fit".into(), Column::F32(&fit)),
+        ]),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +416,7 @@ mod tests {
             "out/r.causal_links.parquet",
             "out/r.causal_genes.parquet",
             "out/r.causal_rounds.parquet",
+            "out/r.causal_baselines.parquet",
             "out/r.causal.run.json",
         ] {
             assert_eq!(prefix_of(given), "out/r", "{given}");
