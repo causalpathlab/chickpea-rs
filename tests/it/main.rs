@@ -6,6 +6,7 @@ mod cis_candidates;
 mod cli;
 mod common;
 mod joint_embedding;
+mod link;
 mod link_tables;
 mod links_by_cluster;
 mod mcp;

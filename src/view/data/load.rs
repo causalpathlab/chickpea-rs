@@ -16,6 +16,7 @@ impl Run {
             gate,
             corr,
             score,
+            pip,
         } = read_links(&links)?;
 
         // Genes by name; a run writes each gene's links together, but any
@@ -59,6 +60,7 @@ impl Run {
             gate: take(&gate),
             corr: take(&corr),
             abc: take(&abc),
+            pip: pip.as_deref().map(take),
             peaks: Vec::new(),
             peak_of: FxHashMap::default(),
             place: Vec::new(),

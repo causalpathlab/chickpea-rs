@@ -1,14 +1,15 @@
 //! `chickpea mcp`: chickpea as a Model Context Protocol server. Its tools
-//! list embed-peak-to-gene's flags, run it as a child `chickpea` (a background
-//! job unless asked otherwise, since a run takes minutes to hours) in the
-//! project's records, and read the links a run wrote.
+//! list each step's flags (embed-peak-to-gene, peak-to-gene, link), run it
+//! as a child `chickpea` (a background job unless asked otherwise, since a
+//! run takes minutes to hours) in the project's records, and read the links
+//! a run wrote.
 
-use crate::embed_peak_to_gene::link_tables::{
-    prefix_of, read_links, table, trained_run, LinkColumns, LINKS,
-};
+use crate::embed_peak_to_gene::link_tables::{prefix_of, read_links, table, trained_run, LINKS};
 use crate::embed_peak_to_gene::{EmbedPeakToGeneArgs, RegroupArgs};
+use crate::link::LinkArgs;
+use crate::peak_to_gene::PeakToGeneArgs;
 use crate::run_record::tidy;
-use crate::steps::{self, not_over, takes_path, Step, EMBED_P2G, REGROUP};
+use crate::steps::{self, not_over, takes_path, Step, EMBED_P2G, LINK, P2G, REGROUP};
 use anyhow::Context;
 use legume_mcp::cli::{check, describe, find, settable, to_argv};
 use legume_mcp::{command_line, parse_args, shown_path, Call, Content, Handler, ToolSpec};
@@ -16,6 +17,9 @@ use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+
+mod tool_specs;
+use tool_specs::specs;
 
 /// The view tools: the `tui` feature's viewer, or none without it.
 #[cfg(feature = "tui")]
@@ -70,10 +74,18 @@ from chickpea's own Leiden clusters, or from cell types: give embed_p2g_run `gro
 a finished run's groups in minutes with `embed_p2g_regroup`. To look at a run as \
 `chickpea view` does: `view_open` it, then `view_genome` ranks its genes by \
 their links and `view_locus` shows one gene's cis peaks; `view_export` writes \
-either as PDF or PNG.";
+either as PDF or PNG.\n\
+\n\
+Causal links: `p2g_run` runs peak-to-gene on the same inputs, fine-mapping \
+each gene's cis peaks on cells (its flags from `p2g_flags`), and `p2g_links` \
+reads its links (theta, se, z, pip, effect), highest PIP first. `link_run` \
+runs peak-to-gene, then embed-peak-to-gene with its causal links as the gate \
+prior, under one out prefix (its flags from `link_flags`); read its causal \
+links with `p2g_links` and the embedding's with `embed_p2g_links`.";
 
-/// The run's own arguments, by clap id, which is also how `embed_p2g_run` names
-/// them: given by name, never as flags.
+/// A run's own arguments, by clap id, which is also how the run tools
+/// (`embed_p2g_run`, `p2g_run`, `link_run`) name them: given by name, never
+/// as flags.
 const OWN: [&str; 8] = [
     "data",
     "rna",
@@ -85,19 +97,69 @@ const OWN: [&str; 8] = [
     "out",
 ];
 
-/// The tools, and embed-peak-to-gene's command line to read the flags from and
+/// A step an agent runs on paired RNA and ATAC: its tools and what its run
+/// needs.
+struct Runnable {
+    step: &'static Step,
+    /// Its tools' stem: `{tool}_flags` lists its flags, `{tool}_run` runs
+    /// it; also the name of its default out prefix.
+    tool: &'static str,
+    /// Every file a run at a prefix may write.
+    outputs_of: fn(&str) -> Vec<PathBuf>,
+    /// The tools that read what a run of it wrote.
+    read_with: &'static [&'static str],
+}
+
+impl Runnable {
+    /// Whether it takes cell groups.
+    fn groups(&self) -> bool {
+        self.step.inputs.contains(&"groups")
+    }
+}
+
+const EMBED_RUN: Runnable = Runnable {
+    step: &EMBED_P2G,
+    tool: "embed_p2g",
+    outputs_of: EmbedPeakToGeneArgs::outputs_of,
+    read_with: &EMBED_READERS,
+};
+
+const P2G_RUN: Runnable = Runnable {
+    step: &P2G,
+    tool: "p2g",
+    outputs_of: PeakToGeneArgs::outputs_of,
+    read_with: &["p2g_links"],
+};
+
+const LINK_RUN: Runnable = Runnable {
+    step: &LINK,
+    tool: "link",
+    outputs_of: LinkArgs::outputs_of,
+    read_with: &["p2g_links", "embed_p2g_links", "view_open"],
+};
+
+/// The steps an agent runs.
+const RUNNABLE: [&Runnable; 3] = [&EMBED_RUN, &P2G_RUN, &LINK_RUN];
+
+/// The tools that read an embed-peak-to-gene (or regrouped) run.
+const EMBED_READERS: [&str; 2] = ["embed_p2g_links", "view_open"];
+
+/// The tools, and each step's command line to read the flags from and
 /// check a run against.
 pub struct Server {
-    cli: clap::Command,
+    runs: Vec<(&'static Runnable, clap::Command)>,
     regroup: clap::Command,
     viewer: viewer::Viewer,
 }
 
 impl Default for Server {
     fn default() -> Self {
+        // Named `chickpea {step}`, as its messages show it: a name clap
+        // keeps for good, made once per server.
+        let built = |s: &Step| (s.build)(Box::leak(format!("chickpea {}", s.name).into()));
         Server {
-            cli: (EMBED_P2G.build)("chickpea embed-peak-to-gene"),
-            regroup: (REGROUP.build)("chickpea regroup"),
+            runs: RUNNABLE.map(|r| (r, built(r.step))).into(),
+            regroup: built(&REGROUP),
             viewer: Default::default(),
         }
     }
@@ -185,9 +247,19 @@ impl Handler for Server {
         if viewer::Viewer::answers(name) {
             return self.viewer.call(name, args, cx);
         }
+        // A step's `{tool}_flags` or `{tool}_run`.
+        let step = |suffix: &str| {
+            let tool = name.strip_suffix(suffix)?;
+            self.runs.iter().find(|(r, _)| r.tool == tool)
+        };
+        if let Some((_, cli)) = step("_flags") {
+            return Ok(vec![Content::Json(flags(cli))]);
+        }
+        if let Some((r, cli)) = step("_run") {
+            return Ok(vec![Content::Json(run(r, cli, parse_args(args)?, cx)?)]);
+        }
         let reply = match name {
-            "embed_p2g_flags" => self.flags(),
-            "embed_p2g_run" => self.run(parse_args(args)?, cx)?,
+            "p2g_links" => causal_links(parse_args(args)?)?,
             "embed_p2g_regroup" => self.regroup(parse_args(args)?, cx)?,
             "embed_p2g_links" => links(parse_args(args)?)?,
             _ => unreachable!("the server answers unknown tools itself"),
@@ -196,68 +268,79 @@ impl Handler for Server {
     }
 }
 
+/// The flags an agent sees of the step whose command line is `cli`: the
+/// visible ones, without the run's own.
+fn flags(cli: &clap::Command) -> Value {
+    let flags: Vec<Value> = settable(cli)
+        .filter(|a| !a.is_hide_set() && !OWN.contains(&a.get_id().as_str()))
+        .map(describe)
+        .collect();
+    json!({ "command": cli.get_name(), "flags": flags })
+}
+
+/// Run `r`'s step (whose command line is `cli`) as the agent's arguments
+/// `a` say, checked first, in the project's records.
+fn run(r: &Runnable, cli: &clap::Command, a: RunArgs, cx: &Call) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        r.groups() || a.groups.is_none(),
+        "{} takes no groups",
+        r.step.name
+    );
+    // The flags first, so a tool argument given among them (an input
+    // named there) is refused as misplaced; the files the line reads
+    // are checked once it is whole, in `checked_outputs`.
+    let flags = absolute_flags(cli, &a.flags, &OWN);
+    let flags = to_argv(
+        cli,
+        &flags,
+        &OWN.map(|id| (id, id)),
+        &format!("{}_flags", r.tool),
+    )?;
+    let positions = match (&a.gene_coords, &a.gff_file) {
+        (Some(tsv), None) => ("--gene-coords", tsv),
+        (None, Some(gff)) => ("--gff-file", gff),
+        _ => anyhow::bail!("give one of gene_coords (a gene, chr, tss TSV) or gff_file"),
+    };
+    let mut argv: Vec<String> = Vec::new();
+    for (flag, paths) in [("--data", &a.data), ("--rna", &a.rna), ("--atac", &a.atac)] {
+        if let Some(p) = paths {
+            push_paths(&mut argv, flag, &p.0);
+        }
+    }
+    for (flag, path) in [positions]
+        .into_iter()
+        .chain(a.batch.as_ref().map(|b| ("--batch", b)))
+        .chain(a.groups.as_ref().map(|g| ("--groups", g)))
+    {
+        push_paths(&mut argv, flag, std::slice::from_ref(path));
+    }
+    let out = out_prefix(cx, a.out.as_deref(), r.tool, r.outputs_of)?;
+    argv.extend(["--out".into(), out.clone()]);
+    argv.extend(flags);
+    let made = checked_outputs(r.step, cli, &argv, "give another out or path")?;
+
+    let files: Vec<&str> = [&a.data, &a.rna, &a.atac]
+        .into_iter()
+        .flatten()
+        .flat_map(|p| p.0.iter().map(String::as_str))
+        .collect();
+    let summary = format!("{} of {}", r.step.name, files.join(", "));
+    let command = [String::from(r.step.name)]
+        .into_iter()
+        .chain(argv)
+        .collect::<Vec<_>>();
+    launch(
+        cx,
+        &out,
+        &command,
+        &made,
+        &summary,
+        a.background,
+        r.read_with,
+    )
+}
+
 impl Server {
-    /// The flags an agent sees: the visible ones, without the run's own.
-    fn flags(&self) -> Value {
-        let flags: Vec<Value> = settable(&self.cli)
-            .filter(|a| !a.is_hide_set() && !OWN.contains(&a.get_id().as_str()))
-            .map(describe)
-            .collect();
-        json!({ "command": self.cli.get_name(), "flags": flags })
-    }
-
-    fn run(&self, a: RunArgs, cx: &Call) -> anyhow::Result<Value> {
-        // The flags first, so a tool argument given among them (an input
-        // named there) is refused as misplaced; the files the line reads
-        // are checked once it is whole, in `checked_outputs`.
-        let flags = absolute_flags(&self.cli, &a.flags, &OWN);
-        let flags = to_argv(
-            &self.cli,
-            &flags,
-            &OWN.map(|id| (id, id)),
-            "embed_p2g_flags",
-        )?;
-        let positions = match (&a.gene_coords, &a.gff_file) {
-            (Some(tsv), None) => ("--gene-coords", tsv),
-            (None, Some(gff)) => ("--gff-file", gff),
-            _ => anyhow::bail!("give one of gene_coords (a gene, chr, tss TSV) or gff_file"),
-        };
-        let mut argv: Vec<String> = Vec::new();
-        for (flag, paths) in [("--data", &a.data), ("--rna", &a.rna), ("--atac", &a.atac)] {
-            if let Some(p) = paths {
-                push_paths(&mut argv, flag, &p.0);
-            }
-        }
-        for (flag, path) in [positions]
-            .into_iter()
-            .chain(a.batch.as_ref().map(|b| ("--batch", b)))
-            .chain(a.groups.as_ref().map(|g| ("--groups", g)))
-        {
-            push_paths(&mut argv, flag, std::slice::from_ref(path));
-        }
-        let out = out_prefix(
-            cx,
-            a.out.as_deref(),
-            "embed_p2g",
-            EmbedPeakToGeneArgs::outputs_of,
-        )?;
-        argv.extend(["--out".into(), out.clone()]);
-        argv.extend(flags);
-        let made = checked_outputs(&EMBED_P2G, &self.cli, &argv, "give another out or path")?;
-
-        let files: Vec<&str> = [&a.data, &a.rna, &a.atac]
-            .into_iter()
-            .flatten()
-            .flat_map(|p| p.0.iter().map(String::as_str))
-            .collect();
-        let summary = format!("{} links of {}", EMBED_P2G.name, files.join(", "));
-        let command = [String::from(EMBED_P2G.name)]
-            .into_iter()
-            .chain(argv)
-            .collect::<Vec<_>>();
-        launch(cx, &out, &command, &made, &summary, a.background)
-    }
-
     fn regroup(&self, a: RegroupCall, cx: &Call) -> anyhow::Result<Value> {
         let mut argv: Vec<String> = Vec::new();
         let run = prefix_of(&shown_path(Path::new(&a.run)));
@@ -276,7 +359,15 @@ impl Server {
             .into_iter()
             .chain(argv)
             .collect::<Vec<_>>();
-        launch(cx, &out, &command, &made, &summary, a.background)
+        launch(
+            cx,
+            &out,
+            &command,
+            &made,
+            &summary,
+            a.background,
+            &EMBED_READERS,
+        )
     }
 }
 
@@ -293,7 +384,8 @@ pub fn own_command<S: AsRef<std::ffi::OsStr>>(
 }
 
 /// Run `chickpea {command}`, which writes `made`, in the project's records:
-/// in the background (see [`background`]) or waiting for it.
+/// in the background (see [`background`]) or waiting for it; the reply
+/// points to the tools that read what it wrote (`read_with`).
 fn launch(
     cx: &Call,
     out: &str,
@@ -301,26 +393,28 @@ fn launch(
     made: &[PathBuf],
     summary: &str,
     in_background: bool,
+    read_with: &[&str],
 ) -> anyhow::Result<Value> {
     let cmd = own_command(command)?;
+    let read = read_with
+        .iter()
+        .map(|t| format!("{t} {out}"))
+        .collect::<Vec<_>>()
+        .join(" or ");
     let mut session: Option<String> = None;
     let (key, job, note) = if in_background {
         let job;
         (job, session) = background(cx, out, command, cmd, made, summary)?;
         let note = match &session {
             Some(s) => format!(
-                "it runs on chickpea run's screen in session {s} (`chickpea attach {s}` shows it to the user) and goes on if this server ends; job_wait (id {job}) or job_status until it ends, then embed_p2g_links {out} or view_open {out}"
+                "it runs on chickpea run's screen in session {s} (`chickpea attach {s}` shows it to the user) and goes on if this server ends; job_wait (id {job}) or job_status until it ends, then {read}"
             ),
-            None => format!("job_wait (id {job}) or job_status until it ends, then embed_p2g_links {out}"),
+            None => format!("job_wait (id {job}) or job_status until it ends, then {read}"),
         };
         ("writes", Some(job), note)
     } else {
         cx.run_making(cmd, made, summary)?;
-        (
-            "written",
-            None,
-            format!("embed_p2g_links {out} or view_open {out} to read it"),
-        )
+        ("written", None, format!("{read} to read it"))
     };
     let mut reply = json!({
         "command": format!("chickpea {}", command_line(command)),
@@ -425,61 +519,96 @@ pub fn best_first(scores: &[f64], rows: &mut Vec<usize>, top: usize) {
     rows.sort_by(order);
 }
 
+/// A links tool's reply for the links table `file`, its genes `gene`:
+/// the `top` rows best by `score` (each shown by `row`), of all genes or
+/// those `wanted`; the number of pairs and of those matched; and the genes
+/// wanted with none.
+fn links_reply(
+    file: &str,
+    gene: &[Box<str>],
+    score: &[f64],
+    wanted: &[String],
+    top: usize,
+    row: impl Fn(usize) -> Value,
+) -> Value {
+    let want: FxHashSet<&str> = wanted.iter().map(String::as_str).collect();
+    let mut rows: Vec<usize> = (0..gene.len())
+        .filter(|&i| want.is_empty() || want.contains(&*gene[i]))
+        .collect();
+    let matched = rows.len();
+    let linked: FxHashSet<&str> = if want.is_empty() {
+        FxHashSet::default()
+    } else {
+        rows.iter().map(|&i| &*gene[i]).collect()
+    };
+    let missing: Vec<&String> = wanted
+        .iter()
+        .filter(|g| !linked.contains(g.as_str()))
+        .collect();
+    best_first(score, &mut rows, top);
+    let mut reply = json!({
+        "file": file,
+        "pairs": gene.len(),
+        "matched": matched,
+        "links": rows.into_iter().map(row).collect::<Vec<_>>(),
+    });
+    if !missing.is_empty() {
+        reply["no_links"] = json!(missing);
+    }
+    reply
+}
+
 /// A run's links, the best first: all genes', or those of `genes`.
 fn links(a: LinksArgs) -> anyhow::Result<Value> {
     // A regrouped run's links are those of the run it regrouped.
     let prefix = prefix_of(&shown_path(Path::new(&a.out)));
     let file = table(&trained_run(&prefix)?, LINKS);
     let file = shown_path(&tidy(Path::new(&file)));
-    let LinkColumns {
-        gene,
-        peak,
-        distance,
-        abc,
-        gate,
-        corr,
-        score,
-    } = read_links(&file)?;
-    let wanted: FxHashSet<&str> = a.genes.iter().map(String::as_str).collect();
-    let mut rows: Vec<usize> = (0..gene.len())
-        .filter(|&i| wanted.is_empty() || wanted.contains(&*gene[i]))
-        .collect();
-    let matched = rows.len();
-    let linked: FxHashSet<&str> = if wanted.is_empty() {
-        FxHashSet::default()
-    } else {
-        rows.iter().map(|&i| &*gene[i]).collect()
-    };
-    let missing: Vec<&String> = a
-        .genes
-        .iter()
-        .filter(|g| !linked.contains(g.as_str()))
-        .collect();
-    best_first(&score, &mut rows, a.top);
-    let links: Vec<Value> = rows
-        .into_iter()
-        .map(|i| {
-            json!({
-                "gene": gene[i],
-                "peak": peak[i],
-                "distance": distance[i] as i64,
-                "abc": abc[i],
-                "gate": gate[i],
-                "corr": corr[i],
-                "score": score[i],
-            })
+    let l = read_links(&file)?;
+    Ok(links_reply(
+        &file,
+        &l.gene,
+        &l.score,
+        &a.genes,
+        a.top,
+        |i| {
+            let mut row = json!({
+                "gene": l.gene[i],
+                "peak": l.peak[i],
+                "distance": l.distance[i] as i64,
+                "abc": l.abc[i],
+                "gate": l.gate[i],
+                "corr": l.corr[i],
+                "score": l.score[i],
+            });
+            if let Some(pip) = &l.pip {
+                row["pip"] = pip[i].into();
+            }
+            row
+        },
+    ))
+}
+
+/// A peak-to-gene run's causal links, the highest PIP first: all genes',
+/// or those of `genes`.
+fn causal_links(a: LinksArgs) -> anyhow::Result<Value> {
+    use crate::peak_to_gene::causal_links as causal;
+    let given = shown_path(Path::new(&a.out));
+    let file = causal::table(causal::prefix_of(&given), causal::LINKS);
+    let file = shown_path(&tidy(Path::new(&file)));
+    let l = causal::read_links(&file)?;
+    Ok(links_reply(&file, &l.gene, &l.pip, &a.genes, a.top, |i| {
+        json!({
+            "gene": l.gene[i],
+            "peak": l.peak[i],
+            "distance": l.distance[i] as i64,
+            "theta": l.theta[i],
+            "se": l.se[i],
+            "z": l.z[i],
+            "pip": l.pip[i],
+            "effect": l.effect[i] as i64,
         })
-        .collect();
-    let mut reply = json!({
-        "file": file,
-        "pairs": gene.len(),
-        "matched": matched,
-        "links": links,
-    });
-    if !missing.is_empty() {
-        reply["no_links"] = json!(missing);
-    }
-    Ok(reply)
+    }))
 }
 
 #[derive(Deserialize)]
@@ -527,15 +656,6 @@ impl From<OneOrMany> for Paths {
     }
 }
 
-/// A schema for [`Paths`].
-fn paths(about: &str) -> Value {
-    json!({
-        "type": ["array", "string"],
-        "items": {"type": "string"},
-        "description": about,
-    })
-}
-
 fn in_background() -> bool {
     true
 }
@@ -564,84 +684,6 @@ struct LinksArgs {
 
 fn top_links() -> usize {
     20
-}
-
-fn specs() -> Vec<ToolSpec> {
-    let path = |what: &str| json!({ "type": "string", "description": what });
-    vec![
-        ToolSpec::new(
-            "embed_p2g_flags",
-            "embed-peak-to-gene's flags, read from chickpea's command line: name, help, default, \
-             choices, and whether it is a switch. The inputs and out are embed_p2g_run's own arguments.",
-            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-        ),
-        ToolSpec::new(
-            "embed_p2g_run",
-            "Link cis peaks to genes: chickpea embed-peak-to-gene on paired RNA and ATAC counts, \
-             checked as chickpea parses it, then run as a child chickpea and kept in the \
-             project's records. A run takes minutes to hours, so it runs as a background job: \
-             the call returns the job at once, to follow with job_status / job_wait / job_cancel \
-             (background: false waits for it, for a small data set). A run is never written \
-             over. When it ends, embed_p2g_links reads its links.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "data": paths("Count files in any order, in place of rna and atac: each told RNA, ATAC or both (genes and peaks as rows of one file, a 10x multiome matrix) by its rows; RNA and ATAC files paired by the words of their names (s1_gex.h5 with s1_atac.h5), else in the order given"),
-                    "rna": paths("RNA gene counts (.zarr, .zarr.zip, .h5), one file per sample (a list, or a path for one sample); with several, cells are {barcode}@{sample}, the sample named after its files"),
-                    "atac": paths("ATAC peak counts for the same barcodes, one file per sample in rna's order; peaks named chr:start-end"),
-                    "gene_coords": path("Gene TSS table: gene, chr, tss, with a header (this or gff_file)"),
-                    "gff_file": path("GFF/GTF annotation for gene TSS (this or gene_coords)"),
-                    "batch": path("Batch labels, one per cell [default: each sample a batch]"),
-                    "groups": path("Cell groups for the per-group tables, in place of the Leiden clusters: a lupin round's manifest (.json), its argmax table, or a cell, group table; unassigned cells are in no group"),
-                    "out": path("Output prefix: {out}.links.parquet and the rest [default: results/<today>/embed_p2g]"),
-                    "flags": {"type": "object", "description": "embed-peak-to-gene's flags by name, as embed_p2g_flags lists them (a switch takes true or false; null leaves a flag at its default): {\"cis-window\": 250000}"},
-                    "background": {"type": "boolean", "description": "Run as a background job and return at once [default: true]; false waits for the run"},
-                },
-                "required": [],
-                "additionalProperties": false,
-            }),
-        ),
-        ToolSpec::new(
-            "embed_p2g_regroup",
-            "Redo a finished run's per-group tables for other cell groups (a lupin round's \
-             cell types, say) without training it again: a group's link shares need only the \
-             trained gates and the peaks' accessibility in its cells. Writes {out}.groups, \
-             cell_clusters, peak_rates and links_by_cluster, and {out}.regroup.json naming the run \
-             whose links it uses, so out opens as a run of its own (view_open, embed_p2g_links). \
-             It reads each sample's ATAC counts once, from the files the run's record names: \
-             minutes; waits unless background.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "run": path("The finished run's out prefix, or one of its tables"),
-                    "atac": paths("ATAC peak counts in place of the files the run's record ({run}.run.json, or a regrouped run's {run}.regroup.json) names, for a sample whose file has moved: each stands in for the sample its file name names (a list, or a path). A run without a record needs every sample's, in embed-peak-to-gene's order"),
-                    "groups": path("The new groups: a lupin round's manifest (.json, read for annotate.argmax), its argmax table, or a cell, group table"),
-                    "out": path("Output prefix for the regrouped run [default: results/<today>/regroup.{groups' name}]"),
-                    "background": {"type": "boolean", "description": "Run as a background job and return at once [default: false]"},
-                },
-                "required": ["run", "groups"],
-                "additionalProperties": false,
-            }),
-        ),
-        ToolSpec::new(
-            "embed_p2g_links",
-            "A finished run's embed-peak-to-gene links, highest score first: gene, peak, distance \
-             (bp, peak midpoint to TSS), abc (contact prior share), gate (the gene's share of \
-             the pair), corr (the correlation across pseudobulks of the gene's score and its peak's \
-             ATAC module's, so peaks of one module share it) and score (gate × corr). With genes, \
-             only theirs. Also the number of pairs in the run and of those matched.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "out": path("The run's out prefix, or its .links.parquet"),
-                    "genes": {"type": "array", "items": {"type": "string"}, "description": "Only these genes' links"},
-                    "top": {"type": "integer", "minimum": 1, "description": "Links to return [default: 20]"},
-                },
-                "required": ["out"],
-                "additionalProperties": false,
-            }),
-        ),
-    ]
 }
 
 #[cfg(test)]

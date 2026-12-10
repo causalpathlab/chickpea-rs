@@ -13,4 +13,4 @@ pub mod run;
 mod training_data;
 
 pub use regroup::{run_regroup, RegroupArgs};
-pub use run::{run_embed_peak_to_gene, EmbedPeakToGeneArgs};
+pub use run::{run_embed_peak_to_gene, EmbedPeakToGeneArgs, EmbeddingArgs};

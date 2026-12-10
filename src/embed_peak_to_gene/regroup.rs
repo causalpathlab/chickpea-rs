@@ -238,6 +238,7 @@ fn read_pairs(
         n_genes_placed: 0,
         n_unparsed_peaks: 0,
         n_unreached_peaks: 0,
+        pip: None,
     };
     let mut gates = Vec::with_capacity(rows.len());
     for &(_, i) in &rows {

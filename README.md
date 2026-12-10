@@ -8,6 +8,7 @@ ways: `chickpea embed-peak-to-gene` learns a joint gene, peak and cell
 embedding and reads links off it (which cis peaks co-vary with a gene);
 `chickpea peak-to-gene` fine-maps each gene's cis peaks causally, on cells
 (which cis peaks drive it; see [Causal links](#causal-links-peak-to-gene)).
+`chickpea link` runs the second, then the first over its causal links.
 
 RNA genes and ATAC peaks share one multiome feature axis, embedded like
 `senna bge --multiome`: a modality of at least `--module-only-min-rows` rows
@@ -110,6 +111,7 @@ Key options (see `chickpea embed-peak-to-gene --help` for all):
 | `--cis-window` | 500000 | max peak-midpoint distance (bp) to a TSS |
 | `--max-cis` | 200 | cap on candidate peaks per gene (nearest) |
 | `--contact-gamma`, `--contact-pseudocount` | 1, 5000 | ABC contact `(d + c)^-γ` |
+| `--links`, `--min-pip` | —, 0.1 | a peak-to-gene run (its prefix or `causal_links` table): each gene pools only its cis pairs with PIP ≥ `--min-pip`, its prior (`abc`) each pair's share of the gene's PIP, in place of the ABC contact |
 | `--mix` | 0.5 | share of each gene's score taken from its cis peaks (0 = exact likelihood) |
 | `--align-weight` | 0.1 | weight of the gene-to-cis-peak alignment per unit (0 = off) |
 | `--weight-decay` | 1e-4 | L2 decay on the gene and peak embedding rows, never the pseudobulks (0 = off) |
@@ -127,7 +129,7 @@ Outputs, all `{out}.*.parquet`, and the run's record `{out}.run.json`:
 
 | File | Contents |
 |------|----------|
-| `links` | one row per kept cis pair: `gene`, `peak`, `distance`, `abc`, `gate` (the trained `w`; `0` for a closed pair), `corr` (the evidence), `score` (`gate × corr`; rank links by this), `gene_idx`, `peak_idx` |
+| `links` | one row per kept cis pair: `gene`, `peak`, `distance`, `abc`, `gate` (the trained `w`; `0` for a closed pair), `corr` (the evidence), `score` (`gate × corr`; rank links by this), `gene_idx`, `peak_idx`; with `--links`, `pip` too |
 | `links_by_cluster` | `gene_idx`, `peak_idx`, `cluster`, `gate`, `abc`: shares within each cell group (indices into the RNA / peak axes) |
 | `groups`, `peak_rates` | each group's `cluster` number, name and cells; each peak's accessibility in all cells and in each group |
 | `genes` | `gene`, `chromosome`, `tss` |
@@ -167,9 +169,11 @@ Protocol on stdio:
 | `embed_p2g_run` | runs embed-peak-to-gene as a child `chickpea`, checked first, as a background job by default (follow it with `job_status` / `job_wait`); never writes over a run |
 | `embed_p2g_links` | a run's links, highest `score` first, for all genes or the ones named |
 | `embed_p2g_regroup` | a finished run's per-group tables for other cell groups, as `chickpea regroup` |
+| `p2g_flags`, `p2g_run`, `p2g_links` | the same for peak-to-gene: its flags, a run, and its causal links, highest `pip` first |
+| `link_flags`, `link_run` | the same for `chickpea link` (read its links with `p2g_links` and `embed_p2g_links`) |
 | `view_open` | opens a run to look at: its genes, peaks and cell groups |
 | `view_genome` | the genes ranked genome-wide, as a figure (PNG or text) and a table |
-| `view_locus` | one gene's locus, as a figure (PNG or text) and its candidates |
+| `view_locus` | one gene's locus, as a figure (PNG or text) and its candidates, with their PIP when the run took causal links |
 | `view_export` | the locus or genome-wide figure as PDF and/or PNG |
 
 Outputs the agent does not name go to `results/<today>/` under the project (the
@@ -249,6 +253,27 @@ all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`
 | `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, and `ess` (effective cells of the thinner arm; no effect below `--min-ess`) |
 | `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds`, `cutoff`, and why it was `skipped` |
 | `causal_rounds` | with `--write-rounds`: every round's estimates |
+
+### Causal links as the embedding's prior
+
+`embed-peak-to-gene --links out/p2g` takes a peak-to-gene run's links in
+place of the ABC contact: each gene pools only its cis pairs with PIP of at
+least `--min-pip` (0.1), its prior each pair's share of the gene's PIP
+(written as `abc`, and the PIP as `pip`); a gene with no such pair pools
+nothing. The causal step
+never reads the embedding, so nothing goes round in a circle.
+`chickpea link` runs both under one prefix, peak-to-gene's flags and the
+embedding's together (`chickpea link --help`), each step writing its own
+tables and record:
+
+```bash
+chickpea link \
+  --rna sim.rna.zarr --atac sim.atac.zarr \
+  --gene-coords sim.gene_coords.tsv.gz \
+  -o out/link
+```
+
+`chickpea view out/link` shows each link's PIP beside its score.
 
 ## Installation
 

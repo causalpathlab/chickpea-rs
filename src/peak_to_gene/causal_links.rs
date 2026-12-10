@@ -12,7 +12,8 @@
 //! - `causal_rounds` (with `--write-rounds`): every round's estimates.
 
 use super::selection_rounds::{FineMap, RoundStats};
-use legume_numeric::matrix::parquet::{write_table, Column};
+use crate::run_record::RUN_JSON;
+use legume_numeric::matrix::parquet::{read_table_columns, write_table, Column};
 
 pub const LINKS: &str = "causal_links";
 pub const EFFECTS: &str = "causal_effects";
@@ -34,6 +35,69 @@ pub fn record_prefix(out: &str) -> String {
 #[must_use]
 pub fn table(out: &str, stem: &str) -> String {
     format!("{out}.{stem}.parquet")
+}
+
+/// A run's out prefix, given it, one of its tables or its record.
+#[must_use]
+pub fn prefix_of(given: &str) -> &str {
+    OUTPUT_STEMS
+        .iter()
+        .chain([&ROUNDS])
+        .find_map(|stem| given.strip_suffix(&format!(".{stem}.parquet")))
+        .or_else(|| given.strip_suffix(&format!(".causal.{RUN_JSON}")))
+        .unwrap_or(given)
+}
+
+/// A run's `causal_links` as the table has them, a row per cis pair.
+#[derive(Clone, Debug, Default)]
+pub struct CausalLinkColumns {
+    pub gene: Vec<Box<str>>,
+    pub peak: Vec<Box<str>>,
+    /// |peak midpoint − TSS| in bp.
+    pub distance: Vec<f64>,
+    pub theta: Vec<f64>,
+    pub se: Vec<f64>,
+    pub z: Vec<f64>,
+    pub pip: Vec<f64>,
+    /// The credible set holding the peak, -1 for none.
+    pub effect: Vec<f64>,
+}
+
+/// The causal links of the run at `out` (its prefix, one of its tables or
+/// its record): the genes fine-mapped, a row per cis pair.
+///
+/// # Errors
+/// A missing or malformed table.
+pub fn read_links(out: &str) -> anyhow::Result<CausalLinkColumns> {
+    let path = table(prefix_of(out), LINKS);
+    let (s, n) = read_table_columns(
+        &path,
+        &["gene", "peak"],
+        &["distance", "theta", "se", "z", "pip", "effect"],
+    )
+    .map_err(|e| anyhow::anyhow!("{path}: {e:#}"))?;
+    let (Ok([gene, peak]), Ok([distance, theta, se, z, pip, effect])) =
+        (<[_; 2]>::try_from(s), <[_; 6]>::try_from(n))
+    else {
+        unreachable!("the columns asked for")
+    };
+    Ok(CausalLinkColumns {
+        gene,
+        peak,
+        distance,
+        theta,
+        se,
+        z,
+        pip,
+        effect,
+    })
+}
+
+/// Whether a peak-to-gene run is at `prefix` (or the run `prefix` names
+/// by one of its files).
+#[must_use]
+pub fn is_run(prefix: &str) -> bool {
+    std::path::Path::new(&table(prefix_of(prefix), LINKS)).exists()
 }
 
 /// One gene's fine-mapping, as its tables need it.
@@ -293,4 +357,22 @@ fn write_rounds<'a>(
             ("selectable".into(), Column::I32(&selectable)),
         ]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_runs_prefix_is_found_from_any_of_its_files() {
+        for given in [
+            "out/r",
+            "out/r.causal_links.parquet",
+            "out/r.causal_genes.parquet",
+            "out/r.causal_rounds.parquet",
+            "out/r.causal.run.json",
+        ] {
+            assert_eq!(prefix_of(given), "out/r", "{given}");
+        }
+    }
 }

@@ -538,19 +538,28 @@ fn locus(f: &mut Frame, s: &Screen, area: Rect, look: &Look) {
         .map(|l| l.get(m).abs())
         .fold(0f32, f32::max)
         .max(f32::MIN_POSITIVE);
-    let bar_w = (area.width as usize).saturating_sub(70).clamp(4, 40);
+    // PIP, when the run took causal links: a column more before the bar.
+    let pip_col = if links.iter().any(|l| l.pip.is_some()) {
+        "     pip"
+    } else {
+        ""
+    };
+    let bar_w = (area.width as usize)
+        .saturating_sub(70 + pip_col.len())
+        .clamp(4, 40);
     let mut lines = vec![Line::styled(
         format!(
-            "{:<28} {:>9} {:>7} {:>7} {:>7} {:>7}",
+            "{:<28} {:>9} {:>7} {:>7} {:>7} {:>7}{pip_col}",
             "peak", "distance", "score", "gate", "corr", "abc"
         ),
         look.bold,
     )];
     lines.extend(links.iter().map(|l| {
         let filled = ((l.get(m).abs() / top) * bar_w as f32).round() as usize;
+        let pip = l.pip.map_or(String::new(), |p| format!("{p:>7.3} "));
         Line::from(vec![
             Span::raw(format!(
-                "{:<28} {:>9} {:>7.3} {:>7.3} {:>7.3} {:>7.3} ",
+                "{:<28} {:>9} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {pip}",
                 l.peak.chars().take(28).collect::<String>(),
                 l.distance,
                 l.score,

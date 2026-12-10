@@ -31,7 +31,7 @@ mod selection_rounds;
 
 pub use peak_exposures::{Confounders, PeakExposures, SparseCounts};
 pub use propensity_logistic::LogitParams;
-pub use run::{run_peak_to_gene, PeakToGeneArgs};
+pub use run::{run_peak_to_gene, FineMapArgs, PeakToGeneArgs};
 pub use selection_rounds::{
     bonferroni_cutoff, fine_map_gene, BreakPointStats, FineMap, FineMapParams, GeneInput,
     RoundStats,

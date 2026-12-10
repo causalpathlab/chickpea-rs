@@ -167,3 +167,25 @@ fn peaks_fall_in_chromosome_window_blocks() {
     assert_eq!(b[5], b[6]);
     assert!(b[..5].iter().all(|&x| x != b[5]));
 }
+
+#[test]
+fn a_prior_keeps_each_genes_pairs_above_min_as_shares() {
+    use chickpea::cis_candidates::pairs_from_pips;
+    let genes: Vec<Box<str>> = ["g1", "g2", "g3"].map(Into::into).to_vec();
+    let peaks: Vec<Box<str>> = ["p1", "p2", "p3"].map(Into::into).to_vec();
+    let prior = [
+        ("g1", "p3", 30, 0.6),
+        ("g1", "p1", 10, 0.2),
+        ("g1", "p2", 20, 0.05), // below min
+        ("g2", "p2", 5, 0.01),  // g2 keeps nothing
+        ("g9", "p1", 5, 0.9),   // not a gene of the run
+    ];
+    let (pairs, unmatched) = pairs_from_pips(&genes, &peaks, prior, 0.1);
+    assert_eq!(unmatched, 1);
+    assert_eq!(peaks_of(&pairs, 0), [0, 2]);
+    assert_eq!(pairs.dist[pairs.gene(0)], [10, 30]);
+    let w = &pairs.weight[pairs.gene(0)];
+    assert!((w[0] - 0.25).abs() < 1e-6 && (w[1] - 0.75).abs() < 1e-6);
+    assert!(pairs.gene(1).is_empty() && pairs.gene(2).is_empty());
+    assert_eq!((pairs.n_genes_placed, pairs.n_unreached_peaks), (1, 1));
+}

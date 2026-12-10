@@ -126,6 +126,8 @@ pub struct Link {
     pub gate: f32,
     pub corr: f32,
     pub abc: f32,
+    /// Its PIP among the gene's causal links, when the run has them.
+    pub pip: Option<f32>,
 }
 
 impl Link {
@@ -266,6 +268,8 @@ pub struct Run {
     gate: Vec<f32>,
     corr: Vec<f32>,
     abc: Vec<f32>,
+    /// Each link's causal PIP, when the run took causal links (`--links`).
+    pip: Option<Vec<f32>>,
     /// Every peak the run names (linked, or in its `peaks`), and where it
     /// is, when it has a place.
     peaks: Vec<Box<str>>,
@@ -393,6 +397,7 @@ impl Locus {
                     gate: score,
                     corr: 1.0,
                     abc: score,
+                    pip: None,
                 })
                 .collect(),
             peaks: Vec::new(),

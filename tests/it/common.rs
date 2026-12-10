@@ -79,6 +79,7 @@ impl Fixture {
             batch_file: None,
             gene_positions: &self.genes,
             kernel: &self.kernel,
+            cis_pairs: None,
             work_prefix: &self.work,
         }
     }
@@ -110,18 +111,23 @@ pub fn assert_ok(st: &std::process::Output) {
 /// a window that reaches each gene's own peaks only, then `extra`; the out
 /// prefix.
 pub fn run_embed_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
+    let (mut cmd, out) = embed_p2g_cmd(dir, extra);
+    assert_ok(&cmd.output().unwrap());
+    out
+}
+
+/// embed-peak-to-gene's command line on the fixture written in `dir`,
+/// with `extra` flags, and its out prefix.
+pub fn embed_p2g_cmd(dir: &std::path::Path, extra: &[&str]) -> (std::process::Command, String) {
     let (rna, atac) = write_fixture(dir);
     let genes = write_gene_coords(dir);
     let out = dir.join("run").to_string_lossy().into_owned();
-    let st = chickpea()
-        .args(["embed-peak-to-gene", "--rna", &rna, "--atac", &atac])
+    let mut cmd = chickpea();
+    cmd.args(["embed-peak-to-gene", "--rna", &rna, "--atac", &atac])
         .args(["--gene-coords", &genes, "--cis-window", "10000", "-o", &out])
         .args(small())
-        .args(extra)
-        .output()
-        .unwrap();
-    assert_ok(&st);
-    out
+        .args(extra);
+    (cmd, out)
 }
 
 pub const N_GENES: usize = 24;
