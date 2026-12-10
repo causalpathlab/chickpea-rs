@@ -1,12 +1,14 @@
-//! `chickpea link`: peak-to-gene, then embed-peak-to-gene with its causal
-//! links as the gate prior (`--links`), under one output prefix. Both
+//! `chickpea link`: peak-to-gene natto, then embed-peak-to-gene with its
+//! causal links as the gate prior (`--links`), under one output prefix. Both
 //! steps keep their own tables and records there, and each stays runnable
 //! alone.
 
 use crate::common::*;
 use crate::embed_peak_to_gene::{run_embed_peak_to_gene, EmbedPeakToGeneArgs, EmbeddingArgs};
 use crate::paired_inputs::{CisWindowArgs, PairedInputArgs};
-use crate::peak_to_gene::{run_peak_to_gene, FineMapArgs, PeakToGeneArgs};
+use crate::peak_to_gene::{
+    run_natto, ConfounderArgs, FineMapArgs, NattoArgs, PeakToGeneArgs, BLOCK_GENES,
+};
 
 #[derive(Args, Debug)]
 pub struct LinkArgs {
@@ -16,8 +18,21 @@ pub struct LinkArgs {
     #[command(flatten)]
     pub cis: CisWindowArgs,
 
-    #[command(flatten, next_help_heading = "Causal fine-mapping (peak-to-gene)")]
+    #[command(flatten, next_help_heading = "Confounders (peak-to-gene natto)")]
+    pub confounders: ConfounderArgs,
+
+    #[command(
+        flatten,
+        next_help_heading = "Causal fine-mapping (peak-to-gene natto)"
+    )]
     pub fine_map: FineMapArgs,
+
+    #[arg(
+        long,
+        default_value_t = BLOCK_GENES,
+        help = "Consecutive genes read together, sharing their cis peaks"
+    )]
+    pub block_genes: usize,
 
     #[command(flatten, next_help_heading = "Embedding (embed-peak-to-gene)")]
     pub embedding: EmbeddingArgs,
@@ -39,15 +54,19 @@ pub struct LinkArgs {
 impl LinkArgs {
     /// The causal step.
     #[must_use]
-    pub fn peak_to_gene(&self) -> PeakToGeneArgs {
-        PeakToGeneArgs {
-            inputs: self.inputs.clone(),
-            cis: self.cis.clone(),
+    pub fn peak_to_gene(&self) -> NattoArgs {
+        NattoArgs {
+            common: PeakToGeneArgs {
+                inputs: self.inputs.clone(),
+                cis: self.cis.clone(),
+                // Every gene: the embedding is genome-wide.
+                region: None,
+                block_genes: self.block_genes,
+                seed: self.seed,
+                out: self.out.clone(),
+            },
+            confounders: self.confounders.clone(),
             fine_map: self.fine_map.clone(),
-            // Every gene: the embedding is genome-wide.
-            region: None,
-            seed: self.seed,
-            out: self.out.clone(),
         }
     }
 
@@ -71,7 +90,7 @@ impl LinkArgs {
     /// Every file a run with output prefix `out` may write: both steps'.
     #[must_use]
     pub fn outputs_of(out: &str) -> Vec<std::path::PathBuf> {
-        let mut made = PeakToGeneArgs::outputs_of(out);
+        let mut made = NattoArgs::outputs_of(out);
         made.extend(EmbedPeakToGeneArgs::outputs_of(out));
         made
     }
@@ -92,9 +111,9 @@ impl LinkArgs {
 /// Run peak-to-gene, then the embedding over its causal links.
 pub fn run_link(args: &LinkArgs) -> anyhow::Result<()> {
     info!(
-        "link: peak-to-gene, then embed-peak-to-gene --links {}",
+        "link: peak-to-gene natto, then embed-peak-to-gene --links {}",
         args.out
     );
-    run_peak_to_gene(&args.peak_to_gene())?;
+    run_natto(&args.peak_to_gene())?;
     run_embed_peak_to_gene(&args.embed())
 }

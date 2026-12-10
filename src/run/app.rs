@@ -102,10 +102,7 @@ impl App {
                 .unwrap_or(step.inputs.len())
         };
         form.fields.sort_by_key(|f| (f.advanced, first(&f.long)));
-        let line: Vec<String> = std::iter::once(step.name.to_string())
-            .chain(argv.iter().cloned())
-            .collect();
-        let m = legume_tui::form::parse(&cmd, &line).ok();
+        let m = super::parse(step, &cmd, argv).ok();
         if let Some(m) = &m {
             form.prefill(m);
         }
@@ -198,9 +195,7 @@ impl App {
             Some(given) => given.to_vec(),
             None => self.argv(),
         };
-        std::iter::once(self.step.name.to_string())
-            .chain(argv)
-            .collect()
+        self.step.line(&argv)
     }
 
     fn recheck(&mut self) {
@@ -720,7 +715,8 @@ mod tests {
         path
     }
 
-    /// `step`'s name, then `argv`.
+    /// `step`'s line as clap parses it: a word for the program's name,
+    /// then `argv`.
     fn line(step: &Step, argv: &[String]) -> Vec<String> {
         std::iter::once(step.name.to_string())
             .chain(argv.iter().cloned())
@@ -754,12 +750,12 @@ mod tests {
         ]);
         let mut app = App::new(&STEPS[0], &argv);
         // Unedited, it is the line given, word for word, and checked as it.
-        assert_eq!(app.command(), line(&STEPS[0], &argv));
+        assert_eq!(app.command(), STEPS[0].line(&argv));
         assert!(app.check.is_ok(), "{:?}", app.check);
         let shown = screen(&app);
         assert!(shown.contains("runs as given"), "{shown}");
         settle(&mut app);
-        assert_eq!(app.command(), line(&STEPS[0], &argv));
+        assert_eq!(app.command(), STEPS[0].line(&argv));
         // The files cannot be read: said, and not guessed at.
         assert!(app.data.as_ref().unwrap().pairs.is_empty());
         let note = app.note.clone().unwrap_or_default();
@@ -809,7 +805,7 @@ mod tests {
         ]);
         let app = App::new(step, &argv);
         assert_eq!(app.as_given(), Some(argv.as_slice()));
-        assert_eq!(app.command(), line(step, &argv));
+        assert_eq!(app.command(), step.line(&argv));
         // The form's row splits it: the line given is what runs.
         assert_ne!(app.argv(), argv);
     }
@@ -827,7 +823,7 @@ mod tests {
         app.editing = Some("elsewhere".into());
         key(&mut app, KeyCode::Enter);
         assert!(app.as_given().is_none());
-        assert_eq!(app.command(), line(step, &app.argv()));
+        assert_eq!(app.command(), step.line(&app.argv()));
         assert!(app.command().contains(&"elsewhere".to_string()));
         // Changed back, it stays edited.
         app.editing = Some("o".into());
@@ -838,14 +834,14 @@ mod tests {
         let mut app = App::new(step, &argv);
         app.at = app.form.fields.iter().position(Field::is_default).unwrap();
         key(&mut app, KeyCode::Char('d'));
-        assert_eq!(app.command(), line(step, &app.argv()));
+        assert_eq!(app.command(), step.line(&app.argv()));
 
         // A row changed by any way, the screen's own keys aside: the next
         // tick sees it.
         let mut app = App::new(step, &argv);
         let i = at(&app, "groups").unwrap();
         app.form.fields[i].set_text("h");
-        assert_eq!(app.command(), line(step, &app.argv()));
+        assert_eq!(app.command(), step.line(&app.argv()));
         app.tick();
         assert!(app.given.is_none());
 
@@ -861,11 +857,11 @@ mod tests {
             "o",
         ]);
         let mut app = App::new(&STEPS[0], &p2g);
-        assert_eq!(app.command(), line(&STEPS[0], &p2g));
+        assert_eq!(app.command(), STEPS[0].line(&p2g));
         app.pane = Pane::Data;
         key(&mut app, KeyCode::Char('x'));
         assert!(app.data.as_ref().unwrap().pairs.is_empty());
-        assert_eq!(app.command(), line(&STEPS[0], &app.argv()));
+        assert_eq!(app.command(), STEPS[0].line(&app.argv()));
         assert!(app.check.is_err());
         assert!(!app.command().contains(&"--rna".to_string()));
     }
@@ -889,7 +885,7 @@ mod tests {
             ])]
         );
         assert_eq!(app.as_given(), Some(argv.as_slice()));
-        assert_eq!(app.command(), line(&STEPS[0], &argv));
+        assert_eq!(app.command(), STEPS[0].line(&argv));
 
         // An edit made while they are read is one still once they are in.
         let mut app = App::new(&STEPS[0], &argv);

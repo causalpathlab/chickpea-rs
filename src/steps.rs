@@ -7,16 +7,18 @@
 use crate::embed_peak_to_gene::link_tables::{is_run, prefix_of};
 use crate::embed_peak_to_gene::{EmbedPeakToGeneArgs, RegroupArgs};
 use crate::link::LinkArgs;
-use crate::peak_to_gene::PeakToGeneArgs;
+use crate::peak_to_gene::scored_run::ScoredMethodArgs;
+use crate::peak_to_gene::{CorrBgArgs, NattoArgs, OlsArgs, PeakToGeneArgs, ScoredMethod};
 use clap::{Arg, ArgMatches, Args, Command, FromArgMatches, ValueHint};
 use legume_mcp::cli::settable;
 use std::path::{Path, PathBuf};
 
 /// A step chickpea runs: its subcommand and what it writes.
 pub struct Step {
-    /// The subcommand, as typed after `chickpea`.
+    /// The subcommand, as typed after `chickpea`: its words, by spaces
+    /// (`peak-to-gene natto`).
     pub name: &'static str,
-    /// Its other names on the command line.
+    /// Its other names on the command line, so typed.
     pub aliases: &'static [&'static str],
     /// What it does, in a line.
     pub about: &'static str,
@@ -37,6 +39,17 @@ impl Step {
     pub fn command(&self) -> Command {
         (self.build)(self.name)
     }
+
+    /// The line that runs it with `argv` (its flags), as typed after
+    /// `chickpea`: its name's words, then `argv`.
+    #[must_use]
+    pub fn line(&self, argv: &[String]) -> Vec<String> {
+        self.name
+            .split(' ')
+            .map(String::from)
+            .chain(argv.iter().cloned())
+            .collect()
+    }
 }
 
 /// embed-peak-to-gene's other names on the command line.
@@ -56,16 +69,66 @@ pub const EMBED_P2G: Step = Step {
 /// peak-to-gene's other names on the command line.
 pub const P2G_ALIASES: [&str; 1] = ["p2g"];
 
-/// peak-to-gene: causal cis links.
-pub const P2G: Step = Step {
-    name: "peak-to-gene",
-    aliases: &P2G_ALIASES,
-    about: "Causal cis links: fine-map each gene's cis peaks on cells",
-    build: built::<PeakToGeneArgs>,
-    outputs: p2g_outputs,
-    inputs: &["gene-coords", "gff-file", "batch", "out"],
+/// What every peak-to-gene method reads and writes, listed first.
+const P2G_INPUTS: &[&str] = &["gene-coords", "gff-file", "batch", "out"];
+
+/// peak-to-gene natto: causal cis links.
+pub const P2G_NATTO: Step = Step {
+    name: "peak-to-gene natto",
+    aliases: &["p2g natto"],
+    about: "Causal cis links: fine-map each gene's cis peaks on cells (NATTO)",
+    build: built::<NattoArgs>,
+    outputs: natto_outputs,
+    inputs: P2G_INPUTS,
     data: true,
 };
+
+/// The step `peak-to-gene {$word}` (alias `p2g {$word}`), the method
+/// `$method` with arguments `$args`.
+macro_rules! scored_step {
+    ($word:literal, $about:literal, $args:ty, $method:expr) => {
+        Step {
+            name: concat!("peak-to-gene ", $word),
+            aliases: &[concat!("p2g ", $word)],
+            about: $about,
+            build: built::<$args>,
+            outputs: |m| scored_outputs($method, &<$args>::from_arg_matches(m)?),
+            inputs: P2G_INPUTS,
+            data: true,
+        }
+    };
+}
+
+pub const P2G_SCARLINK: Step = scored_step!(
+    "scarlink",
+    "SCARlink's gene model over each gene's cis peaks",
+    PeakToGeneArgs,
+    ScoredMethod::Scarlink
+);
+pub const P2G_OLS: Step = scored_step!(
+    "ols",
+    "Least squares of expression on each cis peak, adjusted for the confounders",
+    OlsArgs,
+    ScoredMethod::Ols
+);
+pub const P2G_CORR: Step = scored_step!(
+    "corr",
+    "Correlation of expression and accessibility over cells",
+    PeakToGeneArgs,
+    ScoredMethod::Corr
+);
+pub const P2G_CORR_BG: Step = scored_step!(
+    "corr-bg",
+    "Correlation against matched background peaks, as Signac's LinkPeaks",
+    CorrBgArgs,
+    ScoredMethod::CorrBg
+);
+pub const P2G_ABC: Step = scored_step!(
+    "abc",
+    "The ABC contact share of each cis pair: distance alone",
+    PeakToGeneArgs,
+    ScoredMethod::Abc
+);
 
 /// link: peak-to-gene, then the embedding over its causal links.
 pub const LINK: Step = Step {
@@ -90,17 +153,40 @@ pub const REGROUP: Step = Step {
 };
 
 /// The steps, in the order `chickpea run` offers them.
-pub const STEPS: &[Step] = &[EMBED_P2G, REGROUP, P2G, LINK];
+pub const STEPS: &[Step] = &[
+    EMBED_P2G,
+    REGROUP,
+    P2G_NATTO,
+    P2G_SCARLINK,
+    P2G_OLS,
+    P2G_CORR,
+    P2G_CORR_BG,
+    P2G_ABC,
+    LINK,
+];
 
-/// The step named `name` (a subcommand or one of its aliases).
+/// The step named `name` (a subcommand or one of its aliases, its words
+/// by spaces).
 pub fn step(name: &str) -> anyhow::Result<&'static Step> {
     STEPS
         .iter()
         .find(|s| s.name == name || s.aliases.contains(&name))
-        .ok_or_else(|| {
-            let names: Vec<&str> = STEPS.iter().map(|s| s.name).collect();
-            anyhow::anyhow!("no step {name:?}: one of {}", names.join(", "))
-        })
+        .ok_or_else(|| no_step(name))
+}
+
+/// The step a line (as typed after `chickpea`) runs, and its flags: the
+/// step whose name, or one of its aliases, the line's first words spell
+/// (two at most: `peak-to-gene natto`).
+pub fn step_of_line(line: &[String]) -> anyhow::Result<(&'static Step, &[String])> {
+    (1..=line.len().min(2))
+        .rev()
+        .find_map(|k| Some((step(&line[..k].join(" ")).ok()?, &line[k..])))
+        .ok_or_else(|| no_step(line.first().map_or("", String::as_str)))
+}
+
+fn no_step(name: &str) -> anyhow::Error {
+    let names: Vec<&str> = STEPS.iter().map(|s| s.name).collect();
+    anyhow::anyhow!("no step {name:?}: one of {}", names.join(", "))
 }
 
 /// The command line of `A`, built, named `name`.
@@ -119,12 +205,22 @@ pub fn embed_p2g_outputs(m: &ArgMatches) -> anyhow::Result<Vec<PathBuf>> {
     Ok(args.outputs())
 }
 
-/// The files a peak-to-gene line, parsed as `m`,
-/// writes: checked as before a run, its `--rna` and `--atac` paired.
-pub fn p2g_outputs(m: &ArgMatches) -> anyhow::Result<Vec<PathBuf>> {
-    let args = PeakToGeneArgs::from_arg_matches(m)?;
-    args.inputs.check_pairs()?;
+/// The files a peak-to-gene natto line, parsed as `m`, writes: checked as
+/// before a run, its `--rna` and `--atac` paired.
+pub fn natto_outputs(m: &ArgMatches) -> anyhow::Result<Vec<PathBuf>> {
+    let args = NattoArgs::from_arg_matches(m)?;
+    args.common.inputs.check_pairs()?;
     Ok(args.outputs())
+}
+
+/// The files a line of `method` with arguments `args` writes: checked as
+/// before a run, its `--rna` and `--atac` paired.
+fn scored_outputs(
+    method: ScoredMethod,
+    args: &impl ScoredMethodArgs,
+) -> anyhow::Result<Vec<PathBuf>> {
+    args.common().inputs.check_pairs()?;
+    Ok(args.outputs(method))
 }
 
 /// The files a link line, parsed as `m`, writes: both steps' files,
@@ -225,8 +321,26 @@ mod tests {
     #[test]
     fn a_step_is_found_by_its_alias() {
         assert_eq!(step("embed-p2g").unwrap().name, "embed-peak-to-gene");
-        assert_eq!(step("p2g").unwrap().name, "peak-to-gene");
+        assert_eq!(step("p2g natto").unwrap().name, "peak-to-gene natto");
         assert!(step("nope").is_err());
+        let line: Vec<String> = ["p2g", "corr-bg", "--rna", "r"].map(String::from).into();
+        let (s, argv) = step_of_line(&line).unwrap();
+        assert_eq!(s.name, "peak-to-gene corr-bg");
+        assert_eq!(argv, ["--rna", "r"]);
+        let line: Vec<String> = ["embed-p2g", "--rna", "r"].map(String::from).into();
+        assert_eq!(step_of_line(&line).unwrap().0.name, "embed-peak-to-gene");
+        assert!(step_of_line(&["peak-to-gene".into()]).is_err());
+        // each method's alias is peak-to-gene's
+        for s in STEPS {
+            if let Some(word) = s.name.strip_prefix("peak-to-gene ") {
+                assert_eq!(
+                    s.aliases,
+                    [format!("{} {word}", P2G_ALIASES[0])],
+                    "{}",
+                    s.name
+                );
+            }
+        }
     }
 
     #[test]

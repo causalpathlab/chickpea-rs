@@ -1,4 +1,4 @@
-//! The `scarlink` baseline: SCARlink's gene model (Mitra et al., Nat Genet
+//! `peak-to-gene scarlink`: SCARlink's gene model (Mitra et al., Nat Genet
 //! 2024) over a gene's cis peaks in place of its 500 bp tiles, on the same
 //! cells as the causal fine-mapping.
 //!

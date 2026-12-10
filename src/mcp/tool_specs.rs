@@ -1,6 +1,7 @@
 //! The tools `chickpea mcp` lists, with their arguments.
 
-use super::{Runnable, EMBED_RUN, LINK_RUN, P2G_RUN};
+use super::{Runnable, RUNNABLE};
+use crate::peak_to_gene::ScoredMethod;
 use legume_mcp::ToolSpec;
 use serde_json::{json, Value};
 
@@ -17,9 +18,9 @@ fn paths(about: &str) -> Value {
     })
 }
 
-/// A step's two tools, `{tool}_flags` and `{tool}_run`: what a run does
-/// (`about`) and what its out prefix names (`out`).
-fn run_tools(r: &Runnable, about: &str, out: &str) -> [ToolSpec; 2] {
+/// A step's two tools, `{tool}_flags` and `{tool}_run`.
+fn run_tools(r: &Runnable) -> [ToolSpec; 2] {
+    let (about, out) = (r.about, r.writes);
     let (flags_tool, run_tool) = (format!("{}_flags", r.tool), format!("{}_run", r.tool));
     let flags = ToolSpec::new(
         &flags_tool,
@@ -65,27 +66,19 @@ fn run_tools(r: &Runnable, about: &str, out: &str) -> [ToolSpec; 2] {
     [flags, run]
 }
 
+/// The peak-to-gene methods by name: natto, then those that score pairs.
+fn p2g_methods() -> Vec<&'static str> {
+    std::iter::once("natto")
+        .chain(ScoredMethod::ALL.map(ScoredMethod::name))
+        .collect()
+}
+
 /// Every tool but the viewer's.
 pub(super) fn specs() -> Vec<ToolSpec> {
     let mut specs = Vec::new();
-    specs.extend(run_tools(
-        &EMBED_RUN,
-        "Link cis peaks to genes: chickpea embed-peak-to-gene on paired RNA and ATAC counts",
-        "{out}.links.parquet and the rest",
-    ));
-    specs.extend(run_tools(
-        &P2G_RUN,
-        "Causal cis links: chickpea peak-to-gene, fine-mapping each gene's cis peaks on the \
-         cells of paired RNA and ATAC counts (PIPs and credible sets)",
-        "{out}.causal_links.parquet and the rest",
-    ));
-    specs.extend(run_tools(
-        &LINK_RUN,
-        "Causal cis links, then the embedding with them as its gate prior: chickpea link \
-         runs peak-to-gene, then embed-peak-to-gene --links, under one out prefix (its flags \
-         both steps')",
-        "both steps' tables",
-    ));
+    for r in RUNNABLE {
+        specs.extend(run_tools(r));
+    }
     specs.extend([
         ToolSpec::new(
             "embed_p2g_regroup",
@@ -129,15 +122,18 @@ pub(super) fn specs() -> Vec<ToolSpec> {
         ),
         ToolSpec::new(
             "p2g_links",
-            "A finished peak-to-gene run's causal links, highest PIP first: gene, peak, distance \
-             (bp, peak midpoint to TSS), theta and se (the peak's effect on the gene's \
-             expression, adjusted for every selected effect), z (joint Wald), pip, and effect \
-             (the credible set holding the peak, -1 for none). With genes, only theirs. Also \
-             the number of pairs in the run and of those matched.",
+            "A finished peak-to-gene run's links, the best first. natto's (causal), highest \
+             PIP first: gene, peak, distance (bp, peak midpoint to TSS), theta and se (the \
+             peak's effect on the gene's expression, adjusted for every selected effect), z \
+             (joint Wald), pip, and effect (the credible set holding the peak, -1 for none). \
+             The other methods': gene, peak, distance, score and z (scarlink's fit too), \
+             highest |z| first (abc and scarlink: highest score). With genes, only theirs. \
+             Also the number of pairs in the run and of those matched.",
             json!({
                 "type": "object",
                 "properties": {
-                    "out": path("The run's out prefix, or its .causal_links.parquet"),
+                    "out": path("The run's out prefix, or one of its links tables (.causal_links.parquet, .scarlink_links.parquet, ...)"),
+                    "method": {"type": "string", "enum": p2g_methods(), "description": "The method whose run out is, when out is a prefix [default: natto]"},
                     "genes": {"type": "array", "items": {"type": "string"}, "description": "Only these genes' links"},
                     "top": {"type": "integer", "minimum": 1, "description": "Links to return [default: 20]"},
                 },
