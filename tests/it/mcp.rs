@@ -500,7 +500,7 @@ fn paths_given_as_flags_are_from_the_project_and_inputs_must_exist() {
     flags["qc-report"] = json!("qc.tsv");
     args["flags"] = flags;
     let ran = s.call("embed_p2g_run", args).unwrap();
-    let report = dir.path().join("qc.tsv");
+    let report = dir.path().canonicalize().unwrap().join("qc.tsv");
     let command = ran["command"].as_str().unwrap();
     assert!(
         command.contains(&format!("--qc-report={}", report.display())),
