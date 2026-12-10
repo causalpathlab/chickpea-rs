@@ -30,7 +30,6 @@ jobs:
         features: ['', '--no-default-features']
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/system-deps
       - uses: dtolnay/rust-toolchain@1.94
         with:
           components: clippy
@@ -47,7 +46,6 @@ jobs:
         features: ['', '--no-default-features']
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/system-deps
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -59,9 +57,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/system-deps
-        with:
-          hdf5: 'true'
+      # Only the hdf5 feature links a system library. Every other job builds
+      # on the runner as it comes: zstd, lz4 and zlib from their bundled
+      # sources with its C compiler, bzip2 and lzma in pure Rust.
+      - name: libhdf5-dev
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libhdf5-dev
+          # Debian splits HDF5 across prefixes, so HDF5_DIR can't be set to
+          # one directory. hdf5-metno-sys finds it via pkg-config instead.
+          pkg-config --exists hdf5-serial || pkg-config --exists hdf5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets --features hdf5
@@ -72,7 +78,6 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/system-deps
       - uses: dtolnay/rust-toolchain@1.91
       - uses: Swatinem/rust-cache@v2
       - run: cargo check
