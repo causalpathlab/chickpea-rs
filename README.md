@@ -297,6 +297,9 @@ peak from its neighbours (pseudobulks would average it away).
   variance about `m`: a variance from each cell's own residual (the
   sandwich) ties the error to the estimate when a peak is open in few
   cells and expression is mostly zero, and the null z then skews negative.
+  The variance under no effect leans it positive there instead: zeros hurt
+  most, as the effect averages mostly zeros and a few large values over
+  the few exposed cells (see Overlap).
   A peak's break points are merged by ABF weights into one effect and one
   Wald z. As a check on the propensity, the peaks in a credible set with a
   PIP of at least 0.1 also get the same overlap-weighted effect from an
@@ -314,7 +317,13 @@ peak from its neighbours (pseudobulks would average it away).
   (`--min-arm` cells in a training fold, `--min-ess` effective cells under
   the weights). `causal_break_points` lists each break point's `trimmed`
   share, `kept` cells and `smd`, the largest weighted standardized mean
-  difference of a confounder between its arms.
+  difference of a confounder between its arms. In pure-null simulations
+  of an 800-cell PBMC multiome, break points with at most 150 kept cells
+  had about three null z above 3 for each one below −3, most in genes with
+  95% or more of their cells zero, and those with more kept cells were
+  symmetric. A larger `--min-kept` gives up some power for a more
+  symmetric null z, which matters before a z-based FDR step (ashr,
+  locfdr).
 - **Selection.** Effects are selected one at a time, SuSiE-like: each
   round's softmax over the peaks' z gives an effect's credible set
   (`--coverage`), and the selected effects enter every other peak's
