@@ -371,24 +371,47 @@ Their table, `{out}.{method}_links.parquet`, has per pair `gene`, `peak`,
 
 | Method | `score` | `z` |
 |--------|---------|-----|
-| `abc` | the pair's ABC contact share among the gene's cis candidates (distance alone, no data) | — |
+| `abc` | the pair's ABC contact share among the gene's cis candidates (distance alone, no data): ABC's power law `(max(d, 5 kb) + 1)^-1.024` | — |
 | `corr` | Pearson correlation of expression (`log1p` per 10⁴) with the peak's counts | Fisher's `atanh(r)·sqrt(n−3)` |
-| `corr-bg` | the same correlation | against `--background-peaks` (200) peaks on other chromosomes matched on the cells they are open in and their width, as Signac's `LinkPeaks` (which also matches GC content) |
+| `corr-bg` | the same correlation | against `--background-peaks` (200) peaks on other chromosomes drawn as Signac's `LinkPeaks` draws them, matched on total count and width (Signac also matches GC content) |
 | `ols` | least-squares effect of the peak open or not, with an intercept; with `--adjust`, also on natto's confounders | its Wald z |
 | `scarlink` | SCARlink's model (Mitra et al., *Nat Genet* 2024): mean absolute Shapley value of the peak | standardized over the gene's peaks |
 | `snapatac` | SnapATAC's model (Fang et al., *Nat Commun* 2021): logistic coefficient of expression (`log1p` per 10⁴) on the peak binarized | its Wald z |
 | `snapatac2` | SnapATAC2's model (Zhang et al., *Nat Methods* 2024): the peak's elastic-net coefficient, the gene's expression on all its cis peaks' counts | — |
 
 `scarlink` follows SCARlink's gene model over the gene's cis peaks in place
-of its 500 bp tiles: a quarter of the cells held out; on the rest, a
+of its 500 bp tiles. A quarter of the cells is held out, and a gene zero in
+more than 90% of the rest is skipped, as SCARlink skips it. On the rest, a
 Poisson regression of counts per 10⁴ on the peaks' accessibility (over the
 cell's ATAC depth, each peak scaled by its largest value) with
-non-negative coefficients and an L2 penalty chosen from SCARlink's grid by
-5-fold Spearman correlation, fitted by FISTA. Its `fit` is the gene's
-Spearman correlation on the held-out cells (SCARlink keeps genes above
-0.1). SCARlink's cell-type Shapley values and its per-tile test need cell
-types; this is the marginal score. For the paper's own comparison, run the
-original package on the same data.
+non-negative coefficients and an L2 penalty, fitted by FISTA to
+convergence (SCARlink runs Adam for 20 epochs). For each penalty of
+SCARlink's grid a model is fitted on each of 5 folds; the penalty is the
+smallest with the best mean Spearman correlation on the folds left out,
+and the gene's model is its 5 folds' models at that penalty, averaged, as
+SCARlink keeps it. Its `fit` is that model's Spearman correlation on the
+held-out cells (SCARlink keeps genes above 0.1). SCARlink's Shapley
+values are signed means within each cell type, with a per-tile test;
+without cell types a signed mean over all cells is 0, so the score is the
+mean absolute Shapley value over the training cells. For the paper's own
+comparison, run the original package on the same data.
+
+`corr-bg` follows Signac's `LinkPeaks` (`pvalue_cutoff` and
+`score_cutoff` aside: every pair is written). Only peaks and genes nonzero
+in more than `--min-cells` (10) cells are tested, and a gene with fewer
+than two such cis peaks is not; their pairs keep their correlation with
+no z. Each tested pair draws its own `--background-peaks` (200) background peaks, without
+replacement, from the tested peaks on other chromosomes, weighted as
+Signac's `MatchRegionStats` weights them: for total count and for width,
+R's `density` (bandwidth 1) of the tested peak's value over that of every
+candidate's. Signac matches GC content too; here there is no sequence. A
+draw costs the peaks within 3 of the tested peak's count or width, not the
+whole pool. Signac's p-value, `pnorm(-|z|)`, is one-tailed.
+
+`abc` is the ABC model's contact share without its activity term: ABC's
+power law `(max(d, 5 kb) + 1)^-1.024`, flat below 5 kb, normalised over the
+gene's cis candidates (ABC normalises over every candidate within 5 Mb;
+here, over the shared window).
 
 `snapatac` follows SnapATAC 1.0.0's `predictGenePeakPair`. Each peak is
 binarized as `makeBinary` does: counts above the 99.9th percentile of the
@@ -414,7 +437,8 @@ within the gene. SnapATAC2 leaves the matrices to the caller: here
 expression is `log1p` per 10⁴, as its multiome tutorial normalizes RNA,
 and the peaks are raw counts, as its peak matrix holds them. A gene
 expressed alike in every cell gets coefficients of 0 and an R² of 1, as
-scikit-learn gives it. Its
+scikit-learn gives it. The fit runs to convergence, where scikit-learn's
+default tolerance can stop short (by up to 0.003 in a coefficient). Its
 `add_cor_scores` (Spearman correlation) is close to `corr` and is not a
 separate method.
 

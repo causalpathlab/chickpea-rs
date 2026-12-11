@@ -5,7 +5,10 @@
 //! gene's `fit`) and the run's record `{out}.{stem}.run.json`, `stem` the
 //! method's name with `_` for `-`.
 
-use super::{GeneData, MethodSetup, PairScores, PeakFeatures, ScoredMethod, Scorer};
+use super::{
+    GeneData, MethodSetup, PairScores, PeakFeatures, ScoredMethod, Scorer, SignacParams,
+    SIGNAC_BACKGROUND_PEAKS, SIGNAC_MIN_CELLS,
+};
 use crate::peak_to_gene::pair_columns::{f32s, Rows};
 use crate::peak_to_gene::peak_exposures::SparseCounts;
 use crate::peak_to_gene::run::{
@@ -49,10 +52,18 @@ pub struct CorrBgArgs {
 
     #[arg(
         long,
-        default_value_t = 200,
-        help = "Background peaks each pair's correlation is set against"
+        default_value_t = SIGNAC_BACKGROUND_PEAKS,
+        help = "Background peaks each pair's correlation is set against (Signac's n_sample)"
     )]
     pub background_peaks: usize,
+
+    #[arg(
+        long,
+        default_value_t = SIGNAC_MIN_CELLS,
+        help = "Test, and draw background from, only peaks and genes nonzero in more cells than this \
+                (Signac's min.cells)"
+    )]
+    pub min_cells: usize,
 }
 
 /// A scored method's arguments: [`PeakToGeneArgs`] alone (scarlink,
@@ -65,9 +76,9 @@ pub trait ScoredMethodArgs: serde::Serialize {
         None
     }
 
-    /// Background peaks per peak (corr-bg's).
-    fn background_peaks(&self) -> usize {
-        0
+    /// corr-bg's settings.
+    fn signac(&self) -> Option<SignacParams> {
+        None
     }
 
     /// The flags its run's record keeps.
@@ -117,8 +128,11 @@ impl ScoredMethodArgs for CorrBgArgs {
         &self.common
     }
 
-    fn background_peaks(&self) -> usize {
-        self.background_peaks
+    fn signac(&self) -> Option<SignacParams> {
+        Some(SignacParams {
+            background_peaks: self.background_peaks,
+            min_cells: self.min_cells,
+        })
     }
 }
 
@@ -168,7 +182,8 @@ pub fn run_scored(method: ScoredMethod, args: &impl ScoredMethodArgs) -> anyhow:
             p.counts,
             (p.peak_rows, p.coords),
             p.by_chr.keys().copied(),
-            (args.background_peaks(), common.seed),
+            args.signac(),
+            common.seed,
         )?;
         let mut scored = Vec::new();
         for (chr, chr_genes) in &p.by_chr {
@@ -227,9 +242,11 @@ fn score_block(
             return None;
         }
         let peak_counts: Vec<&SparseCounts> = peaks.iter().filter_map(|q| counts.get(q)).collect();
-        let features: Vec<PeakFeatures> = peaks.iter().map(|&q| setup.features(q)).collect();
+        let features: Vec<Option<PeakFeatures>> =
+            peaks.iter().map(|&q| setup.features(q)).collect();
         let y = expr.map_or_else(Vec::new, |c| p.counts.expression(&c));
         let scores = scorer.score_gene(&GeneData {
+            gene: g,
             y_log: &y,
             peaks: &peak_counts,
             abc: &abc,

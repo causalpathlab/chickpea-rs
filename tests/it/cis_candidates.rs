@@ -95,6 +95,25 @@ fn contact_weights_decay_with_distance_and_sum_to_one_per_gene() {
     assert!((w[0] - expect).abs() < 1e-6);
 }
 
+/// The ABC model's contact, as its `get_powerlaw_at_distance` gives it
+/// with `hic_gamma` 1.024 (`scale` aside: it cancels in the shares): flat
+/// below 5 kb.
+#[test]
+fn the_abc_model_contact_is_abc_s_power_law() {
+    let k = AbcKernel::abc_model(500_000, 200);
+    // numpy: np.exp(-1.024 * np.log(np.clip(d, 5000, np.inf) + 1))
+    for (d, want) in [
+        (0, 0.000_162_991_809_394_594_37),
+        (-4_999, 0.000_162_991_809_394_594_37),
+        (5_000, 0.000_162_991_809_394_594_37),
+        (10_000, 8.015_959_798_608_436e-5),
+        (100_000, 7.585_698_072_734_248e-6),
+    ] {
+        let got = f64::from(k.contact(d));
+        assert!((got - want).abs() <= 1e-6 * want, "{d}: {got} vs {want}");
+    }
+}
+
 #[test]
 fn peaks_that_reach_no_gene_are_counted() {
     let (genes, peaks) = fixture();

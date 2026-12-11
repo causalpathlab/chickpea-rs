@@ -2,14 +2,17 @@
 //! pair of a gene from the same cells:
 //!
 //! - `abc`: the pair's ABC contact share among the gene's cis candidates
-//!   (distance alone), no data;
+//!   (distance alone, ABC's `(max(d, 5 kb) + 1)^-1.024`), no data;
 //! - `corr`: Pearson correlation over the cells of the gene's expression
 //!   (`log1p` per 10^4) with the peak's counts; `z` is Fisher's
 //!   `atanh(r) sqrt(n - 3)`;
 //! - `corr-bg`: that correlation against a background, as Signac's
 //!   `LinkPeaks`: `z = (r - mean) / sd` of the gene's correlations with
-//!   peaks on other chromosomes matched on the cells they are open in and
-//!   their width (Signac matches GC content too; there is no sequence here);
+//!   200 peaks on other chromosomes drawn as Signac draws them, matched on
+//!   total count and width (`signac_background`; Signac matches GC content
+//!   too, and there is no sequence here). As Signac, only peaks and genes
+//!   nonzero in more than `min.cells` cells are tested, and a gene with
+//!   fewer than two such peaks is not;
 //! - `ols`: least squares of expression on the peak open or not, with an
 //!   intercept (and with `--adjust` the confounders `W`, as natto adjusts
 //!   for them), and its Wald `z`;
@@ -29,6 +32,7 @@ mod accelerated_proximal_gradient;
 mod poisson_regression;
 mod run;
 mod scarlink;
+mod signac_background;
 mod snapatac2_elastic_net;
 mod snapatac_logistic_regression;
 mod sparse_columns;
@@ -38,13 +42,18 @@ pub(crate) use scarlink::pearson_dense;
 use super::cell_counts::CellCounts;
 use super::peak_exposures::SparseCounts;
 use genomic_data::coordinates::{chr_stripped, PeakCoord};
+use legume_numeric::matrix::rand_util::mix_seed;
 use nalgebra::{DMatrix, DVector};
+use rand::rngs::StdRng;
+use rand::SeedableRng;
 pub use run::{
     links_table, method_of, outputs_of, read_links, run_scored, CorrBgArgs, OlsArgs,
     ScoredMethodArgs,
 };
 use rustc_hash::FxHashMap;
 use scarlink::{scarlink_gene, CellSplit};
+use signac_background::{SignacBackground, SignacPeak};
+pub use signac_background::{SIGNAC_BACKGROUND_PEAKS, SIGNAC_MIN_CELLS};
 use snapatac2_elastic_net::snapatac2_gene_scores;
 use snapatac_logistic_regression::{make_binary_outlier_cutoff, snapatac_gene_scores};
 use sparse_columns::SparseColumns;
@@ -176,16 +185,24 @@ pub struct PairScores {
     pub fit: f64,
 }
 
-/// A peak's features background peaks are matched on: `ln(1 + cells open)`
-/// and `ln(width)`.
+/// A peak's features Signac matches background peaks on: its total count
+/// and its width.
 pub type PeakFeatures = [f64; 2];
 
-/// A peak `corr-bg` may draw on: its row, its chromosome (`chr` dropped)
-/// and its features.
+/// A run peak that is loaded, placed and open in some cell: its row, its
+/// chromosome (`chr` dropped), its width and the cells it is open in.
 struct Site {
     row: usize,
     chr: Box<str>,
-    features: PeakFeatures,
+    width: f64,
+    open: f64,
+}
+
+/// `corr-bg`'s settings: Signac's `n_sample` and `min.cells`.
+#[derive(Debug, Clone, Copy)]
+pub struct SignacParams {
+    pub background_peaks: usize,
+    pub min_cells: usize,
 }
 
 /// What a run's method shares over its chromosomes.
@@ -198,23 +215,27 @@ pub struct MethodSetup {
     split: Option<CellSplit>,
     /// For `snapatac`: `makeBinary`'s cutoff over every peak's counts.
     make_binary_cutoff: Option<f64>,
-    /// Background peaks per peak, for `corr-bg`.
-    k: usize,
-    /// `corr-bg`'s pool for the genome, read once: each chromosome's pool
-    /// is it less its own peaks.
-    pool: Vec<PoolPeak>,
+    /// For `corr-bg`.
+    signac: Option<SignacParams>,
+    seed: u64,
+    /// `corr-bg`'s tested peaks over the genome, read once: each
+    /// chromosome's background is drawn from those on the others.
+    pool: Vec<SignacPeak>,
+    /// Per run peak, its index in `pool` when it is tested.
+    pool_of: Vec<Option<u32>>,
 }
 
 impl MethodSetup {
     /// For `method` on the kept cells of `counts`, the run's peaks at
     /// `peak_rows` and `coords`; for `corr-bg`, an error unless each of
-    /// `chrs` has `k` (at least 2) open peaks on the other chromosomes.
+    /// `chrs` has 2 tested peaks on the other chromosomes.
     pub fn new<'c>(
         method: ScoredMethod,
         counts: &CellCounts,
         (peak_rows, coords): (&[Option<usize>], &[Option<PeakCoord>]),
         chrs: impl Iterator<Item = &'c str>,
-        (k, seed): (usize, u64),
+        signac: Option<SignacParams>,
+        seed: u64,
     ) -> anyhow::Result<Self> {
         let sites: Vec<Option<Site>> = peak_rows
             .iter()
@@ -225,34 +246,53 @@ impl MethodSetup {
                 (open > 0.0).then(|| Site {
                     row,
                     chr: chr_stripped(&c.chr).into(),
-                    features: [open.ln_1p(), ((c.end - c.start).max(1) as f64).ln()],
+                    width: (c.end - c.start) as f64,
+                    open,
                 })
             })
             .collect();
-        let mut pool = Vec::new();
+        let (mut pool, mut pool_of) = (Vec::new(), vec![None; sites.len()]);
         if method == ScoredMethod::CorrBg {
-            anyhow::ensure!(k >= 2, "--background-peaks must be at least 2");
-            let total = sites.iter().flatten().count();
-            let own = per_chromosome(sites.iter().flatten());
-            // per chromosome, the pool it needs: POOL_PER_MATCH · k peaks on
-            // the others, or all of them
-            let mut wants = Vec::new();
-            for chr in chrs {
-                let others = total - own.get(chr).copied().unwrap_or(0);
-                anyhow::ensure!(
-                    others >= k,
-                    "corr-bg on {chr}: {others} open peaks on other chromosomes for {k} \
-                     background peaks (--background-peaks)"
-                );
-                wants.push((chr, (POOL_PER_MATCH * k).min(others)));
-            }
-            let picked = genome_pool(&sites, &wants);
-            let rows: Vec<usize> = picked.iter().map(|s| s.row).collect();
-            pool = picked
+            let signac = signac.expect("corr-bg's arguments give its settings");
+            anyhow::ensure!(
+                signac.background_peaks >= 2,
+                "--background-peaks must be at least 2"
+            );
+            // Signac's min.cells: tested, and drawn on, past it
+            let tested: Vec<(usize, &Site)> = sites
                 .iter()
-                .zip(counts.rows(&rows)?)
-                .map(|(s, c)| PoolPeak::new(c, s))
+                .enumerate()
+                .filter_map(|(p, s)| s.as_ref().map(|s| (p, s)))
+                .filter(|(_, s)| s.open > signac.min_cells as f64)
                 .collect();
+            for chr in chrs {
+                let others = tested.iter().filter(|(_, s)| &*s.chr != chr).count();
+                anyhow::ensure!(
+                    others >= 2,
+                    "corr-bg on {chr}: {others} peaks on other chromosomes are open \
+                     in more than {} cells (--min-cells); at least 2 are needed",
+                    signac.min_cells
+                );
+                // as Signac's MatchRegionStats, with a warning
+                if others < signac.background_peaks {
+                    log::warn!(
+                        "corr-bg on {chr}: {others} candidate background peaks, \
+                         fewer than --background-peaks {}: each pair draws them all",
+                        signac.background_peaks
+                    );
+                }
+            }
+            let rows: Vec<usize> = tested.iter().map(|(_, s)| s.row).collect();
+            for ((p, s), c) in tested.iter().zip(counts.rows(&rows)?) {
+                pool_of[*p] = Some(pool.len() as u32);
+                let sums = sums(&c);
+                pool.push(SignacPeak {
+                    features: [sums.0, s.width],
+                    counts: c,
+                    sums,
+                    chr: s.chr.clone(),
+                });
+            }
         }
         let split = (method == ScoredMethod::Scarlink).then(|| CellSplit::new(counts.len(), seed));
         // `makeBinary` takes it over the whole peak matrix
@@ -267,8 +307,10 @@ impl MethodSetup {
             sites,
             split,
             make_binary_cutoff,
-            k,
+            signac,
+            seed,
             pool,
+            pool_of,
         })
     }
 
@@ -279,10 +321,10 @@ impl MethodSetup {
         self.sites[p].is_some()
     }
 
-    /// Run peak `p`'s features (for `corr-bg`; zeros where it has none).
+    /// Run peak `p`'s features when `corr-bg` tests it.
     #[must_use]
-    pub fn features(&self, p: usize) -> PeakFeatures {
-        self.sites[p].as_ref().map_or([0.0; 2], |s| s.features)
+    pub fn features(&self, p: usize) -> Option<PeakFeatures> {
+        self.pool_of[p].map(|i| self.pool[i as usize].features)
     }
 
     /// The scorer of the genes on `chr`, whose confounders are `w` (for
@@ -296,7 +338,17 @@ impl MethodSetup {
         Ok(match self.method {
             ScoredMethod::Abc => Scorer::Abc,
             ScoredMethod::Corr => Scorer::Corr,
-            ScoredMethod::CorrBg => Scorer::CorrBg(self.background_pool(chr)),
+            ScoredMethod::CorrBg => {
+                let signac = self.signac.expect("made for corr-bg");
+                Scorer::CorrBg {
+                    background: Box::new(SignacBackground::new(
+                        self.pool.iter().filter(|p| &*p.chr != chr).collect(),
+                        signac.background_peaks,
+                    )),
+                    min_cells: signac.min_cells,
+                    seed: self.seed,
+                }
+            }
             // an intercept alone, unless asked to adjust
             ScoredMethod::Ols => Scorer::Ols(match w {
                 Some(w) => OlsBasis::new(w),
@@ -312,63 +364,19 @@ impl MethodSetup {
             ScoredMethod::SnapAtac2 => Scorer::SnapAtac2,
         })
     }
-
-    /// `corr-bg`'s pool for the genes on `chr`: the genome's less the
-    /// peaks on `chr`.
-    fn background_pool(&self, chr: &str) -> BackgroundPool<'_> {
-        let peaks = self.pool.iter().filter(|p| &*p.chr != chr).collect();
-        BackgroundPool::new(peaks, self.k)
-    }
 }
-
-/// `corr-bg`'s pool for the genome: the open peaks among `sites` spread
-/// evenly over how many cells they are open in, enough to leave each
-/// chromosome of `wants` its want of peaks on the others. It starts at the
-/// largest want and at most doubles until then (all peaks, at most).
-fn genome_pool<'s>(sites: &'s [Option<Site>], wants: &[(&str, usize)]) -> Vec<&'s Site> {
-    let mut ranked: Vec<&Site> = sites.iter().flatten().collect();
-    ranked.sort_by(|a, b| a.features[0].total_cmp(&b.features[0]));
-    let m = ranked.len();
-    let most = wants.iter().map(|&(_, w)| w).max().unwrap_or(0);
-    let mut size = most.min(m);
-    loop {
-        let picked: Vec<&Site> = (0..size)
-            .map(|i| ranked[(2 * i + 1) * m / (2 * size)])
-            .collect();
-        let own = per_chromosome(picked.iter().copied());
-        // how far short the chromosome shortest of its want is
-        let short = wants
-            .iter()
-            .map(|&(chr, want)| {
-                let have = size - own.get(chr).copied().unwrap_or(0);
-                want as f64 / have.max(1) as f64
-            })
-            .fold(1.0, f64::max);
-        if short <= 1.0 || size == m {
-            return picked;
-        }
-        size = ((size as f64 * short.min(2.0)).ceil() as usize).min(m);
-    }
-}
-
-/// How many of `sites` lie on each chromosome.
-fn per_chromosome<'s>(sites: impl Iterator<Item = &'s Site>) -> FxHashMap<&'s str, usize> {
-    let mut n = FxHashMap::default();
-    for s in sites {
-        *n.entry(&*s.chr).or_default() += 1;
-    }
-    n
-}
-
-/// Background peaks per peak times this many: the least pool a chromosome
-/// gets (all the other chromosomes' open peaks, if fewer).
-const POOL_PER_MATCH: usize = 5;
 
 /// A method, with what it reads for the genes of one chromosome.
 pub enum Scorer<'a> {
     Abc,
     Corr,
-    CorrBg(BackgroundPool<'a>),
+    CorrBg {
+        background: Box<SignacBackground<'a>>,
+        /// Signac's `min.cells`, for the gene.
+        min_cells: usize,
+        /// The run's: each gene's draws are seeded by it and the gene.
+        seed: u64,
+    },
     Ols(OlsBasis),
     Scarlink {
         split: &'a CellSplit,
@@ -383,12 +391,15 @@ pub enum Scorer<'a> {
 /// One gene's data: for abc its ABC shares alone (`y_log` and `peaks`
 /// empty).
 pub struct GeneData<'a> {
+    /// Its index among the run's genes.
+    pub gene: usize,
     /// `log1p` expression per 10^4, per cell.
     pub y_log: &'a [f64],
-    /// Its peaks' counts, and per peak its ABC share and features.
+    /// Its peaks' counts, and per peak its ABC share and, when `corr-bg`
+    /// tests it, its features.
     pub peaks: &'a [&'a SparseCounts],
     pub abc: &'a [f64],
-    pub features: &'a [PeakFeatures],
+    pub features: &'a [Option<PeakFeatures>],
 }
 
 impl Scorer<'_> {
@@ -411,19 +422,40 @@ impl Scorer<'_> {
                 let z = r.iter().map(|&r| fisher_z(r, n)).collect();
                 (r, z, f64::NAN)
             }
-            Scorer::CorrBg(pool) => {
+            Scorer::CorrBg {
+                background,
+                min_cells,
+                seed,
+            } => {
                 let centered = Centered::new(data.y_log);
-                let r_pool: Vec<f64> = pool
-                    .peaks
-                    .iter()
-                    .map(|p| centered.pearson(&p.counts, p.sums))
-                    .collect();
                 let r = corr(&centered);
-                let z = r
-                    .iter()
-                    .zip(data.features)
-                    .map(|(&r, &f)| background_z(r, &pool.matched(f), &r_pool))
-                    .collect();
+                // Signac tests a gene nonzero in more than min.cells cells
+                // with at least 2 tested peaks
+                let nonzero = data.y_log.iter().filter(|&&v| v != 0.0).count();
+                let tested = data.features.iter().flatten().count();
+                let z = if nonzero > *min_cells && tested >= 2 {
+                    let mut rng = StdRng::seed_from_u64(mix_seed(*seed, data.gene as u64));
+                    let mut r_of: FxHashMap<usize, f64> = FxHashMap::default();
+                    r.iter()
+                        .zip(data.features)
+                        .map(|(&r, f)| {
+                            let Some(f) = f else { return f64::NAN };
+                            let bg: Vec<f64> = background
+                                .draw(*f, &mut rng)
+                                .into_iter()
+                                .map(|i| {
+                                    *r_of.entry(i).or_insert_with(|| {
+                                        let p = background.peaks()[i];
+                                        centered.pearson(&p.counts, p.sums)
+                                    })
+                                })
+                                .collect();
+                            background_z(r, &bg)
+                        })
+                        .collect()
+                } else {
+                    nan()
+                };
                 (r, z, f64::NAN)
             }
             Scorer::Ols(basis) => {
@@ -542,70 +574,6 @@ impl OlsBasis {
     }
 }
 
-/// A peak of `corr-bg`'s pool: its counts, their sum and sum of squares,
-/// and its chromosome and features.
-pub struct PoolPeak {
-    counts: SparseCounts,
-    sums: (f64, f64),
-    chr: Box<str>,
-    features: PeakFeatures,
-}
-
-impl PoolPeak {
-    /// The peak at `site`, whose counts are `counts`.
-    fn new(counts: SparseCounts, site: &Site) -> Self {
-        let sums = sums(&counts);
-        Self {
-            counts,
-            sums,
-            chr: site.chr.clone(),
-            features: site.features,
-        }
-    }
-}
-
-/// The background one chromosome's pairs are set against: pool peaks on
-/// the other chromosomes, each pair matched to the `k` nearest it.
-pub struct BackgroundPool<'a> {
-    peaks: Vec<&'a PoolPeak>,
-    /// Spread of each feature over the pool, to standardize distances.
-    spread: [f64; 2],
-    /// Background peaks per peak.
-    k: usize,
-}
-
-impl<'a> BackgroundPool<'a> {
-    /// From the pool's peaks; `k` background peaks per peak.
-    #[must_use]
-    pub fn new(peaks: Vec<&'a PoolPeak>, k: usize) -> Self {
-        let spread = [0, 1].map(|f| {
-            let sd = peaks.iter().map(|p| p.features[f]).population_std_dev();
-            if sd > 0.0 {
-                sd
-            } else {
-                1.0
-            }
-        });
-        Self { peaks, spread, k }
-    }
-
-    /// The `k` (at most) pool peaks nearest `f`.
-    fn matched(&self, f: PeakFeatures) -> Vec<usize> {
-        let dist = |j: usize| -> f64 {
-            (0..2)
-                .map(|d| ((self.peaks[j].features[d] - f[d]) / self.spread[d]).powi(2))
-                .sum()
-        };
-        let mut idx: Vec<usize> = (0..self.peaks.len()).collect();
-        let k = self.k.min(idx.len());
-        if k < idx.len() {
-            idx.select_nth_unstable_by(k, |&a, &b| dist(a).total_cmp(&dist(b)));
-            idx.truncate(k);
-        }
-        idx
-    }
-}
-
 /// A gene's expression, centered, with its sum of squares: what every
 /// correlation with it reads.
 struct Centered<'a> {
@@ -652,14 +620,10 @@ fn fisher_z(r: f64, n: usize) -> f64 {
     }
 }
 
-/// `(r - mean) / sd` of the background correlations `r_pool[matched]`
-/// (their finite values); NaN with fewer than two.
-fn background_z(r: f64, matched: &[usize], r_pool: &[f64]) -> f64 {
-    let bg: Vec<f64> = matched
-        .iter()
-        .map(|&j| r_pool[j])
-        .filter(|v| v.is_finite())
-        .collect();
+/// `(r - mean) / sd` of the background correlations `bg` (their finite
+/// values, `sd` the sample's); NaN with fewer than two.
+fn background_z(r: f64, bg: &[f64]) -> f64 {
+    let bg: Vec<f64> = bg.iter().copied().filter(|v| v.is_finite()).collect();
     let sd = bg.iter().std_dev();
     if sd > 0.0 {
         (r - bg.iter().mean()) / sd

@@ -276,6 +276,7 @@ pub fn run_embed_peak_to_gene(args: &EmbedPeakToGeneArgs) -> anyhow::Result<()> 
         max_per_gene: args.cis.max_cis,
         gamma: args.embedding.contact_gamma,
         pseudocount: args.embedding.contact_pseudocount,
+        min_distance: 0.0,
     };
     let causal = args
         .links

@@ -42,14 +42,15 @@ fn simulate(n: usize, p: usize, causal: usize, seed: u64) -> Sim {
     }
 }
 
-/// Each peak's features zero.
+/// Gene 0's data.
 fn gene_data<'a>(
     y: &'a [f64],
     peaks: &'a [&'a SparseCounts],
     abc: &'a [f64],
-    features: &'a [PeakFeatures],
+    features: &'a [Option<PeakFeatures>],
 ) -> GeneData<'a> {
     GeneData {
+        gene: 0,
         y_log: y,
         peaks,
         abc,
@@ -60,7 +61,7 @@ fn gene_data<'a>(
 fn scores(sim: &Sim, scorer: &Scorer) -> PairScores {
     let refs: Vec<&SparseCounts> = sim.peaks.iter().collect();
     let abc = vec![1.0 / refs.len() as f64; refs.len()];
-    let features = vec![[0.0, 0.0]; refs.len()];
+    let features = vec![None; refs.len()];
     scorer.score_gene(&gene_data(&sim.y, &refs, &abc, &features))
 }
 
@@ -109,22 +110,10 @@ fn ols_is_the_dense_least_squares() {
 }
 
 #[test]
-fn background_is_matched_on_features() {
-    let counts = |v: f64| SparseCounts::from_dense(&[v, 0.0, 1.0]).unwrap();
-    let site = |j: usize| Site {
-        row: j,
-        chr: "2".into(),
-        features: [j as f64, 0.0],
-    };
-    let peaks: Vec<PoolPeak> = (0..5)
-        .map(|j| PoolPeak::new(counts(j as f64), &site(j)))
-        .collect();
-    let pool = BackgroundPool::new(peaks.iter().collect(), 2);
-    let mut m = pool.matched([3.1, 0.0]);
-    m.sort_unstable();
-    assert_eq!(m, [3, 4]);
-    assert!((background_z(1.0, &[0, 1, 2], &[0.0, 1.0, 2.0]) - 0.0).abs() < 1e-12);
-    assert!(background_z(1.0, &[0], &[0.0]).is_nan());
+fn the_background_z_is_against_the_finite_background() {
+    assert!((background_z(1.0, &[0.0, 1.0, 2.0]) - 0.0).abs() < 1e-12);
+    assert!((background_z(3.0, &[0.0, f64::NAN, 2.0]) - 2.0 / 2f64.sqrt()).abs() < 1e-12);
+    assert!(background_z(1.0, &[0.0]).is_nan());
 }
 
 /// The benchmark: under confounding by cell state, correlation finds every
@@ -187,7 +176,7 @@ fn scarlink_scores_every_pair_and_abc_passes_its_shares() {
     let refs: Vec<&SparseCounts> = sim.peaks.iter().collect();
     let split = CellSplit::new(1200, 9);
     let abc = [0.4, 0.3, 0.2, 0.1];
-    let features = [[0.0, 0.0]; 4];
+    let features = [None; 4];
     let data = gene_data(&y_log, &refs, &abc, &features);
     let a = Scorer::Abc.score_gene(&data);
     assert_eq!(a.score, abc);
@@ -256,67 +245,50 @@ fn snapatac_regresses_each_binarized_peak_on_expression() {
     assert!(s.z.iter().all(|z| z.is_finite()));
 }
 
+/// Each tested pair against Signac's draws, seeded by the run and the
+/// gene; an untested peak, or a gene nonzero in too few cells, gets none.
 #[test]
-fn corr_bg_sets_each_correlation_against_its_matched_pool() {
+fn corr_bg_sets_each_correlation_against_signac_s_draws() {
     let sim = simulate(600, 6, 0, 5);
-    // the pool: peaks 2..6, matched on made-up features
-    let pool_features: Vec<PeakFeatures> = (0..4).map(|j| [j as f64, 0.0]).collect();
-    let peaks: Vec<PoolPeak> = sim.peaks[2..]
+    // the candidates: peaks 2..6, with made-up features
+    let pool: Vec<SignacPeak> = sim.peaks[2..]
         .iter()
-        .zip(pool_features)
         .enumerate()
-        .map(|(j, (c, features))| {
-            let site = Site {
-                row: j,
-                chr: "2".into(),
-                features,
-            };
-            PoolPeak::new(c.clone(), &site)
+        .map(|(j, c)| SignacPeak {
+            counts: c.clone(),
+            sums: sums(c),
+            chr: "2".into(),
+            features: [20.0 + j as f64, 500.0],
         })
         .collect();
-    let pool = BackgroundPool::new(peaks.iter().collect(), 3);
-    let refs: Vec<&SparseCounts> = sim.peaks[..2].iter().collect();
-    let data = gene_data(&sim.y, &refs, &[0.5, 0.5], &[[0.0, 0.0], [3.0, 0.0]]);
-    let s = Scorer::CorrBg(pool).score_gene(&data);
-    let r_pool: Vec<f64> = sim.peaks[2..]
-        .iter()
-        .map(|p| pearson_dense(&sim.y, &p.dense()))
-        .collect();
-    for (j, matched) in [[0, 1, 2], [1, 2, 3]].iter().enumerate() {
+    let scorer = |min_cells| Scorer::CorrBg {
+        background: Box::new(SignacBackground::new(pool.iter().collect(), 3)),
+        min_cells,
+        seed: 7,
+    };
+    let refs: Vec<&SparseCounts> = sim.peaks[..3].iter().collect();
+    let features = [Some([21.0, 500.0]), None, Some([23.0, 499.0])];
+    let data = gene_data(&sim.y, &refs, &[0.4, 0.3, 0.3], &features);
+    let s = scorer(10).score_gene(&data);
+    let background = SignacBackground::new(pool.iter().collect(), 3);
+    let mut rng = StdRng::seed_from_u64(mix_seed(7, 0));
+    for (j, f) in features.iter().enumerate() {
         let r = pearson_dense(&sim.y, &sim.peaks[j].dense());
         assert!((s.score[j] - r).abs() < 1e-12);
-        let want = background_z(r, matched, &r_pool);
+        let Some(f) = f else {
+            assert!(s.z[j].is_nan(), "{j}: untested");
+            continue;
+        };
+        let bg: Vec<f64> = background
+            .draw(*f, &mut rng)
+            .into_iter()
+            .map(|i| pearson_dense(&sim.y, &sim.peaks[2 + i].dense()))
+            .collect();
+        assert_eq!(bg.len(), 3);
+        let want = background_z(r, &bg);
         assert!((s.z[j] - want).abs() < 1e-9, "{j}: {} vs {want}", s.z[j]);
     }
-}
-
-#[test]
-fn the_genome_pool_leaves_each_chromosome_its_want() {
-    // peak p on chr1 below `split`, chr2 from it; open in p cells
-    let sites = |split: usize| -> Vec<Option<Site>> {
-        (0..100)
-            .map(|p| {
-                Some(Site {
-                    row: p,
-                    chr: if p < split { "1" } else { "2" }.into(),
-                    features: [p as f64, 0.0],
-                })
-            })
-            .collect()
-    };
-    let off = |pool: &[&Site], chr: &str| pool.iter().filter(|s| &*s.chr != chr).count();
-    // balanced: the want, spread evenly, with no more
-    let even = sites(50);
-    let pool = genome_pool(&even, &[("1", 10), ("2", 10)]);
-    let rows: Vec<usize> = pool.iter().map(|s| s.row).collect();
-    assert_eq!(
-        rows,
-        (0..20).map(|i| (2 * i + 1) * 100 / 40).collect::<Vec<_>>()
-    );
-    assert!(off(&pool, "1") >= 10 && off(&pool, "2") >= 10);
-    // chr1 holds 90: the pool grows until chr1 has its 10 on chr2
-    let skewed = sites(90);
-    let pool = genome_pool(&skewed, &[("1", 10), ("2", 20)]);
-    assert!(off(&pool, "1") >= 10, "{}", off(&pool, "1"));
-    assert!(off(&pool, "2") >= 20);
+    // a gene nonzero in no more than min.cells cells is not tested
+    let s = scorer(600).score_gene(&data);
+    assert!(s.z.iter().all(|z| z.is_nan()));
 }

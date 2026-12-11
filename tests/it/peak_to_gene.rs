@@ -251,7 +251,7 @@ fn corr_bg_needs_peaks_on_other_chromosomes() {
         .unwrap();
     assert!(!st.status.success());
     let err = String::from_utf8_lossy(&st.stderr);
-    assert!(err.contains("--background-peaks"), "{err}");
+    assert!(err.contains("on other chromosomes"), "{err}");
     assert!(!std::path::Path::new(&format!("{out}.corr_bg_links.parquet")).exists());
 }
 
