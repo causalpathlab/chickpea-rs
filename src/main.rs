@@ -43,7 +43,7 @@ fn print_logo() {
                   \n\
                   Usage:\n\
                   chickpea simulate --reference multiome.zarr --gene-coords gene_coords.tsv.gz -o sim\n\
-                  chickpea embed-peak-to-gene --rna sim.rna.zarr --atac sim.atac.zarr --gene-coords sim.gene_coords.tsv -o out",
+                  chickpea embed-peak-to-gene --rna sim.rna.zarr.zip --atac sim.atac.zarr.zip --gene-coords sim.gene_coords.tsv -o out",
     term_width = 80
 )]
 struct Cli {
@@ -128,7 +128,7 @@ enum Commands {
                       a link's coefficient beta is one number in every cell and cell type,\n\
                       on the gene's latent through the peak's depth-free latent.\n\
                       \n\
-                      Writes {out}.rna.zarr, {out}.atac.zarr and {out}.gene_coords.tsv;\n\
+                      Writes {out}.rna.zarr.zip, {out}.atac.zarr.zip and {out}.gene_coords.tsv;\n\
                       {out}.planted_links.parquet (gene, peak, gene_idx, peak_idx, distance, beta);\n\
                       {out}.true_confounders.parquet (cell, group, depth_rna, depth_atac, conf_*, atac_only_*, rna_only_*);\n\
                       and {out}.simulation.json. Simulate at least two chromosomes for `peak-to-gene natto`:\n\
