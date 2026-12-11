@@ -229,6 +229,14 @@ chickpea simulate --reference pbmc_3k_multiome.zarr.zip \
   groups (on PBMC 3k, adjusting for groups and depths calibrates a null
   cis pair as well as adjusting for the factor too). The reference's own
   links do not survive the fit, so the planted links are the only ones.
+- **Cell state.** `--state-share` (default 0) adds a continuous cell state
+  within the cell types (`--state-factors` factors) that carries that share
+  of every feature's latent variance, keeping its counts' distribution: a
+  confounder that cell-type labels cannot adjust for. PBMC 3k shows little
+  of it (adjusting for clusters and depths calibrates its cis pairs as well
+  as adding PCs and LSI does), so it is a stress test: at 0.2, adjusting
+  for cell type alone gives 22% false positives at 0.05, and adding PCs
+  and LSI over the other chromosomes 7%.
 - **Links.** A share of the genes with cis peaks (`--linked-fraction`) get
   `--causal-per-gene` causal peaks, at distances drawn from ENCODE-rE2G's
   enhancer–gene links. A link's effect `beta` (`--effect`, sign by
@@ -237,8 +245,8 @@ chickpea simulate --reference pbmc_3k_multiome.zarr.zip \
   so the gene keeps its mean.
 - **Outputs.** `{out}.rna.zarr`, `{out}.atac.zarr`, `{out}.gene_coords.tsv`,
   `{out}.planted_links.parquet` (the truth), `{out}.true_confounders.parquet`
-  (each cell's group, depth coordinates and shared factors: given them, a
-  peak and a gene are independent but for a planted link) and
+  (each cell's group, depth coordinates, shared factors and cell state:
+  given them, a peak and a gene are independent but for a planted link) and
   `{out}.simulation.json`. Simulate at least two chromosomes for
   `peak-to-gene natto`: its confounders come from the other chromosomes.
 

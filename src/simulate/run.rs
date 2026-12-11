@@ -1,13 +1,14 @@
 //! `chickpea simulate`'s flags, and the run: fit the reference, plant the
 //! links, draw the cells, write them.
 
-use super::joint_sampler::{sample_cells, Triplets, TrueConfounders};
+use super::joint_sampler::{sample_cells, CellState, Triplets, TrueConfounders};
 use super::planted_links::{plant_links, LinkParams, PlantedLink};
 use super::reference_fit::{fit_reference, FitParams, Reference};
 use crate::cis_candidates::{build_cis_pairs, AbcKernel};
 use crate::prelude::*;
 use crate::run_record::write_json;
 use legume_numeric::matrix::parquet::{write_table, Column};
+use legume_numeric::matrix::rand_util::mix_seed;
 use serde_json::json;
 
 #[derive(Args, Debug, serde::Serialize)]
@@ -45,6 +46,24 @@ pub struct SimulateArgs {
 
     #[command(flatten, next_help_heading = "Planted links")]
     pub links: LinkArgs,
+
+    #[command(flatten, next_help_heading = "Cell state")]
+    pub state: StateArgs,
+}
+
+/// A continuous cell state within the cell groups, confounding every peak
+/// and gene.
+#[derive(Args, Debug, serde::Serialize)]
+pub struct StateArgs {
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        help = "Share of every feature's depth-free latent variance a cell state carries, confounding peaks and genes within cell types: a stress test (PBMC 3k shows little such confounding; 0.1-0.2 makes adjusting for cell type alone fail)"
+    )]
+    pub state_share: f64,
+
+    #[arg(long, default_value_t = 3, help = "Factors of the cell state")]
+    pub state_factors: usize,
 }
 
 #[derive(Args, Debug, serde::Serialize)]
@@ -109,6 +128,9 @@ pub struct LinkArgs {
 pub const PLANTED_LINKS: &str = "planted_links.parquet";
 /// Each simulated cell's group.
 pub const TRUE_CONFOUNDERS: &str = "true_confounders.parquet";
+
+/// Salt of the cell state's loadings, apart from the links' and cells' seeds.
+const STATE_SALT: u64 = 0x0057_4741_5445;
 /// The simulation's record.
 pub const SIMULATION_JSON: &str = "simulation.json";
 
@@ -124,6 +146,10 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
         "--effect is a size, finite and at least 0 (--positive-share sets the signs)"
     );
     anyhow::ensure!(args.cells != Some(0), "--cells must be positive");
+    anyhow::ensure!(
+        (0.0..1.0).contains(&args.state.state_share),
+        "--state-share is a share, in [0, 1)"
+    );
     mkdir_parent(&args.out)?;
     let params = FitParams {
         groups: args.fit.groups,
@@ -132,7 +158,7 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
         ..FitParams::default()
     };
     let scratch = format!("{}.reference_rows.zarr", args.out);
-    let reference = fit_reference(
+    let mut reference = fit_reference(
         &args.reference,
         &args.gene_coords,
         args.chromosomes.as_deref(),
@@ -173,6 +199,15 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
 
     let n_cells = args.cells.unwrap_or(reference.n_cells);
     let (genes, peaks) = reference.features();
+    let state = &args.state;
+    if state.state_share > 0.0 {
+        reference.model.state = CellState::random(
+            genes.len() + peaks.len(),
+            state.state_factors,
+            state.state_share,
+            mix_seed(args.seed, STATE_SALT),
+        );
+    }
     let sample = sample_cells(&reference.model, &genes, &peaks, &links, n_cells, args.seed);
     let cells: Vec<Box<str>> = (0..n_cells).map(|j| format!("cell_{j}").into()).collect();
     let rna = format!("{}.rna.zarr", args.out);
@@ -239,7 +274,8 @@ fn write_gene_coords(reference: &Reference, path: &str) -> anyhow::Result<()> {
 }
 
 /// Each cell's true confounders: group, RNA and ATAC depth coordinates
-/// (standard normal), and the shared factors `eta_1`, ..., `eta_r`.
+/// (standard normal), the copula's shared factors `eta_1`, ..., `eta_r`,
+/// and the cell state `state_1`, ..., `state_q`.
 fn write_true_confounders(
     path: &str,
     cells: &[Box<str>],
@@ -250,16 +286,21 @@ fn write_true_confounders(
         confounders.iter().map(|c| f(c) as f32).collect()
     };
     let depth = [0, 1].map(|m| column(&|c| c.depth[m]));
-    let rank = confounders.first().map_or(0, |c| c.eta.len());
+    let first = confounders.first();
+    let rank = first.map_or(0, |c| c.eta.len());
     let eta: Vec<Vec<f32>> = (0..rank).map(|r| column(&|c| c.eta[r])).collect();
+    let factors = first.map_or(0, |c| c.state.len());
+    let state: Vec<Vec<f32>> = (0..factors).map(|r| column(&|c| c.state[r])).collect();
     let mut columns = vec![
         ("cell".into(), Column::Str(cells)),
         ("group".into(), Column::I32(&group)),
         ("depth_rna".into(), Column::F32(&depth[0])),
         ("depth_atac".into(), Column::F32(&depth[1])),
     ];
-    for (r, v) in eta.iter().enumerate() {
-        columns.push((format!("eta_{}", r + 1).into_boxed_str(), Column::F32(v)));
+    for (name, values) in [("eta", &eta), ("state", &state)] {
+        for (r, v) in values.iter().enumerate() {
+            columns.push((format!("{name}_{}", r + 1).into_boxed_str(), Column::F32(v)));
+        }
     }
     write_table(path, &columns)
 }

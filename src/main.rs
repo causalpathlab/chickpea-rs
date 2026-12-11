@@ -119,31 +119,29 @@ enum Commands {
 
     /// Paired RNA and ATAC drawn from a real multiome, with causal links planted
     #[command(
-        long_about = "Paired RNA and ATAC counts drawn from a real multiome, with causal\n\
-                      peak-to-gene links planted.\n\
+        long_about = "Paired RNA and ATAC counts drawn from a real multiome, with causal peak-to-gene links planted.\n\
                       \n\
-                      The reference's genes and peaks are fitted together by a\n\
-                      Gaussian copula: each feature's counts in each cell group\n\
-                      (k-means), each feature coupled to its modality's depth, and\n\
-                      a low-rank latent factor shared by both modalities. Cell\n\
-                      groups and the correlated depths confound peaks and genes. The\n\
-                      reference's own links do not survive the fit. Each linked\n\
-                      gene's causal peaks sit at distances drawn from ENCODE-rE2G's\n\
-                      enhancer-gene links; a link's effect beta is one number in\n\
-                      every cell and cell type, on the gene's log rate per SD of\n\
-                      the peak's latent accessibility, centred so the gene keeps\n\
-                      its mean.\n\
+                      The reference's genes and peaks are fitted together by a Gaussian copula:\n\
+                      each feature's counts in each cell group (k-means),\n\
+                      each feature coupled to its modality's depth,\n\
+                      and a low-rank latent factor shared by both modalities.\n\
+                      Cell groups and the correlated depths confound peaks and genes,\n\
+                      and --state-share adds a cell state within the groups.\n\
+                      The reference's own links do not survive the fit.\n\
+                      Each linked gene's causal peaks sit at distances drawn from ENCODE-rE2G's enhancer-gene links;\n\
+                      a link's effect beta is one number in every cell and cell type,\n\
+                      on the gene's log rate per SD of the peak's latent accessibility,\n\
+                      centred so the gene keeps its mean.\n\
                       \n\
-                      Writes {out}.rna.zarr, {out}.atac.zarr, {out}.gene_coords.tsv,\n\
-                      {out}.planted_links.parquet (gene, peak, gene_idx, peak_idx,\n\
-                      distance, beta), {out}.true_confounders.parquet (cell, group,\n\
-                      depth_rna, depth_atac, eta_1..: what every peak and gene share) and\n\
-                      {out}.simulation.json. Simulate at least two chromosomes for\n\
-                      `peak-to-gene natto`: its confounders come from the other\n\
-                      chromosomes.\n\
+                      Writes {out}.rna.zarr, {out}.atac.zarr and {out}.gene_coords.tsv;\n\
+                      {out}.planted_links.parquet (gene, peak, gene_idx, peak_idx, distance, beta);\n\
+                      {out}.true_confounders.parquet (cell, group, depth_rna, depth_atac, eta_*, state_*: what every peak and gene share);\n\
+                      and {out}.simulation.json.\n\
+                      Simulate at least two chromosomes for `peak-to-gene natto`:\n\
+                      its confounders come from the other chromosomes.\n\
                       \n\
                       Example:\n\
-                      \x20 chickpea simulate --reference pbmc.zarr.zip \\\n\
+\x20 chickpea simulate --reference pbmc.zarr.zip \\\n\
                       \x20     --gene-coords gene_coords.tsv.gz --chromosomes chr19,chr20 -o sim/pbmc"
     )]
     Simulate(Box<chickpea::simulate::SimulateArgs>),

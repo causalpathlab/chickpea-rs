@@ -44,13 +44,54 @@ pub struct GroupModel {
     pub depth_corr: f64,
 }
 
-/// What the sampler needs of a fit: the groups, and the latent factor over
-/// the copula's features (`hvg_pos[f]`: feature `f`'s row in it).
+/// A continuous cell state within the cell groups: `u ~ N(0, I_q)` per
+/// cell, on which every feature loads by a fixed unit vector `l_f`, so
+/// feature `f`'s depth-free latent is `sqrt(1 - share) e_f + sqrt(share)
+/// l_f . u`, still standard normal. It confounds every peak and gene within
+/// a group, as cell-type labels cannot adjust for.
+#[derive(Debug, Clone, Default)]
+pub struct CellState {
+    /// Share of each feature's latent variance the state carries.
+    pub share: f64,
+    /// Per feature, its unit loading over the `q` state factors.
+    pub loadings: Vec<Vec<f64>>,
+}
+
+impl CellState {
+    /// `factors` state factors carrying `share` of every one of `features`
+    /// features' latent variance, loadings drawn from `seed`.
+    #[must_use]
+    pub fn random(features: usize, factors: usize, share: f64, seed: u64) -> Self {
+        let loadings = (0..features)
+            .map(|f| {
+                let mut rng = StdRng::seed_from_u64(mix_seed(seed, f as u64));
+                let l: Vec<f64> = (0..factors).map(|_| standard_normal(&mut rng)).collect();
+                let norm = l
+                    .iter()
+                    .map(|x| x * x)
+                    .sum::<f64>()
+                    .sqrt()
+                    .max(f64::MIN_POSITIVE);
+                l.into_iter().map(|x| x / norm).collect()
+            })
+            .collect();
+        Self { share, loadings }
+    }
+
+    fn factors(&self) -> usize {
+        self.loadings.first().map_or(0, Vec::len)
+    }
+}
+
+/// What the sampler needs of a fit: the groups, the latent factor over
+/// the copula's features (`hvg_pos[f]`: feature `f`'s row in it), and the
+/// cell state.
 #[derive(Debug, Clone)]
 pub struct JointModel {
     pub groups: Vec<GroupModel>,
     pub copula: CopulaCovariance,
     pub hvg_pos: Vec<Option<u32>>,
+    pub state: CellState,
 }
 
 impl JointModel {
@@ -72,6 +113,7 @@ impl JointModel {
             groups,
             copula: fit.copula,
             hvg_pos: fit.hvg_pos,
+            state: CellState::default(),
         }
     }
 }
@@ -135,22 +177,21 @@ fn standard_normal(rng: &mut StdRng) -> f64 {
 }
 
 /// What a cell's peaks and genes share, the confounders of every peak and
-/// gene: its group, its RNA and ATAC depth coordinates, and the shared
-/// factors `eta`. Given them, a peak and a gene are independent but for a
-/// planted link.
+/// gene: its group, its RNA and ATAC depth coordinates, the copula's shared
+/// factors `eta`, and its cell state. Given them, a peak and a gene are
+/// independent but for a planted link.
 #[derive(Debug, Clone)]
 pub struct TrueConfounders {
     pub group: usize,
     pub depth: [f64; 2],
     pub eta: Vec<f64>,
+    pub state: Vec<f64>,
 }
 
 /// One cell's draws: its confounders, and the depth-free latent of each
 /// feature asked for.
 struct CellDraw {
-    group: usize,
-    depth: [f64; 2],
-    eta: Vec<f64>,
+    confounders: TrueConfounders,
     latent: Vec<f64>,
 }
 
@@ -180,23 +221,38 @@ fn draw_cell(model: &JointModel, features: &[usize], seed: u64, j: usize) -> Cel
     let eta: Vec<f64> = (0..copula.factor.ncols())
         .map(|_| standard_normal(&mut rng))
         .collect();
+    let state: Vec<f64> = (0..model.state.factors())
+        .map(|_| standard_normal(&mut rng))
+        .collect();
+    let (own, by_state) = ((1.0 - model.state.share).sqrt(), model.state.share.sqrt());
     let latent = features
         .iter()
-        .map(|&f| match model.hvg_pos[f] {
-            Some(h) => {
-                let h = h as usize;
-                let shared: f64 = (0..eta.len())
-                    .map(|r| f64::from(copula.factor[(h, r)]) * eta[r])
-                    .sum();
-                shared + f64::from(copula.ridge_sd[h]) * standard_normal(&mut rng)
+        .map(|&f| {
+            let e = match model.hvg_pos[f] {
+                Some(h) => {
+                    let h = h as usize;
+                    let shared: f64 = (0..eta.len())
+                        .map(|r| f64::from(copula.factor[(h, r)]) * eta[r])
+                        .sum();
+                    shared + f64::from(copula.ridge_sd[h]) * standard_normal(&mut rng)
+                }
+                None => standard_normal(&mut rng),
+            };
+            match model.state.loadings.get(f) {
+                Some(l) => {
+                    own * e + by_state * l.iter().zip(&state).map(|(a, b)| a * b).sum::<f64>()
+                }
+                None => e,
             }
-            None => standard_normal(&mut rng),
         })
         .collect();
     CellDraw {
-        group,
-        depth,
-        eta,
+        confounders: TrueConfounders {
+            group,
+            depth,
+            eta,
+            state,
+        },
         latent,
     }
 }
@@ -244,7 +300,7 @@ pub fn sample_cells(
                         .iter()
                         .map(|&(p, beta)| {
                             let u = phi(cell.latent[ng + p]);
-                            beta * latent_accessibility(model, peaks[p], cell.group, u)
+                            beta * latent_accessibility(model, peaks[p], cell.confounders.group, u)
                         })
                         .sum()
                 })
@@ -280,17 +336,17 @@ pub fn sample_cells(
         .into_par_iter()
         .map(|j| {
             let cell = draw_cell(model, &features, seed, j);
-            let grp = &model.groups[cell.group];
+            let grp = &model.groups[cell.confounders.group];
             let (mut rna, mut atac) = (Vec::new(), Vec::new());
             for (i, &f) in features.iter().enumerate() {
                 let rho = f64::from(grp.depth_rho[f]);
-                let depth = cell.depth[usize::from(i >= ng)];
+                let depth = cell.confounders.depth[usize::from(i >= ng)];
                 let z = rho * depth + (1.0 - rho * rho).max(0.0).sqrt() * cell.latent[i];
                 let scale = match scale_at.get(i).copied().flatten() {
                     Some(s) => (log_scale[j][s] - centre[s]).exp(),
                     None => 1.0,
                 };
-                let count = prepared[cell.group][i].inverse_cdf(phi(z), scale);
+                let count = prepared[cell.confounders.group][i].inverse_cdf(phi(z), scale);
                 if count > 0 {
                     let v = count as f32;
                     if i < ng {
@@ -300,12 +356,7 @@ pub fn sample_cells(
                     }
                 }
             }
-            let confounders = TrueConfounders {
-                group: cell.group,
-                depth: cell.depth,
-                eta: cell.eta,
-            };
-            (confounders, rna, atac)
+            (cell.confounders, rna, atac)
         })
         .collect();
     let mut sample = Sample {
@@ -349,6 +400,7 @@ mod tests {
                 ridge_sd: DVector::from_element(n, (1.0 - load * load).sqrt()),
             },
             hvg_pos: (0..n as u32).map(Some).collect(),
+            state: CellState::default(),
         }
     }
 
@@ -396,6 +448,35 @@ mod tests {
             "independent {}",
             count_corr(0.0)
         );
+    }
+
+    #[test]
+    fn a_cell_state_confounds_a_peak_and_a_gene_within_a_group() {
+        // features: 0 a peak, 1 a gene; one group, no link, no copula factor
+        let n = 4000;
+        let count_corr = |share: f64| {
+            let mut model = one_group(vec![spread(), spread()], 0.0);
+            model.state = CellState {
+                share,
+                loadings: vec![vec![1.0], vec![1.0]],
+            };
+            let s = sample_cells(&model, &[1], &[0], &[], n, 4);
+            let (rna, atac) = (dense(&s.rna, 1, n), dense(&s.atac, 1, n));
+            assert!(s.confounders.iter().all(|c| c.state.len() == 1));
+            corr(&rna[0], &atac[0])
+        };
+        assert!(count_corr(0.5) > 0.2, "confounded {}", count_corr(0.5));
+        assert!(count_corr(0.0).abs() < 0.05, "none {}", count_corr(0.0));
+    }
+
+    #[test]
+    fn random_state_loadings_are_unit_vectors() {
+        let state = CellState::random(50, 3, 0.2, 7);
+        assert_eq!(state.loadings.len(), 50);
+        for l in &state.loadings {
+            let norm: f64 = l.iter().map(|x| x * x).sum();
+            assert!((norm - 1.0).abs() < 1e-12 && l.len() == 3);
+        }
     }
 
     #[test]
@@ -452,6 +533,7 @@ mod tests {
                 ridge_sd: DVector::zeros(0),
             },
             hvg_pos: vec![None],
+            state: CellState::default(),
         };
         let us: Vec<f64> = (0..2000).map(|i| (f64::from(i) + 0.5) / 2000.0).collect();
         let x0: Vec<f64> = us
