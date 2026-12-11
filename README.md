@@ -89,9 +89,9 @@ loaded cell is binned, QC-failed ones too, since they are in the fit.
 
 ```bash
 chickpea embed-peak-to-gene \
-  --rna sim.rna.zarr \
-  --atac sim.atac.zarr \
-  --gene-coords sim.gene_coords.tsv.gz \
+  --rna sim.rna.zarr.zip \
+  --atac sim.atac.zarr.zip \
+  --gene-coords sim.gene_coords.tsv \
   -o out
 ```
 
@@ -231,7 +231,7 @@ chickpea simulate --reference pbmc_3k_multiome.zarr.zip \
   lowering it. A link acts within the cell groups, on the gene's latent
   through the peak's depth-free latent, with one coefficient `beta` in every
   cell and cell type.
-- **Outputs.** `{out}.rna.zarr`, `{out}.atac.zarr`, `{out}.gene_coords.tsv`,
+- **Outputs.** `{out}.rna.zarr.zip`, `{out}.atac.zarr.zip`, `{out}.gene_coords.tsv`,
   `{out}.planted_links.parquet` (the truth: `beta` is the link's
   coefficient on the peak's depth-free latent), `{out}.true_confounders.parquet`
   (each cell's group, depth coordinates, confounders `conf_*`, and the
@@ -321,8 +321,8 @@ peak from its neighbours (pseudobulks would average it away).
 
 ```bash
 chickpea peak-to-gene natto \
-  --rna sim.rna.zarr --atac sim.atac.zarr \
-  --gene-coords sim.gene_coords.tsv.gz \
+  --rna sim.rna.zarr.zip --atac sim.atac.zarr.zip \
+  --gene-coords sim.gene_coords.tsv \
   -o out/p2g
 ```
 
@@ -363,8 +363,8 @@ types; this is the marginal score. For the paper's own comparison, run the
 original package on the same data.
 
 ```bash
-chickpea p2g scarlink --rna sim.rna.zarr --atac sim.atac.zarr \
-  --gene-coords sim.gene_coords.tsv.gz -o out/p2g
+chickpea p2g scarlink --rna sim.rna.zarr.zip --atac sim.atac.zarr.zip \
+  --gene-coords sim.gene_coords.tsv -o out/p2g
 chickpea p2g corr-bg ... --background-peaks 200 -o out/p2g
 ```
 
@@ -382,8 +382,8 @@ tables and record:
 
 ```bash
 chickpea link \
-  --rna sim.rna.zarr --atac sim.atac.zarr \
-  --gene-coords sim.gene_coords.tsv.gz \
+  --rna sim.rna.zarr.zip --atac sim.atac.zarr.zip \
+  --gene-coords sim.gene_coords.tsv \
   -o out/link
 ```
 

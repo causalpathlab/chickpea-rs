@@ -9,6 +9,10 @@ use super::reference_fit::{fit_reference, FitParams, Reference};
 use crate::cis_candidates::{build_cis_pairs, AbcKernel};
 use crate::prelude::*;
 use crate::run_record::write_json;
+use data_beans::sparse_io::remove_backend_path;
+use data_beans::zarr_io::{
+    finalize_zarr_output, in_stage, leave_stage, make_stage, staging_zarr_dir,
+};
 use legume_numeric::matrix::parquet::{write_table, Column};
 use legume_numeric::matrix::rand_util::mix_seed;
 use serde_json::json;
@@ -181,14 +185,23 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
         n_hvg: args.fit.n_hvg,
         ..FitParams::default()
     };
-    let scratch = format!("{}.reference_rows.zarr", args.out);
+    // scratch in data-beans' stage beside the outputs, which a sync client
+    // such as Dropbox is told to leave alone
+    let stem = std::path::Path::new(&*args.out)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("sim");
+    let scratch = in_stage(&args.out, &format!("{stem}.reference_rows.zarr"));
+    make_stage(&scratch)?;
     let reference = fit_reference(
         &args.reference,
         &args.gene_coords,
         args.chromosomes.as_deref(),
         &params,
         &scratch,
-    )?;
+    );
+    leave_stage(&scratch);
+    let reference = reference?;
 
     let tss: Vec<_> = reference.tss.iter().cloned().map(Some).collect();
     let coords: Vec<_> = reference.coords.iter().cloned().map(Some).collect();
@@ -227,8 +240,8 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
     let shares = plan.mean_shares();
     let sample = sample_cells(&plan, n_cells, args.seed);
     let cells: Vec<Box<str>> = (0..n_cells).map(|j| format!("cell_{j}").into()).collect();
-    let rna = format!("{}.rna.zarr", args.out);
-    let atac = format!("{}.atac.zarr", args.out);
+    let rna = format!("{}.rna.zarr.zip", args.out);
+    let atac = format!("{}.atac.zarr.zip", args.out);
     write_counts(sample.rna, &reference.genes, &cells, &rna)?;
     write_counts(sample.atac, &reference.peaks, &cells, &atac)?;
     let gene_coords = format!("{}.gene_coords.tsv", args.out);
@@ -321,23 +334,30 @@ fn latent_design(
     })
 }
 
-/// Write `counts` (rows `rows`, columns `cells`) as a Zarr backend at `path`.
+/// Write `counts` (rows `rows`, columns `cells`) as a zipped Zarr backend
+/// at `path` (`.zarr.zip`): built in data-beans' stage beside it, so no
+/// directory of chunks comes and goes in the output folder, then zipped
+/// into place.
 fn write_counts(
     counts: Triplets,
     rows: &[Box<str>],
     cells: &[Box<str>],
     path: &str,
 ) -> anyhow::Result<()> {
+    let working = staging_zarr_dir(path);
+    make_stage(&working)?;
+    remove_backend_path(&working)?; // a failed run's leftover
     let nnz = counts.len();
     let mut data = create_sparse_from_triplets_owned(
         counts,
         (rows.len(), cells.len(), nnz),
-        Some(path),
+        Some(&working),
         Some(&SparseIoBackend::Zarr),
     )?;
     data.register_row_names_vec(rows);
     data.register_column_names_vec(cells);
-    Ok(())
+    drop(data);
+    finalize_zarr_output(&working, path)
 }
 
 /// The genes' positions, as `gene chr tss` with a header.
