@@ -17,7 +17,7 @@
 
 use super::confounder_splines::natural_spline_basis;
 use super::propensity_logistic::{standardized, FoldDesigns, Folds};
-use nalgebra::{Cholesky, DMatrix, DVector, Dyn};
+use nalgebra::{Cholesky, DMatrix, DVector, Dyn, LU};
 use rayon::prelude::*;
 
 /// How the expected outcome is fitted.
@@ -120,27 +120,41 @@ impl ExpectedOutcome {
         Response { y, xty }
     }
 
-    /// The shared expected outcome `m = E[Y | covariates]` of `r`,
-    /// cross-fitted on `designs`' folds with their `eta` factors.
+    /// The shared expected outcome `m = E[Y | covariates]`, cross-fitted on
+    /// `designs`' folds with their `eta` factors, of any outcome
+    /// ([`SharedFits::predict`]): what every such fit shares, whatever its
+    /// outcome, is computed here once per fold, the `eta` levels and the
+    /// `eta` block's part of the solve.
     #[must_use]
-    pub fn shared(&self, r: &Response, designs: &FoldDesigns) -> Vec<f64> {
-        self.crossfit(designs, |f, train, levels, nf| {
-            self.fit_shared(r, f, train, levels, nf)
-        })
-    }
-
-    /// The fit of fold `f` on all its training cells.
-    fn fit_shared(
-        &self,
-        r: &Response,
-        f: usize,
-        train: &[usize],
-        levels: &[Vec<u32>],
-        nf: usize,
-    ) -> DVector<f64> {
-        let all: Vec<usize> = (0..train.len()).collect();
-        let m = self.moments(r.y, train, &all, levels, nf, Some(&r.xty[f]));
-        self.solve_shared(f, &m)
+    pub fn shared_fits<'a>(&'a self, designs: &'a FoldDesigns) -> SharedFits<'a> {
+        let train = &designs.folds().train;
+        let folds = (0..train.len())
+            .into_par_iter()
+            .map(|f| {
+                let (lv_train, lv_test, nf) = designs.factor_levels(f);
+                let eta = (nf > 0).then(|| {
+                    let all: Vec<usize> = (0..train[f].len()).collect();
+                    let (xl, ll) = self.eta_gram(&train[f], &all, &lv_train, nf);
+                    let a_inv_xl = self.folds[f].1.solve(&xl);
+                    let schur = penalized(ll - xl.tr_mul(&a_inv_xl), self.ridge, nf);
+                    EtaBlock {
+                        xl,
+                        a_inv_xl,
+                        schur: SpdFactor::new(schur),
+                    }
+                });
+                SharedFold {
+                    lv_train,
+                    lv_test,
+                    eta,
+                }
+            })
+            .collect();
+        SharedFits {
+            eo: self,
+            designs,
+            folds,
+        }
     }
 
     /// The expected outcome of each arm of exposure `a`, `(mu1, mu0)`,
@@ -149,13 +163,14 @@ impl ExpectedOutcome {
     /// takes the shared fit there.
     #[must_use]
     pub fn per_arm(&self, r: &Response, a: &[bool], designs: &FoldDesigns) -> (Vec<f64>, Vec<f64>) {
+        let shared = self.shared_fits(designs);
         let arm = |side: bool| {
             self.crossfit(designs, |f, train, levels, nf| {
                 let rows: Vec<usize> = (0..train.len()).filter(|&t| a[train[t]] == side).collect();
                 if rows.len() < ARM_CELLS_PER_COLUMN * (self.x.ncols() + nf) {
-                    return self.fit_shared(r, f, train, levels, nf);
+                    return shared.beta(f, r);
                 }
-                let m = self.moments(r.y, train, &rows, levels, nf, None);
+                let m = self.moments(r.y, train, &rows, levels, nf);
                 self.solve_arm(f, train, &rows, &m)
             })
         };
@@ -170,32 +185,43 @@ impl ExpectedOutcome {
         F: Fn(usize, &[usize], &[Vec<u32>], usize) -> DVector<f64> + Sync,
     {
         let folds = designs.folds();
-        let d = self.x.ncols();
         let preds: Vec<Vec<f64>> = (0..folds.test.len())
             .into_par_iter()
             .map(|f| {
                 let (lv_train, lv_test, nf) = designs.factor_levels(f);
                 let beta = fit(f, &folds.train[f], &lv_train, nf);
-                let test = &folds.test[f];
-                let mut pred = vec![0.0; test.len()];
-                // down each column of the basis, as it is stored
-                for (col, &b) in self.x.column_iter().zip(beta.iter()) {
-                    for (p, &i) in pred.iter_mut().zip(test) {
-                        *p += b * col[i];
-                    }
-                }
-                for lv in &lv_test {
-                    for (p, &c) in pred.iter_mut().zip(lv) {
-                        if c > 0 {
-                            *p += beta[d + c as usize - 1];
-                        }
-                    }
-                }
-                pred
+                self.predict_fold(&folds.test[f], &lv_test, &beta)
             })
             .collect();
+        self.scatter(designs, preds)
+    }
+
+    /// The predictions at fold cells `test`, whose `eta` levels are
+    /// `lv_test`, of the coefficients `beta`: the dense block's, then the
+    /// `eta` columns'.
+    fn predict_fold(&self, test: &[usize], lv_test: &[Vec<u32>], beta: &DVector<f64>) -> Vec<f64> {
+        let d = self.x.ncols();
+        let mut pred = vec![0.0; test.len()];
+        // down each column of the basis, as it is stored
+        for (col, &b) in self.x.column_iter().zip(beta.iter()) {
+            for (p, &i) in pred.iter_mut().zip(test) {
+                *p += b * col[i];
+            }
+        }
+        for lv in lv_test {
+            for (p, &c) in pred.iter_mut().zip(lv) {
+                if c > 0 {
+                    *p += beta[d + c as usize - 1];
+                }
+            }
+        }
+        pred
+    }
+
+    /// Each fold's predictions, `preds`, put back at its test cells.
+    fn scatter(&self, designs: &FoldDesigns, preds: Vec<Vec<f64>>) -> Vec<f64> {
         let mut out = vec![0.0; self.x.nrows()];
-        for (test, p) in folds.test.iter().zip(preds) {
+        for (test, p) in designs.folds().test.iter().zip(preds) {
             for (&i, v) in test.iter().zip(p) {
                 out[i] = v;
             }
@@ -204,7 +230,7 @@ impl ExpectedOutcome {
     }
 
     /// The moments over training cells `train[rows]`, whose `nf` eta columns
-    /// are given per training row by `levels`; `X'y` is `xty` when given.
+    /// are given per training row by `levels`.
     fn moments(
         &self,
         y: &[f64],
@@ -212,18 +238,29 @@ impl ExpectedOutcome {
         rows: &[usize],
         levels: &[Vec<u32>],
         nf: usize,
-        xty: Option<&DVector<f64>>,
     ) -> Moments {
-        let d = self.x.ncols();
-        let mut xl = DMatrix::zeros(d, nf);
-        let xty = xty.cloned().unwrap_or_else(|| {
-            DVector::from_iterator(
-                d,
-                self.x
-                    .column_iter()
-                    .map(|c| rows.iter().map(|&r| c[train[r]] * y[train[r]]).sum::<f64>()),
-            )
-        });
+        let xty = DVector::from_iterator(
+            self.x.ncols(),
+            self.x
+                .column_iter()
+                .map(|c| rows.iter().map(|&r| c[train[r]] * y[train[r]]).sum::<f64>()),
+        );
+        let (xl, ll) = self.eta_gram(train, rows, levels, nf);
+        let ly = eta_sums(y, train, rows, levels, nf);
+        Moments { xty, xl, ll, ly }
+    }
+
+    /// `X'L` and `L'L` over training cells `train[rows]`, `L` the `nf` eta
+    /// columns given per training row by `levels`: what does not depend on
+    /// the outcome.
+    fn eta_gram(
+        &self,
+        train: &[usize],
+        rows: &[usize],
+        levels: &[Vec<u32>],
+        nf: usize,
+    ) -> (DMatrix<f64>, DMatrix<f64>) {
+        let mut xl = DMatrix::zeros(self.x.ncols(), nf);
         // down each column of the basis, as it is stored
         if nf > 0 {
             for (k, col) in self.x.column_iter().enumerate() {
@@ -237,13 +274,12 @@ impl ExpectedOutcome {
                 }
             }
         }
-        let (mut ll, mut ly) = (DMatrix::zeros(nf, nf), DVector::zeros(nf));
+        let mut ll = DMatrix::zeros(nf, nf);
         for &r in rows {
             for (a, lv) in levels.iter().enumerate() {
                 let Some(c) = (lv[r] as usize).checked_sub(1) else {
                     continue;
                 };
-                ly[c] += y[train[r]];
                 ll[(c, c)] += 1.0;
                 // a later factor's level on the same row
                 for lv2 in &levels[a + 1..] {
@@ -254,27 +290,7 @@ impl ExpectedOutcome {
                 }
             }
         }
-        Moments { xty, xl, ll, ly }
-    }
-
-    /// The fit on every training cell of fold `f`: the cached factor of the
-    /// dense block, the eta columns by their Schur complement.
-    fn solve_shared(&self, f: usize, m: &Moments) -> DVector<f64> {
-        let chol = &self.folds[f].1;
-        let a_inv_b = chol.solve(&m.xty);
-        let nf = m.ly.len();
-        if nf == 0 {
-            return a_inv_b;
-        }
-        let a_inv_xl = chol.solve(&m.xl);
-        let schur = penalized(&m.ll - m.xl.tr_mul(&a_inv_xl), self.ridge, nf);
-        let rhs = &m.ly - m.xl.tr_mul(&a_inv_b);
-        let beta_f = solve_spd(schur, &rhs);
-        let beta_d = a_inv_b - a_inv_xl * &beta_f;
-        let mut beta = DVector::zeros(beta_d.len() + nf);
-        beta.rows_mut(0, beta_d.len()).copy_from(&beta_d);
-        beta.rows_mut(beta_d.len(), nf).copy_from(&beta_f);
-        beta
+        (xl, ll)
     }
 
     /// The fit on the training cells `train[rows]` of fold `f`, their dense
@@ -306,6 +322,87 @@ impl ExpectedOutcome {
     }
 }
 
+/// What every shared fit on one set of designs shares
+/// ([`ExpectedOutcome::shared_fits`]): fitting another outcome on them costs
+/// its `X'y` ([`ExpectedOutcome::response`]), its `eta` sums and the solves.
+pub struct SharedFits<'a> {
+    eo: &'a ExpectedOutcome,
+    designs: &'a FoldDesigns,
+    folds: Vec<SharedFold>,
+}
+
+/// One fold's `eta` levels (training and test cells) and `eta` block (none
+/// without `eta`).
+struct SharedFold {
+    lv_train: Vec<Vec<u32>>,
+    lv_test: Vec<Vec<u32>>,
+    eta: Option<EtaBlock>,
+}
+
+/// A fold's `eta` columns `L`: `X'L`, the cached factor's `A^-1 X'L`, and
+/// the factor of the penalized Schur complement `L'L - L'X A^-1 X'L`.
+struct EtaBlock {
+    xl: DMatrix<f64>,
+    a_inv_xl: DMatrix<f64>,
+    schur: SpdFactor,
+}
+
+impl SharedFits<'_> {
+    /// The shared expected outcome of `r`, cross-fitted.
+    #[must_use]
+    pub fn predict(&self, r: &Response) -> Vec<f64> {
+        let test = &self.designs.folds().test;
+        let preds = (0..self.folds.len())
+            .into_par_iter()
+            .map(|f| {
+                self.eo
+                    .predict_fold(&test[f], &self.folds[f].lv_test, &self.beta(f, r))
+            })
+            .collect();
+        self.eo.scatter(self.designs, preds)
+    }
+
+    /// Fold `f`'s fit of `r` on all its training cells: the cached factor of
+    /// the dense block, the eta columns by their Schur complement.
+    fn beta(&self, f: usize, r: &Response) -> DVector<f64> {
+        let a_inv_b = self.eo.folds[f].1.solve(&r.xty[f]);
+        let fold = &self.folds[f];
+        let Some(eta) = &fold.eta else {
+            return a_inv_b;
+        };
+        let train = &self.designs.folds().train[f];
+        let nf = eta.xl.ncols();
+        let all: Vec<usize> = (0..train.len()).collect();
+        let ly = eta_sums(r.y, train, &all, &fold.lv_train, nf);
+        let beta_f = eta.schur.solve(&(ly - eta.xl.tr_mul(&a_inv_b)));
+        let beta_d = a_inv_b - &eta.a_inv_xl * &beta_f;
+        let mut beta = DVector::zeros(beta_d.len() + nf);
+        beta.rows_mut(0, beta_d.len()).copy_from(&beta_d);
+        beta.rows_mut(beta_d.len(), nf).copy_from(&beta_f);
+        beta
+    }
+}
+
+/// `L'y` over training cells `train[rows]`, `L` the `nf` eta columns given
+/// per training row by `levels`.
+fn eta_sums(
+    y: &[f64],
+    train: &[usize],
+    rows: &[usize],
+    levels: &[Vec<u32>],
+    nf: usize,
+) -> DVector<f64> {
+    let mut ly = DVector::zeros(nf);
+    for &r in rows {
+        for lv in levels {
+            if let Some(c) = (lv[r] as usize).checked_sub(1) {
+                ly[c] += y[train[r]];
+            }
+        }
+    }
+    ly
+}
+
 /// `g` with `ridge` added to its diagonal past the intercept (column 0), or
 /// to all of it when `nf` (a block of eta columns only) is positive; the
 /// intercept gets a tiny jitter.
@@ -316,13 +413,34 @@ fn penalized(mut g: DMatrix<f64>, ridge: f64, nf: usize) -> DMatrix<f64> {
     g
 }
 
+/// The factor of a symmetric positive (semi)definite matrix: Cholesky, else
+/// LU.
+enum SpdFactor {
+    Cholesky(Cholesky<f64, Dyn>),
+    Lu(LU<f64, Dyn, Dyn>),
+}
+
+impl SpdFactor {
+    fn new(g: DMatrix<f64>) -> Self {
+        match g.clone().cholesky() {
+            Some(ch) => Self::Cholesky(ch),
+            None => Self::Lu(g.lu()),
+        }
+    }
+
+    /// `g^-1 b`, or zeros where `g` is singular.
+    fn solve(&self, b: &DVector<f64>) -> DVector<f64> {
+        match self {
+            Self::Cholesky(ch) => ch.solve(b),
+            Self::Lu(lu) => lu.solve(b).unwrap_or_else(|| DVector::zeros(b.len())),
+        }
+    }
+}
+
 /// `g^-1 b` for a symmetric positive (semi)definite `g`: Cholesky, else LU,
 /// else zeros.
 fn solve_spd(g: DMatrix<f64>, b: &DVector<f64>) -> DVector<f64> {
-    match g.clone().cholesky() {
-        Some(ch) => ch.solve(b),
-        None => g.lu().solve(b).unwrap_or_else(|| DVector::zeros(b.len())),
-    }
+    SpdFactor::new(g).solve(b)
 }
 
 /// `X'X` over the rows `cells` of `x`.
@@ -363,7 +481,7 @@ mod tests {
                     ridge: 1.0,
                 },
             );
-            eo.shared(&eo.response(&y), &designs)
+            eo.shared_fits(&designs).predict(&eo.response(&y))
         };
         let line = {
             let eo = ExpectedOutcome::new(
@@ -374,7 +492,7 @@ mod tests {
                     ridge: 1.0,
                 },
             );
-            eo.shared(&eo.response(&y), &designs)
+            eo.shared_fits(&designs).predict(&eo.response(&y))
         };
         let mse = |m: &[f64]| {
             m.iter()
@@ -442,7 +560,7 @@ mod tests {
                     ridge: 1e-6,
                 },
             );
-            eo.shared(&eo.response(&y), &designs)
+            eo.shared_fits(&designs).predict(&eo.response(&y))
         };
         for i in 0..n {
             assert!((m[i] - y[i]).abs() < 1e-3, "cell {i}: {} vs {}", m[i], y[i]);
@@ -467,11 +585,13 @@ mod tests {
                 ridge: 0.5,
             },
         );
+        let shared = eo.shared_fits(&designs);
+        let response = eo.response(&y);
         for (f, train) in fo.train.iter().enumerate() {
             let (lv, _, nf) = designs.factor_levels(f);
             let all: Vec<usize> = (0..train.len()).collect();
-            let m = eo.moments(&y, train, &all, &lv, nf, None);
-            let (schur, full) = (eo.solve_shared(f, &m), eo.solve_arm(f, train, &all, &m));
+            let m = eo.moments(&y, train, &all, &lv, nf);
+            let (schur, full) = (shared.beta(f, &response), eo.solve_arm(f, train, &all, &m));
             assert!((schur - full).amax() < 1e-8, "fold {f}");
         }
     }

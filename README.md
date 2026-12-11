@@ -287,21 +287,29 @@ peak from its neighbours (pseudobulks would average it away).
 
 - **Effects.** A peak's count is cut into binary exposures at its break
   points (`--break-points`; default 1: open or not). Each exposure's effect
-  is an AIPW contrast from cross-fitted ridge-logistic propensities and
-  expected outcomes (ridge regressions on a natural spline basis of the
+  is an overlap-weighted contrast (partialling out): over the kept cells,
+  `theta = Σ (A − e)(y − m) / Σ (A − e)²`, with cross-fitted ridge-logistic
+  propensities `e` and one expected outcome `m = E[Y | confounders]` for
+  both arms (a ridge regression on a natural spline basis of the
   confounders, `--outcome-knots` knots each, penalty `--outcome-ridge`; a
-  round's other effects enter as factors),
-  with an influence-function variance; a peak's break points are merged by
-  ABF weights into one effect and one Wald z. The rounds use one expected
-  outcome for both arms, `E[Y | confounders]`: under no effect it is each
-  arm's, so a poor propensity does not inflate the null z. The reported
-  effect (`theta`, `se`) is that same estimate: consistent when the
-  propensity is right, the expected outcome's error then entering only at
-  second order; under a poor propensity only the test stays calibrated.
-  As a check on the propensity, the peaks in a credible set with a PIP of
-  at least 0.1 also get the effect with an expected outcome per arm
-  (`arm_theta`, `arm_se` in `causal_links`): a gap between it and `theta`
-  points at a poor propensity.
+  round's other effects enter as factors). It weights each cell by
+  `e (1 − e)`, so it never divides by a propensity, and estimates the
+  effect averaged with those weights. Under no effect `m` is each arm's
+  expected outcome, so a poor propensity does not inflate the null z. Its
+  variance is the one under no effect, from expression's cross-fitted
+  variance about `m`: a variance from each cell's own residual (the
+  sandwich) ties the error to the estimate when a peak is open in few
+  cells and expression is mostly zero, and the null z then skews negative.
+  A peak's break points are merged by ABF weights into one effect and one
+  Wald z. As a check on the propensity, the peaks in a credible set with a
+  PIP of at least 0.1 also get the same overlap-weighted effect from an
+  expected outcome per arm (`arm_theta`, `arm_se` in `causal_links`): a
+  gap between it and `theta` points at a poor propensity. A peak with no break point to test (see Overlap),
+  or none with a usable variance, has `theta`, `se` and `z` empty (NaN).
+- **Expression.** The outcome is a gene's `log1p` counts per 10^4 of the
+  cell's RNA counts (`--expression log-cp10k`, the default), or its raw
+  counts (`--expression counts`), with RNA depth left to the confounders
+  (log RNA depth is always one); `theta` is then a difference in counts.
 - **Overlap.** Cells with a propensity outside `[--trim, 1 - --trim]`
   (default 0.01) are left out of a contrast, not clipped; a break point
   with fewer than `--min-kept` kept cells (default 50) in an arm of some
@@ -340,9 +348,9 @@ all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`:
 
 | File | Contents |
 |------|----------|
-| `causal_links` | per gene and cis peak: `distance`, `theta` and `se` (adjusted for every selected effect, with the expected outcome shared by the arms), joint Wald `z`, `pip`, `effect` (the credible set holding it, -1 for none), and `arm_theta`, `arm_se` (a diagnostic, not the reported effect: with an expected outcome per arm; peaks in a credible set with PIP ≥ 0.1, NaN elsewhere) |
+| `causal_links` | per gene and cis peak: `distance`, `theta` and `se` (the overlap-weighted effect, adjusted for every selected effect, with the expected outcome shared by the arms; `se` is its standard error under no effect, the scale of the test, not an interval's; NaN when untested), joint Wald `z`, `pip`, `effect` (the credible set holding it, -1 for none), and `arm_theta`, `arm_se` (a diagnostic, not the reported effect: the same effect from an expected outcome per arm, `arm_se` its sandwich standard error; peaks in a credible set with PIP ≥ 0.1, NaN elsewhere) |
 | `causal_effects` | each effect's credible set, with `alpha` |
-| `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, `ess` (effective cells of the thinner arm; no effect below `--min-ess`), `trimmed` (share of cells left out of the overlap), `kept` (fewest kept cells in an arm of a training fold; no effect below `--min-kept`), and `smd` (largest weighted standardized mean difference of a confounder between the arms) |
+| `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, `ess` (effective cells of the thinner arm under the overlap weights; no effect below `--min-ess`), `trimmed` (share of cells left out of the overlap), `kept` (fewest kept cells in an arm of a training fold; no effect below `--min-kept`), and `smd` (largest standardized mean difference of a confounder between the arms under the overlap weights) |
 | `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds`, `cutoff`, and why it was `skipped` |
 | `causal_rounds` | with `--write-rounds`: every round's estimates |
 

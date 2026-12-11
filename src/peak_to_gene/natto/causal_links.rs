@@ -2,12 +2,14 @@
 //! embed-peak-to-gene's, so one prefix can hold both):
 //!
 //! - `causal_links`: per gene and cis peak, the effect adjusted for every
-//!   selected effect (`theta`, `se`, with the expected outcome shared by
-//!   the arms, as the rounds select on), its joint Wald `z`, `pip`, the
+//!   selected effect (`theta`, `se`: the overlap-weighted contrast the
+//!   rounds select on), its joint Wald `z` (all three NaN for a peak with
+//!   no break point tested or none with a usable variance), `pip`, the
 //!   `effect` whose credible set holds it (-1 for none), and, for a peak in
 //!   a credible set with a PIP of at least 0.1, a check on the propensity:
-//!   the effect with an expected outcome per arm (`arm_theta`, `arm_se`;
-//!   NaN elsewhere), which a poor propensity pulls away from `theta`;
+//!   the same overlap-weighted effect from an expected outcome per arm
+//!   (`arm_theta`, `arm_se`; NaN elsewhere), which a poor propensity pulls
+//!   away from `theta`;
 //! - `causal_effects`: each selected effect's credible set, with `alpha`;
 //! - `causal_break_points`: each peak's break points, with their effects,
 //!   ABF weights, the effective cells of the thinner arm, the fraction of
@@ -147,6 +149,18 @@ pub fn write_tables(
     Ok(())
 }
 
+/// Peak `j`'s `(theta, se, z)` in a round, NaN for a peak with no break
+/// point tested or none with a usable variance: the rounds carry it as no
+/// effect (`theta` 0, `z` 0, infinite `se`), which a table would show as a
+/// tested null.
+fn reported(stats: &RoundStats, j: usize) -> (f64, f64, f64) {
+    if stats.se[j].is_finite() {
+        (stats.theta[j], stats.se[j], stats.z_wald[j])
+    } else {
+        (f64::NAN, f64::NAN, f64::NAN)
+    }
+}
+
 fn write_links<'a>(
     out: &str,
     genes: &[Box<str>],
@@ -162,9 +176,10 @@ fn write_links<'a>(
         for (j, &p) in f.peaks.iter().enumerate() {
             rows.push(genes, peaks, f.gene, p);
             distance.push(f.distance[j]);
-            theta.push(last.theta[j]);
-            se.push(last.se[j]);
-            z.push(last.z_wald[j]);
+            let (t, s, zw) = reported(last, j);
+            theta.push(t);
+            se.push(s);
+            z.push(zw);
             pip.push(fm.pip[j]);
             arm_theta.push(fm.arm_theta[j]);
             arm_se.push(fm.arm_se[j]);
@@ -319,20 +334,14 @@ fn write_rounds<'a>(
         (vec![], vec![], vec![], vec![], vec![]);
     for (f, fm) in fits {
         for (r, stats) in fm.history.iter().enumerate() {
-            let RoundStats {
-                theta: t,
-                se: s,
-                z_wald,
-                selectable: sel,
-                ..
-            } = stats;
             for (j, &p) in f.peaks.iter().enumerate() {
                 rows.push(genes, peaks, f.gene, p);
                 round.push(r as i32);
-                theta.push(t[j] as f32);
-                se.push(s[j] as f32);
-                z.push(z_wald[j] as f32);
-                selectable.push(i32::from(sel[j]));
+                let (t, s, zw) = reported(stats, j);
+                theta.push(t as f32);
+                se.push(s as f32);
+                z.push(zw as f32);
+                selectable.push(i32::from(stats.selectable[j]));
             }
         }
     }

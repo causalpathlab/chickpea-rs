@@ -2,17 +2,20 @@
 //!
 //! Each peak's accessibility `D_j` is cut into binary exposures at its break
 //! points (`A_jc = 1[D_j >= tau_jc]`). Each exposure's effect on expression is
-//! an AIPW contrast with its own cross-fitted logistic propensity on the
-//! confounders `W` and the expected outcome on the same covariates, over the
-//! cells whose propensity is in `[trim, 1 - trim]` (a break point with
-//! fewer than `min_kept` such cells in an arm of some training fold is set
-//! aside). The rounds use one expected outcome for both arms,
-//! `m = E[Y | W, eta]`: under no effect it is each arm's, so a poor
-//! propensity does not inflate the null z. A peak's exposures are merged by
-//! ABF weights and tested jointly by a Wald z. The peaks in a credible set
-//! with a PIP of at least `arm_min_pip` also get, as a check on the
-//! propensity, the AIPW effect with an expected outcome per arm, in the
-//! reported round; the reported effect is the shared one. A single-effect softmax
+//! an overlap-weighted contrast (`overlap_contrast`) with its own
+//! cross-fitted logistic propensity on the confounders `W` and the expected
+//! outcome on the same covariates, over the cells whose propensity is in
+//! `[trim, 1 - trim]` (a break point with fewer than `min_kept` such cells
+//! in an arm of some training fold is set aside). The rounds use one
+//! expected outcome for both arms, `m = E[Y | W, eta]`: under no effect it
+//! is each arm's, so a poor propensity does not inflate the null z. The
+//! contrast's variance is the one under no effect, from expression's
+//! cross-fitted variance about `m` on `[1, W]`. A peak's exposures are
+//! merged by ABF weights and tested jointly by a Wald z. The peaks in a
+//! credible set with a PIP of at least `arm_min_pip` also get, as a check
+//! on the propensity, the same overlap-weighted effect from an expected
+//! outcome per arm (`augmented_overlap_contrast`), in the reported round;
+//! the reported effect is the one the rounds select on. A single-effect softmax
 //! over the peaks' z selects one effect per round, and the selection enters
 //! the other peaks' propensity models and expected outcome, as the
 //! confounder `eta_j = sum_{k != j} alpha_k theta_k D_k` (a factor of at
@@ -29,8 +32,10 @@
 //! This is fqtl-rs NATTO's algorithm (there for 0/1/2 dosages and two cuts),
 //! for any break points.
 
-use super::aipw_contrast::{aipw_contrast, overlap, z_score, Contrast};
 use super::break_point_merge::{merge_break_points, normalize_log_weights, Merged};
+use super::effect_contrasts::{
+    augmented_overlap_contrast, overlap, overlap_contrast, overlap_weights, z_score, Contrast,
+};
 use crate::peak_to_gene::expected_outcome::{ExpectedOutcome, OutcomeParams, Response};
 use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures, Starts};
 use crate::peak_to_gene::propensity_logistic::{
@@ -66,7 +71,7 @@ pub struct FineMapParams {
     /// training fold.
     pub min_arm: usize,
     /// A break point is dropped if either arm has fewer effective cells
-    /// under its propensity weights: too little overlap.
+    /// under the overlap weights: too little overlap.
     pub min_ess: f64,
     /// `eta` enters as a factor of at most this many levels (else quantile
     /// bins).
@@ -117,7 +122,7 @@ pub struct BreakPointStats {
     pub z: f64,
     /// Its ABF weight in the peak's merged effect.
     pub weight: f64,
-    /// Effective cells of its thinner arm under the propensity weights,
+    /// Effective cells of its thinner arm under the overlap weights,
     /// `(sum w)^2 / sum w^2` (NaN where no propensity was fitted).
     pub ess: f64,
     /// Fraction of cells left out for a propensity outside the overlap.
@@ -125,14 +130,15 @@ pub struct BreakPointStats {
     /// The fewest kept cells in an arm of a training fold.
     pub kept: f64,
     /// Largest |standardized mean difference| of a confounder between the
-    /// arms under the propensity weights: the balance they leave.
+    /// arms under the overlap weights: the balance they leave.
     pub smd: f64,
 }
 
 /// One round's estimates, per peak.
 #[derive(Debug, Clone)]
 pub struct RoundStats {
-    /// ABF-merged effect of the break points and its IJ se.
+    /// ABF-merged effect of the break points and its se (under no effect,
+    /// as `overlap_contrast` gives it).
     pub theta: Vec<f64>,
     pub se: Vec<f64>,
     /// `theta / se` (0 where the variance is degenerate); anti-conservative
@@ -143,7 +149,8 @@ pub struct RoundStats {
     pub z_wald: Vec<f64>,
     /// `[peak][break point]`.
     pub break_points: Vec<Vec<BreakPointStats>>,
-    /// Not in an earlier effect's credible set at the start of the round.
+    /// Tested (a break point with a usable variance) and not in an earlier
+    /// effect's credible set at the start of the round.
     pub selectable: Vec<bool>,
 }
 
@@ -158,8 +165,10 @@ pub struct FineMap {
     pub credible_sets: Vec<Vec<usize>>,
     pub pip: Vec<f64>,
     /// Per peak in a credible set with a PIP of at least `arm_min_pip`, its
-    /// effect in the reported round with an expected outcome per arm, and
-    /// its IJ se; NaN elsewhere.
+    /// overlap-weighted effect in the reported round from an expected
+    /// outcome per arm, and its sandwich (IJ) se, reported only: on a rarely
+    /// open peak it ties to the estimate as the rounds' variance would not;
+    /// NaN elsewhere.
     pub arm_theta: Vec<f64>,
     pub arm_se: Vec<f64>,
     pub cutoff: f64,
@@ -278,6 +287,8 @@ struct Exposure {
     a: Vec<bool>,
     e: Vec<f64>,
     keep: Vec<bool>,
+    /// Each cell's overlap weight ([`overlap_weights`]).
+    w: Vec<f64>,
     coef: Vec<DVector<f64>>,
     ess: f64,
     trimmed: f64,
@@ -289,6 +300,32 @@ struct Exposure {
 struct PeakFit {
     merged: Merged,
     break_points: Vec<BreakPointStats>,
+}
+
+/// Least variance [`outcome_and_variance`] gives a cell, as a share of the
+/// mean squared residual: a fit's variance can dip to or below zero.
+const MIN_VARIANCE_SHARE: f64 = 1e-2;
+
+/// The shared expected outcome `m` of `y` (whose [`Response`] is
+/// `response`) on `designs`, and `y`'s variance about it at each cell's
+/// covariates: the expected outcome of the squared residual, kept at least
+/// [`MIN_VARIANCE_SHARE`] of its mean. Both fits share the designs' pieces.
+pub(super) fn outcome_and_variance(
+    outcome: &ExpectedOutcome,
+    designs: &FoldDesigns,
+    y: &[f64],
+    response: &Response,
+) -> (Vec<f64>, Vec<f64>) {
+    let fits = outcome.shared_fits(designs);
+    let m = fits.predict(response);
+    let r2: Vec<f64> = y.iter().zip(&m).map(|(y, m)| (y - m).powi(2)).collect();
+    let floor = MIN_VARIANCE_SHARE * r2.iter().sum::<f64>() / r2.len().max(1) as f64;
+    let v = fits
+        .predict(&outcome.response(&r2))
+        .into_iter()
+        .map(|v| if v.is_finite() { v.max(floor) } else { floor })
+        .collect();
+    (m, v)
 }
 
 /// Everything a gene's rounds share.
@@ -303,6 +340,15 @@ struct Ctx<'a> {
     response: Response<'a>,
     /// The expected outcome on `[1, W]`: every peak's in round 1.
     m_base: Vec<f64>,
+    /// Expression's variance about `m_base` at each cell's confounders,
+    /// cross-fitted: the overlap contrast's variance under no effect, in
+    /// every round. A later round's residuals are no larger, so this errs
+    /// conservative; the variance about each round's own `m` let a null
+    /// peak confounded with a selected one through a nonlinear propensity
+    /// pass the cutoff in 6% of genes, not 3.5% (the acceptance grid's
+    /// `null_peaks_stay_out_under_strong_confounding`), and gained no
+    /// recall on the simulated multiome.
+    v_base: Vec<f64>,
     cutoff: f64,
     /// ABF prior variance.
     w0: f64,
@@ -316,7 +362,12 @@ impl<'a> Ctx<'a> {
     ) -> Self {
         let p = input.peaks.len();
         let response = confounders.outcome.response(input.y);
-        let m_base = confounders.outcome.shared(&response, &confounders.designs);
+        let (m_base, v_base) = outcome_and_variance(
+            &confounders.outcome,
+            &confounders.designs,
+            input.y,
+            &response,
+        );
         Self {
             input,
             params,
@@ -325,6 +376,7 @@ impl<'a> Ctx<'a> {
             outcome: &confounders.outcome,
             response,
             m_base,
+            v_base,
             cutoff: params.cutoff.unwrap_or_else(|| bonferroni_cutoff(p, 0.05)),
             w0: (params.prior_sd_ratio * input.y.population_std_dev()).powi(2),
         }
@@ -349,12 +401,14 @@ impl<'a> Ctx<'a> {
             Propensity::Fitted(designs, coef) => (crossfit_predict(designs, coef), coef.to_vec()),
         };
         let (keep, trimmed) = overlap(&e, self.params.trim);
-        let ess = arm_ess(&a, &e, &keep);
+        let w = overlap_weights(&a, &e, &keep);
+        let ess = arm_ess(&a, &w);
         let kept = fewest_kept(&a, &keep, &self.base.folds().test);
         Some(Exposure {
             a,
             e,
             keep,
+            w,
             coef,
             ess,
             trimmed,
@@ -366,6 +420,11 @@ impl<'a> Ctx<'a> {
     /// enough effective cells, on each side.
     fn estimable(&self, x: &Exposure) -> bool {
         x.kept >= self.params.min_kept && x.ess >= self.params.min_ess
+    }
+
+    /// The shared expected outcome of expression on `designs`.
+    fn outcome_on(&self, designs: &FoldDesigns) -> Vec<f64> {
+        self.outcome.shared_fits(designs).predict(&self.response)
     }
 
     /// Peak `j`'s break points: their contrasts merged, and their propensity
@@ -396,12 +455,12 @@ impl<'a> Ctx<'a> {
                         smd: f64::NAN,
                     };
                 };
-                let contrast = self
-                    .estimable(&x)
-                    .then(|| aipw_contrast(self.input.y, &x.a, &x.e, (m, m), &x.keep));
+                let contrast = self.estimable(&x).then(|| {
+                    overlap_contrast(self.input.y, &x.a, &x.e, (m, &self.v_base), &x.keep)
+                });
                 BreakPointFit {
                     contrast,
-                    smd: self.confounders.imbalance(&x.a, &x.e, &x.keep),
+                    smd: self.confounders.imbalance(&x.a, &x.w),
                     coef: Some(x.coef),
                     ess: x.ess,
                     trimmed: x.trimmed,
@@ -459,7 +518,7 @@ impl<'a> Ctx<'a> {
         let vanishes = |j: usize| own_term_vanishes(effects, j);
         let full = (!effects.is_empty() && (0..p).any(vanishes)).then(|| {
             let designs = self.full_designs(effects);
-            let m = self.outcome.shared(&self.response, &designs);
+            let m = self.outcome_on(&designs);
             (designs, m)
         });
         let (fits, coefs): (Vec<PeakFit>, Vec<Starts>) = (0..p)
@@ -470,13 +529,12 @@ impl<'a> Ctx<'a> {
                 }
                 let own;
                 let (designs, m) = if vanishes(j) {
-                    let (d, m) = full.as_ref().expect("built when a term vanishes");
-                    (d, m.as_slice())
+                    full.as_ref().expect("built when a term vanishes")
                 } else {
                     let d = self.own_designs(j, effects);
-                    let m = self.outcome.shared(&self.response, &d);
+                    let m = self.outcome_on(&d);
                     own = (d, m);
-                    (&own.0, own.1.as_slice())
+                    &own
                 };
                 self.fit_peak(j, Some(designs), Some(&starts[j]), m)
             })
@@ -507,7 +565,7 @@ impl<'a> Ctx<'a> {
 
     /// Peak `j`'s effect in the reported round (adjusted for `effects`, with
     /// the propensity coefficients `coefs` it fitted) with an expected
-    /// outcome per arm: its break points' AIPW contrasts merged,
+    /// outcome per arm: its break points' augmented overlap contrasts merged,
     /// `(theta, se)`.
     fn arm_effect(&self, j: usize, effects: &[&Effect], coefs: &Starts) -> (f64, f64) {
         let designs = (!effects.is_empty()).then(|| {
@@ -532,7 +590,7 @@ impl<'a> Ctx<'a> {
                     &x.a,
                     designs.as_ref().unwrap_or(self.base),
                 );
-                Some(aipw_contrast(
+                Some(augmented_overlap_contrast(
                     self.input.y,
                     &x.a,
                     &x.e,
@@ -653,13 +711,11 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// The effective cells of the thinner arm of exposure `a` under inverse
-/// propensity weights `1 / e` (exposed) and `1 / (1 - e)` (not), over the
-/// cells `keep`: `(sum w)^2 / sum w^2` per arm.
-fn arm_ess(a: &[bool], e: &[f64], keep: &[bool]) -> f64 {
+/// The effective cells of the thinner arm of exposure `a` under the cells'
+/// weights `w` (0 leaves a cell out): `(sum w)^2 / sum w^2` per arm.
+fn arm_ess(a: &[bool], w: &[f64]) -> f64 {
     let mut s = [[0.0; 2]; 2];
-    for ((&ai, &ei), _) in a.iter().zip(e).zip(keep).filter(|(_, &k)| k) {
-        let w = if ai { 1.0 / ei } else { 1.0 / (1.0 - ei) };
+    for (&ai, &w) in a.iter().zip(w) {
         let arm = &mut s[usize::from(ai)];
         arm[0] += w;
         arm[1] += w * w;
@@ -750,7 +806,12 @@ fn sorted(v: &[usize]) -> Vec<usize> {
     s
 }
 
-fn round_stats(fits: Vec<PeakFit>, selectable: Vec<bool>) -> RoundStats {
+/// A round's estimates; a peak with no break point tested is not
+/// selectable, so it takes no share of an effect.
+fn round_stats(fits: Vec<PeakFit>, mut selectable: Vec<bool>) -> RoundStats {
+    for (s, f) in selectable.iter_mut().zip(&fits) {
+        *s &= f.merged.var.is_finite();
+    }
     let theta = fits.iter().map(|f| f.merged.theta).collect();
     let se = fits.iter().map(|f| f.merged.var.sqrt()).collect();
     let z = fits

@@ -25,11 +25,11 @@ pub struct PairedInputArgs {
         value_hint = clap::ValueHint::FilePath,
         help = "Count files in any order: RNA, ATAC, or both in one file, paired by name",
         long_help = "Count files (zarr/h5) in any order, in place of --rna and --atac.\n\
-                     Each is told RNA, ATAC, or both (genes and peaks as rows of one\n\
-                     file, a 10x multiome matrix say) by its rows, a peak being named\n\
-                     chr:start-end. A file of both is a sample by itself; RNA and ATAC\n\
-                     files are paired by the words of their names (s1_gex.h5 with\n\
-                     s1_atac.h5), else in the order given."
+                     Each is told RNA, ATAC, or both (genes and peaks as rows of one file, a 10x multiome matrix say) by its rows,\n\
+                     a peak being named chr:start-end.\n\
+                     A file of both is a sample by itself;\n\
+                     RNA and ATAC files are paired by the words of their names (s1_gex.h5 with s1_atac.h5),\n\
+                     else in the order given."
     )]
     #[serde(skip)]
     pub data: Vec<Box<str>>,
@@ -40,10 +40,10 @@ pub struct PairedInputArgs {
         requires = "atac",
         value_hint = clap::ValueHint::FilePath,
         help = "RNA gene counts (zarr/h5), one file per sample",
-        long_help = "RNA gene counts (zarr/h5), one file per sample. With several\n\
-                     samples, each sample's cells are {barcode}@{sample}, the sample\n\
-                     named after its files, and each sample is a batch. A file of\n\
-                     genes and peaks together can be given as both --rna and --atac."
+        long_help = "RNA gene counts (zarr/h5), one file per sample.\n\
+                     With several samples, each sample's cells are {barcode}@{sample},\n\
+                     the sample named after its files, and each sample is a batch.\n\
+                     A file of genes and peaks together can be given as both --rna and --atac."
     )]
     #[serde(skip)]
     pub rna: Vec<Box<str>>,

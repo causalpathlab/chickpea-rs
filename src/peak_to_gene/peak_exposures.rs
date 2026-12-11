@@ -94,19 +94,11 @@ impl Confounders {
     }
 
     /// The largest absolute standardized mean difference of a confounder
-    /// between the arms of `a` over the cells `keep`, each weighted by its
-    /// inverse propensity (`e`): the balance the weights leave. The
-    /// confounders are standardized over every cell, so the difference is in
-    /// their sd.
+    /// between the arms of `a`, each cell weighted by `w` (0 leaves it out):
+    /// the balance the weights leave. The confounders are standardized over
+    /// every cell, so the difference is in their sd.
     #[must_use]
-    pub fn imbalance(&self, a: &[bool], e: &[f64], keep: &[bool]) -> f64 {
-        let w: Vec<f64> = (0..a.len())
-            .map(|i| match (keep[i], a[i]) {
-                (false, _) => 0.0,
-                (true, true) => 1.0 / e[i],
-                (true, false) => 1.0 / (1.0 - e[i]),
-            })
-            .collect();
+    pub fn imbalance(&self, a: &[bool], w: &[f64]) -> f64 {
         let mut total = [0.0; 2];
         for (&wi, &ai) in w.iter().zip(a) {
             total[usize::from(ai)] += wi;
@@ -241,6 +233,16 @@ impl SparseCounts {
             .map(|(&c, &v)| (c as usize, f64::from(v)))
     }
 
+    /// Its counts in every cell.
+    #[must_use]
+    pub fn dense(&self) -> Vec<f64> {
+        let mut d = vec![0.0; self.n];
+        for (i, v) in self.nonzeros() {
+            d[i] = v;
+        }
+        d
+    }
+
     /// Its largest count (0 for a peak never open).
     #[must_use]
     pub fn max(&self) -> f64 {
@@ -367,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn inverse_propensity_weights_balance_the_confounders() {
+    fn overlap_weights_balance_the_confounders() {
         use crate::peak_to_gene::propensity_logistic::sigmoid;
         use crate::peak_to_gene::test_data::{normal, rng};
         use rand::RngExt;
@@ -377,8 +379,11 @@ mod tests {
         let e: Vec<f64> = (0..n).map(|i| sigmoid(w[(i, 0)])).collect();
         let a: Vec<bool> = e.iter().map(|&p| r.random::<f64>() < p).collect();
         let c = Confounders::random_folds(&w, 2, 1, OutcomeParams::default()).unwrap();
-        let keep = vec![true; n];
-        assert!(c.imbalance(&a, &e, &keep) < 0.05);
-        assert!(c.imbalance(&a, &vec![0.5; n], &keep) > 0.5);
+        // the overlap weights, 1 - e exposed and e not, and flat ones
+        let w: Vec<f64> = (0..n)
+            .map(|i| if a[i] { 1.0 - e[i] } else { e[i] })
+            .collect();
+        assert!(c.imbalance(&a, &w) < 0.05);
+        assert!(c.imbalance(&a, &vec![0.5; n]) > 0.5);
     }
 }

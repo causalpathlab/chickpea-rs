@@ -64,18 +64,12 @@ fn scores(sim: &Sim, scorer: &Scorer) -> PairScores {
     scorer.score_gene(&gene_data(&sim.y, &refs, &abc, &features))
 }
 
-fn dense(x: &SparseCounts, n: usize) -> Vec<f64> {
-    let mut d = vec![0.0; n];
-    x.nonzeros().for_each(|(i, v)| d[i] = v);
-    d
-}
-
 #[test]
 fn corr_is_the_dense_pearson() {
     let sim = simulate(500, 4, 0, 1);
     let s = scores(&sim, &Scorer::Corr);
     for (j, p) in sim.peaks.iter().enumerate() {
-        let want = pearson_dense(&sim.y, &dense(p, 500));
+        let want = pearson_dense(&sim.y, &p.dense());
         assert!((s.score[j] - want).abs() < 1e-12, "{j}");
     }
 }
@@ -89,7 +83,7 @@ fn ols_is_the_dense_least_squares() {
         let s = scores(&sim, &Scorer::Ols(OlsBasis::new(&w)));
         let q = w.ncols();
         for (j, p) in sim.peaks.iter().enumerate() {
-            let x: Vec<f64> = dense(p, n).iter().map(|&v| f64::from(v >= 1.0)).collect();
+            let x: Vec<f64> = p.dense().iter().map(|&v| f64::from(v >= 1.0)).collect();
             // [1, W, x]
             let d = DMatrix::from_fn(n, q + 2, |i, k| match k {
                 0 => 1.0,
@@ -216,7 +210,6 @@ fn scarlink_scores_every_pair_and_abc_passes_its_shares() {
 #[test]
 fn corr_bg_sets_each_correlation_against_its_matched_pool() {
     let sim = simulate(600, 6, 0, 5);
-    let n = sim.y.len();
     // the pool: peaks 2..6, matched on made-up features
     let pool_features: Vec<PeakFeatures> = (0..4).map(|j| [j as f64, 0.0]).collect();
     let peaks: Vec<PoolPeak> = sim.peaks[2..]
@@ -238,10 +231,10 @@ fn corr_bg_sets_each_correlation_against_its_matched_pool() {
     let s = Scorer::CorrBg(pool).score_gene(&data);
     let r_pool: Vec<f64> = sim.peaks[2..]
         .iter()
-        .map(|p| pearson_dense(&sim.y, &dense(p, n)))
+        .map(|p| pearson_dense(&sim.y, &p.dense()))
         .collect();
     for (j, matched) in [[0, 1, 2], [1, 2, 3]].iter().enumerate() {
-        let r = pearson_dense(&sim.y, &dense(&sim.peaks[j], n));
+        let r = pearson_dense(&sim.y, &sim.peaks[j].dense());
         assert!((s.score[j] - r).abs() < 1e-12);
         let want = background_z(r, matched, &r_pool);
         assert!((s.z[j] - want).abs() < 1e-9, "{j}: {} vs {want}", s.z[j]);

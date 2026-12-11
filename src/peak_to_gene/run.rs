@@ -35,78 +35,67 @@ pub enum PeakToGeneMethod {
     #[command(
         long_about = "Causal cis links: fine-map each gene's cis peaks on cells.\n\
                       \n\
-                      Each cis peak's accessibility is a treatment of its gene's\n\
-                      expression. Its effect is an AIPW contrast at each of its break\n\
-                      points, from cross-fitted propensities and expected outcomes on\n\
-                      the confounders (a natural spline basis of each in the latter):\n\
-                      each cell's RNA and ATAC depth, batch, covariate shares (mito,\n\
-                      ribo) and module scores, expression PCs and accessibility LSI;\n\
-                      module scores, PCs and LSI over the other chromosomes' genes\n\
-                      and peaks only (never the embedding). Peaks are selected one\n\
-                      effect at a time, SuSiE-like, each selection entering the other\n\
-                      peaks' propensities, until no peak passes the cutoff; each\n\
-                      effect gets a credible set and each peak a PIP.\n\
+                      Each cis peak's accessibility is a treatment of its gene's expression.\n\
+                      Its effect is an overlap-weighted contrast at each of its break points (cells weighted by e(1 - e), e the propensity),\n\
+                      from cross-fitted propensities and expected outcomes on the confounders (a natural spline basis of each in the latter):\n\
+                      each cell's RNA and ATAC depth, batch, covariate shares (mito, ribo) and module scores, expression PCs and accessibility LSI;\n\
+                      module scores, PCs and LSI over the other chromosomes' genes and peaks only (never the embedding).\n\
+                      Peaks are selected one effect at a time, SuSiE-like,\n\
+                      each selection entering the other peaks' propensities,\n\
+                      until no peak passes the cutoff; each effect gets a credible set and each peak a PIP.\n\
                       \n\
-                      Each cell that passes QC is a unit: within a cell state, a\n\
-                      peak's accessibility varies from cell to cell, and that is\n\
-                      what tells a causal peak from its neighbours. A peak's break\n\
-                      points are its counts 1, 2, ... (--break-points; default 1:\n\
-                      open or not). Genes are taken in blocks of --block-genes\n\
-                      consecutive genes; each peak's first propensities are fitted\n\
-                      once per block and shared by the block's genes in cis of it.\n\
+                      Each cell that passes QC is a unit: within a cell state,\n\
+                      a peak's accessibility varies from cell to cell,\n\
+                      and that is what tells a causal peak from its neighbours.\n\
+                      A peak's break points are its counts 1, 2, ... (--break-points; default 1: open or not).\n\
+                      Genes are taken in blocks of --block-genes consecutive genes;\n\
+                      each peak's first propensities are fitted once per block and shared by the block's genes in cis of it.\n\
                       \n\
-                      {out}.causal_links.parquet has gene, peak, distance, theta, se,\n\
-                      z, pip, effect (the credible set holding the peak, -1 for\n\
-                      none) and, for a peak in a credible set with PIP >= 0.1, a\n\
-                      check on the propensity: the effect with an expected outcome\n\
-                      per arm (arm_theta, arm_se);\n\
-                      causal_effects, causal_break_points and causal_genes\n\
-                      hold the credible sets, break points and genes, and\n\
-                      {out}.causal.run.json the samples and flags.\n\
-        \n\
-        Example:\n\
-        \x20 chickpea p2g natto --rna s.rna.zarr --atac s.atac.zarr \\\n\
-        \x20     --gene-coords s.gene_coords.tsv.gz -o out/p2g"
+                      {out}.causal_links.parquet has gene, peak, distance, theta, se (under no effect), z, pip,\n\
+                      effect (the credible set holding the peak, -1 for none)\n\
+                      and, for a peak in a credible set with PIP >= 0.1, a check on the propensity:\n\
+                      the same overlap-weighted effect from an expected outcome per arm (arm_theta, arm_se);\n\
+                      causal_effects, causal_break_points and causal_genes hold the credible sets, break points and genes,\n\
+                      and {out}.causal.run.json the samples and flags.\n\
+                      \n\
+                      Example:\n\
+                      \x20 chickpea p2g natto --rna s.rna.zarr --atac s.atac.zarr \\\n\
+                      \x20     --gene-coords s.gene_coords.tsv.gz -o out/p2g"
     )]
     Natto(Box<NattoArgs>),
     /// SCARlink's gene model over the cis peaks: non-negative Poisson regression
     #[command(
-        long_about = "SCARlink's gene model (Mitra et al., Nat Genet 2024) over each gene's\n\
-        cis peaks: a Poisson regression of its counts per 10^4 on the peaks'\n\
-        accessibility, non-negative under an L2 penalty chosen by 5-fold Spearman\n\
-        correlation, a quarter of the cells held out. Each pair's score is its\n\
-        mean absolute Shapley value; the gene's fit, its held-out Spearman.\n\
-        Writes {out}.scarlink_links.parquet."
+        long_about = "SCARlink's gene model (Mitra et al., Nat Genet 2024) over each gene's cis peaks:\n\
+        a Poisson regression of its counts per 10^4 on the peaks' accessibility,\n\
+        non-negative under an L2 penalty chosen by 5-fold Spearman correlation,\n\
+        a quarter of the cells held out. Each pair's score is its mean absolute Shapley value;\n\
+        the gene's fit, its held-out Spearman. Writes {out}.scarlink_links.parquet."
     )]
     Scarlink(Box<PeakToGeneArgs>),
     /// Least squares of expression on each peak (--adjust: and the confounders)
     #[command(
-        long_about = "Least squares of each gene's expression on each cis peak open or not,\n\
-        with an intercept; its Wald z. With --adjust, also on the same\n\
-        confounders as natto.\n\
+        long_about = "Least squares of each gene's expression on each cis peak open or not, with an intercept;\n\
+        its Wald z. With --adjust, also on the same confounders as natto.\n\
         Writes {out}.ols_links.parquet."
     )]
     Ols(Box<OlsArgs>),
     /// Pearson correlation of expression and accessibility over cells
     #[command(
-        long_about = "Pearson correlation over the cells of each gene's expression (log1p per\n\
-        10^4) with each cis peak's counts; Fisher's z.\n\
-        Writes {out}.corr_links.parquet."
+        long_about = "Pearson correlation over the cells of each gene's expression (log1p per 10^4) with each cis peak's counts;\n\
+        Fisher's z. Writes {out}.corr_links.parquet."
     )]
     Corr(Box<PeakToGeneArgs>),
     /// Correlation against matched background peaks, as Signac's LinkPeaks
     #[command(
-        long_about = "Each pair's correlation set against background peaks on other\n\
-        chromosomes matched on the cells they are open in and their width, as\n\
-        Signac's LinkPeaks (which also matches GC content): z = (r - mean) / sd.\n\
+        long_about = "Each pair's correlation set against background peaks on other chromosomes matched on the cells they are open in and their width,\n\
+        as Signac's LinkPeaks (which also matches GC content): z = (r - mean) / sd.\n\
         Writes {out}.corr_bg_links.parquet."
     )]
     CorrBg(Box<CorrBgArgs>),
     /// The ABC contact share of each pair: distance alone, no data
     #[command(
         long_about = "Each pair's ABC contact share among its gene's cis candidates:\n\
-        distance alone, no counts beyond telling which peaks are open (a\n\
-        peak open in no cell is not scored, so a gene's shares may sum below 1).\n\
+        distance alone, no counts beyond telling which peaks are open (a peak open in no cell is not scored, so a gene's shares may sum below 1).\n\
         Writes {out}.abc_links.parquet."
     )]
     Abc(Box<PeakToGeneArgs>),
@@ -146,10 +135,10 @@ pub struct PeakToGeneArgs {
     #[arg(
         long,
         help = "Only the genes whose TSS lie here: chr or chr:start-end",
-        long_help = "Only the genes whose TSS lie in this region: a chromosome (chr1)\n\
-                     or an interval (chr1:1000000-5000000), such as one LD block.\n\
-                     Their cis peaks may lie outside it. Split a genome into jobs\n\
-                     this way; each writes its own tables."
+        long_help = "Only the genes whose TSS lie in this region:\n\
+                     a chromosome (chr1) or an interval (chr1:1000000-5000000), such as one LD block.\n\
+                     Their cis peaks may lie outside it. Split a genome into jobs this way;\n\
+                     each writes its own tables."
     )]
     pub region: Option<Box<str>>,
 

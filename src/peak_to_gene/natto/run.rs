@@ -40,12 +40,22 @@ pub struct FineMapArgs {
         long,
         default_value_t = 1,
         help = "Break points per peak: counts 1, 2, ..., this many",
-        long_help = "Break points per peak: each cuts a cell's count D into a binary\n\
-                     exposure D >= tau, at counts 1, 2, ..., this many (default 1:\n\
-                     open or not). A break point with fewer than --min-arm cells on a\n\
-                     side in some training fold is dropped."
+        long_help = "Break points per peak: each cuts a cell's count D into a binary exposure D >= tau,\n\
+                     at counts 1, 2, ..., this many (default 1: open or not).\n\
+                     A break point with fewer than --min-arm cells on a side in some training fold is dropped."
     )]
     pub break_points: usize,
+
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = Expression::LogCp10k,
+        help = "Scale of a gene's expression, the outcome: log-cp10k or counts",
+        long_help = "Scale of a gene's expression, the outcome of each contrast:\n\
+                     log-cp10k, log1p of its counts per 10^4 of the cell's RNA counts (default);\n\
+                     counts, its raw counts, with the cell's RNA depth left to the confounders (log RNA depth is always one)."
+    )]
+    pub expression: Expression,
 
     #[arg(long, default_value_t = 10, help = "Most effects selected per gene")]
     pub max_effects: usize,
@@ -72,7 +82,7 @@ pub struct FineMapArgs {
     #[arg(
         long,
         default_value_t = 20.0,
-        help = "Least effective cells (under the propensity weights) on each side of a break point"
+        help = "Least effective cells (under the overlap weights) on each side of a break point"
     )]
     pub min_ess: f64,
 
@@ -116,6 +126,16 @@ pub struct FineMapArgs {
         help = "Also write {out}.causal_rounds.parquet: every round's estimates"
     )]
     pub write_rounds: bool,
+}
+
+/// The scale a gene's expression, the outcome, is taken on.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Expression {
+    /// `log1p` of counts per 10^4 of the cell's RNA counts.
+    LogCp10k,
+    /// Raw counts.
+    Counts,
 }
 
 impl NattoArgs {
@@ -190,6 +210,7 @@ pub fn run_natto(args: &NattoArgs) -> anyhow::Result<()> {
             let ctx = BlockCtx {
                 p,
                 max_break_points: fm.break_points,
+                expression: fm.expression,
                 params: fm.fine_map_params(),
                 keep_rounds: fm.write_rounds,
             };
@@ -253,6 +274,7 @@ pub fn run_natto(args: &NattoArgs) -> anyhow::Result<()> {
 struct BlockCtx<'a> {
     p: &'a Prepared<'a>,
     max_break_points: usize,
+    expression: Expression,
     params: FineMapParams,
     keep_rounds: bool,
 }
@@ -288,7 +310,13 @@ impl BlockCtx<'_> {
         Ok(block
             .par_iter()
             .zip(expr)
-            .map(|(&g, c)| self.fine_map_one(g, &self.p.counts.expression(&c), &made, confounders))
+            .map(|(&g, c)| {
+                let y = match self.expression {
+                    Expression::LogCp10k => self.p.counts.expression(&c),
+                    Expression::Counts => c.dense(),
+                };
+                self.fine_map_one(g, &y, &made, confounders)
+            })
             .collect())
     }
 
