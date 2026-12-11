@@ -111,6 +111,12 @@ pub const P2G_SNAPATAC: Step = scored_step!(
     PeakToGeneArgs,
     ScoredMethod::SnapAtac
 );
+pub const P2G_SNAPATAC2: Step = scored_step!(
+    "snapatac2",
+    "SnapATAC2's elastic net of expression on every cis peak at once",
+    PeakToGeneArgs,
+    ScoredMethod::SnapAtac2
+);
 pub const P2G_OLS: Step = scored_step!(
     "ols",
     "Least squares of expression on each cis peak (--adjust: and the confounders)",
@@ -165,6 +171,7 @@ pub const STEPS: &[Step] = &[
     P2G_NATTO,
     P2G_SCARLINK,
     P2G_SNAPATAC,
+    P2G_SNAPATAC2,
     P2G_OLS,
     P2G_CORR,
     P2G_CORR_BG,

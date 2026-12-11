@@ -16,7 +16,9 @@
 //! SCARlink's cell-type Shapley values and its Wilcoxon test of each tile
 //! need cell types; this is the marginal score. No confounder enters.
 
-use super::poisson_regression::{fit_poisson_regression, FistaParams, PoissonFit, SparseColumns};
+use super::accelerated_proximal_gradient::FistaParams;
+use super::poisson_regression::{fit_poisson_regression, PoissonFit};
+use super::sparse_columns::SparseColumns;
 use crate::peak_to_gene::propensity_logistic::Folds;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;

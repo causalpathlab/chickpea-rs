@@ -13,7 +13,7 @@ use crate::peak_to_gene::{NattoArgs, ScoredMethod};
 use crate::run_record::tidy;
 use crate::steps::{
     self, not_over, takes_path, Step, EMBED_P2G, LINK, P2G_ABC, P2G_CORR, P2G_CORR_BG, P2G_NATTO,
-    P2G_OLS, P2G_SCARLINK, P2G_SNAPATAC, REGROUP,
+    P2G_OLS, P2G_SCARLINK, P2G_SNAPATAC, P2G_SNAPATAC2, REGROUP,
 };
 use anyhow::Context;
 use legume_mcp::cli::{check, describe, find, settable, to_argv};
@@ -83,10 +83,10 @@ either as PDF or PNG.\n\
 \n\
 Peak-to-gene links by one method each, on the same inputs: `p2g_natto_run` \
 fine-maps each gene's cis peaks on cells (causal links: theta, se, z, pip, \
-effect), and `p2g_scarlink_run`, `p2g_snapatac_run`, `p2g_ols_run`, \
-`p2g_corr_run`, `p2g_corr_bg_run` and `p2g_abc_run` score every cis pair by \
-SCARlink's gene model, SnapATAC's logistic regression of the binarized peak on \
-expression, least squares (on the confounders with `adjust`), correlation, \
+effect), and `p2g_scarlink_run`, `p2g_snapatac_run`, `p2g_snapatac2_run`, \
+`p2g_ols_run`, `p2g_corr_run`, `p2g_corr_bg_run` and `p2g_abc_run` score every \
+cis pair by SCARlink's gene model, SnapATAC's logistic regression of the \
+binarized peak on expression, SnapATAC2's elastic net, least squares (on the confounders with `adjust`), correlation, \
 correlation against matched background peaks, and the ABC contact share (score, z); each step's \
 flags from its `_flags` tool. `p2g_links` reads any of their links, the best \
 first. `link_run` runs peak-to-gene natto, then embed-peak-to-gene with its \
@@ -184,6 +184,15 @@ const P2G_SNAPATAC_RUN: Runnable = scored_runnable!(
      gene's expression over the cells of paired RNA and ATAC counts; its coefficient and \
      Wald z (SnapATAC counts only a positive z as a link)"
 );
+const P2G_SNAPATAC2_RUN: Runnable = scored_runnable!(
+    P2G_SNAPATAC2,
+    "snapatac2",
+    ScoredMethod::SnapAtac2,
+    "Cis links by SnapATAC2's model: chickpea peak-to-gene snapatac2, an elastic net \
+     (alpha 1, l1_ratio 0.5) of each gene's expression on all its cis peaks' counts at once \
+     over the cells of paired RNA and ATAC counts; each pair's coefficient, the gene's R² \
+     as its fit, no z"
+);
 const P2G_OLS_RUN: Runnable = scored_runnable!(
     P2G_OLS,
     "ols",
@@ -232,11 +241,12 @@ const LINK_RUN: Runnable = Runnable {
 };
 
 /// The steps an agent runs.
-const RUNNABLE: [&Runnable; 9] = [
+const RUNNABLE: [&Runnable; 10] = [
     &EMBED_RUN,
     &P2G_NATTO_RUN,
     &P2G_SCARLINK_RUN,
     &P2G_SNAPATAC_RUN,
+    &P2G_SNAPATAC2_RUN,
     &P2G_OLS_RUN,
     &P2G_CORR_RUN,
     &P2G_CORR_BG_RUN,
@@ -879,6 +889,7 @@ mod tests {
         let runs = [
             (&P2G_SCARLINK_RUN, ScoredMethod::Scarlink),
             (&P2G_SNAPATAC_RUN, ScoredMethod::SnapAtac),
+            (&P2G_SNAPATAC2_RUN, ScoredMethod::SnapAtac2),
             (&P2G_OLS_RUN, ScoredMethod::Ols),
             (&P2G_CORR_RUN, ScoredMethod::Corr),
             (&P2G_CORR_BG_RUN, ScoredMethod::CorrBg),

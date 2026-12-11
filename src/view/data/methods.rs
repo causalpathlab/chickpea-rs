@@ -25,7 +25,7 @@ pub enum Value {
     /// A test's z (ols, corr, corr-bg, snapatac: its positive part alone):
     /// drawn from the gene's Bonferroni cutoff.
     Z,
-    /// A score ranked within the gene (abc, scarlink): drawn by the
+    /// A score ranked within the gene (abc, scarlink, snapatac2): drawn by the
     /// locus's cutoff alone.
     Score,
 }
@@ -158,7 +158,7 @@ fn scored(m: ScoredMethod, out: &str) -> anyhow::Result<Found> {
         .map(|(&s, &z)| called_by.link_value(s, z))
         .collect();
     // a coefficient's z gives its standard error: the effect size
-    let effect = m.score_is_coefficient().then(|| {
+    let effect = m.score_has_standard_error().then(|| {
         let se = l.score.iter().zip(&l.z).map(|(b, z)| b / z).collect();
         (l.score, se)
     });
