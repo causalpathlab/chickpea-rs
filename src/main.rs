@@ -117,6 +117,35 @@ enum Commands {
         method: peak_to_gene::PeakToGeneMethod,
     },
 
+    /// Paired RNA and ATAC drawn from a real multiome, with causal links planted
+    #[command(
+        long_about = "Paired RNA and ATAC counts drawn from a real multiome,\n\
+                      with causal peak-to-gene links planted.\n\
+                      \n\
+                      Each feature's counts in each cell group (k-means on the reference) are kept exactly,\n\
+                      each feature coupled to its modality's depth.\n\
+                      Within the groups, each feature's latent variance is shared out, the shares summing to 1:\n\
+                      confounders that move peaks and genes alike (--confounder-pve),\n\
+                      factors that move peaks only (--atac-only-pve) or genes only (--rna-only-pve),\n\
+                      a linked gene's causal peaks (--link-pve), and the feature's own noise.\n\
+                      Cell groups, the correlated depths and the confounders confound peaks and genes.\n\
+                      The reference's own links do not survive the fit.\n\
+                      Each linked gene's causal peaks sit at distances drawn from ENCODE-rE2G's enhancer-gene links;\n\
+                      a link's coefficient beta is one number in every cell and cell type,\n\
+                      on the gene's latent through the peak's depth-free latent.\n\
+                      \n\
+                      Writes {out}.rna.zarr, {out}.atac.zarr and {out}.gene_coords.tsv;\n\
+                      {out}.planted_links.parquet (gene, peak, gene_idx, peak_idx, distance, beta);\n\
+                      {out}.true_confounders.parquet (cell, group, depth_rna, depth_atac, conf_*, atac_only_*, rna_only_*);\n\
+                      and {out}.simulation.json. Simulate at least two chromosomes for `peak-to-gene natto`:\n\
+                      its confounders come from the other chromosomes.\n\
+                      \n\
+                      Example:\n\
+                      \x20 chickpea simulate --reference pbmc.zarr.zip \\\n\
+                      \x20     --gene-coords gene_coords.tsv.gz --chromosomes chr19,chr20 -o sim/pbmc"
+    )]
+    Simulate(Box<chickpea::simulate::SimulateArgs>),
+
     /// Causal cis links, then the embedding with them as its gate prior
     #[command(
         long_about = "Causal cis links, then the embedding with them as its gate prior.\n\
@@ -291,6 +320,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Regroup(args) => embed_peak_to_gene::run_regroup(args),
         Commands::PeakToGene { method } => peak_to_gene::run_peak_to_gene(method),
         Commands::Link(args) => chickpea::link::run_link(args),
+        Commands::Simulate(args) => chickpea::simulate::run_simulate(args),
         Commands::Mcp => legume_mcp::serve_in_project(
             legume_mcp::ServerInfo {
                 name: mcp::SERVER.into(),

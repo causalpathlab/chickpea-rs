@@ -209,6 +209,54 @@ It writes `{out}.rna.zarr`, `{out}.atac.zarr`, and `{out}.gene_coords.tsv.gz`
 (the `--gene-coords` input above). Optional `--reference-rna`/`--reference-atac`
 switch a modality to NB+copula sampling fitted from a real reference.
 
+`chickpea simulate` instead draws both modalities from one real multiome
+(genes and peaks as rows of one matrix, as 10x writes it), so the cells
+keep the reference's cell types, depths and sparsity, and plants the
+causal links:
+
+```bash
+chickpea simulate --reference pbmc_3k_multiome.zarr.zip \
+  --gene-coords gene_coords.tsv.gz --chromosomes chr17,chr19,chr20,chr22 \
+  -o ./results/pbmc_sim
+```
+
+- **Fit.** Each feature's counts in each cell group (k-means on the
+  reference, `--groups`), from data-beans' copula fit, each coupled to its
+  own modality's depth; the two depths correlate as the reference's do.
+  Each cell group's counts are kept exactly: within a group, how features
+  co-vary is set by the latent design below. The reference's own links do
+  not survive the fit, so the planted links are the only ones.
+- **Latent variance within cell groups.** Each feature's depth-free latent
+  variance is shared out, the shares summing to 1:
+  confounders that move peaks and genes alike (`--confounder-pve`, default
+  0.1), factors that move peaks only (`--atac-only-pve`, 0.1) or genes only
+  (`--rna-only-pve`, 0.1), a linked gene's causal peaks (`--link-pve`, 0.1,
+  split over its links), and the feature's own noise. Cell groups and depths
+  confound too, so a method must adjust for the groups, the depths and the
+  confounders: adjusting for groups and depths alone leaves 16–22% of null
+  cis pairs at |z| > 1.96, and adding the true confounders, or PCs and LSI
+  over the other chromosomes, brings that to 6–7%. The peak-only factors
+  bias no null gene, so adjusting for them there costs only power (a
+  planted link's z falls from 4.2 to 3.9); but through a linked gene's
+  causal peaks they tie it to the other peaks they move, as linkage
+  disequilibrium does. Adjusting for the gene-only factors gains a little.
+  A gene's link share is less than `--link-pve` where its other shares
+  leave no room, and `--link-pve 0` plants no links.
+- **Links.** A share of the genes with cis peaks (`--linked-fraction`) get
+  `--causal-per-gene` causal peaks, at distances drawn from ENCODE-rE2G's
+  enhancer–gene links, each raising expression or (`--positive-share`)
+  lowering it. A link acts within the cell groups, on the gene's latent
+  through the peak's depth-free latent, with one coefficient `beta` in every
+  cell and cell type.
+- **Outputs.** `{out}.rna.zarr`, `{out}.atac.zarr`, `{out}.gene_coords.tsv`,
+  `{out}.planted_links.parquet` (the truth: `beta` is the link's
+  coefficient on the peak's depth-free latent), `{out}.true_confounders.parquet`
+  (each cell's group, depth coordinates, confounders `conf_*`, and the
+  one-modality factors `atac_only_*` and `rna_only_*`: given the group,
+  depths and confounders, a null gene is independent of every peak) and `{out}.simulation.json` (with each kind of feature's
+  mean variance shares). Simulate at least two chromosomes for
+  `peak-to-gene natto`: its confounders come from the other chromosomes.
+
 ## Peak-to-gene: links by method
 
 `chickpea peak-to-gene <method>` (alias `p2g`) links each gene to its cis
