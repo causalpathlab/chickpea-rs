@@ -38,10 +38,10 @@ pub struct NattoArgs {
 pub struct FineMapArgs {
     #[arg(
         long,
-        default_value_t = 1,
+        default_value_t = 2,
         help = "Break points per peak: counts 1, 2, ..., this many",
         long_help = "Break points per peak: each cuts a cell's count D into a binary exposure D >= tau,\n\
-                     at counts 1, 2, ..., this many (default 1: open or not).\n\
+                     at counts 1, 2, ..., this many (default 2: D >= 1 and D >= 2).\n\
                      A break point with fewer than --min-arm cells on a side in some training fold is dropped."
     )]
     pub break_points: usize,

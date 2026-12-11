@@ -74,8 +74,15 @@ fn peak_to_gene_writes_every_gene_and_cis_pair() {
         &[],
         &["tau", "ess", "theta", "kept", "trimmed", "smd"],
     );
-    assert_eq!(n[0].len(), common::N_GENES * common::PEAKS_PER_GENE);
-    assert!(n[0].iter().all(|&t| t == 1.0), "one break point per peak");
+    // the default two break points: every peak's 1, and 2 where it reaches it
+    let pairs = common::N_GENES * common::PEAKS_PER_GENE;
+    assert!(
+        (pairs..=2 * pairs).contains(&n[0].len()),
+        "{} rows",
+        n[0].len()
+    );
+    assert!(n[0].iter().all(|&t| t == 1.0 || t == 2.0), "taus 1 and 2");
+    assert_eq!(n[0].iter().filter(|&&t| t == 1.0).count(), pairs);
     for (k, &theta) in n[2].iter().enumerate() {
         let (ess, kept, trimmed, smd) = (n[1][k], n[3][k], n[4][k], n[5][k]);
         // below --min-ess or --min-kept, a break point is listed with no
@@ -94,7 +101,7 @@ fn peak_to_gene_writes_every_gene_and_cis_pair() {
 
     let record = std::fs::read_to_string(format!("{out}.causal.run.json")).unwrap();
     let record: serde_json::Value = serde_json::from_str(&record).unwrap();
-    assert_eq!(record["flags"]["break_points"], 1);
+    assert_eq!(record["flags"]["break_points"], 2);
 }
 
 #[test]

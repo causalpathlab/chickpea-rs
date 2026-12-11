@@ -286,7 +286,7 @@ a peak's accessibility varies from cell to cell, and that tells a causal
 peak from its neighbours (pseudobulks would average it away).
 
 - **Effects.** A peak's count is cut into binary exposures at its break
-  points (`--break-points`; default 1: open or not). Each exposure's effect
+  points (`--break-points`; default 2: `D >= 1` and `D >= 2`). Each exposure's effect
   is an overlap-weighted contrast (partialling out): over the kept cells,
   `theta = Σ (A − e)(y − m) / Σ (A − e)²`, with cross-fitted ridge-logistic
   propensities `e` and one expected outcome `m = E[Y | confounders]` for

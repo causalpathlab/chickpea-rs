@@ -47,7 +47,7 @@ pub enum PeakToGeneMethod {
                       Each cell that passes QC is a unit: within a cell state,\n\
                       a peak's accessibility varies from cell to cell,\n\
                       and that is what tells a causal peak from its neighbours.\n\
-                      A peak's break points are its counts 1, 2, ... (--break-points; default 1: open or not).\n\
+                      A peak's break points are its counts 1, 2, ... (--break-points; default 2: D >= 1 and D >= 2).\n\
                       Genes are taken in blocks of --block-genes consecutive genes;\n\
                       each peak's first propensities are fitted once per block and shared by the block's genes in cis of it.\n\
                       \n\
