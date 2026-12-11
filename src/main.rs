@@ -37,8 +37,8 @@ fn print_logo() {
     long_about = "chickpea: peak-to-gene cis-regulatory linkage\n\
                   \n\
                   Links ATAC peaks to RNA genes in paired single-cell RNA + ATAC data.\n\
-                  Peaks become gene features: each gene gets an ATAC track,\n\
-                  embedded next to its RNA track against shared pseudobulks.\n\
+                  Peaks become gene features:\n\
+                  each gene gets an ATAC track, embedded next to its RNA track against shared pseudobulks.\n\
                   Each gene then attends over its cis peaks, and the shares are the links.\n\
                   \n\
                   Usage:\n\
@@ -66,25 +66,19 @@ enum Commands {
     #[command(
         long_about = "Embed RNA genes and ATAC peaks together; link cis peaks over the embedding.\n\
                       \n\
-                      RNA genes and ATAC peaks are embedded on one multiome axis\n\
-                      (ATAC module-only, like senna bge --multiome). Each gene's\n\
-                      score mixes in the accessibility of its cis peaks, pooled\n\
-                      through ReLU gates on distance (--mix), and its profile is\n\
-                      pulled toward it (--align-weight), so genes and peaks share\n\
-                      one feature space.\n\
-                      A link's score is its gate times the correlation across\n\
-                      pseudobulks of the peak module's score and the gene's (so\n\
-                      peaks of one ATAC module share a corr; --peak-modules sets\n\
-                      how finely).\n\
+                      RNA genes and ATAC peaks are embedded on one multiome axis (ATAC module-only, like senna bge --multiome).\n\
+                      Each gene's score mixes in the accessibility of its cis peaks,\n\
+                      pooled through ReLU gates on distance (--mix),\n\
+                      and its profile is pulled toward it (--align-weight),\n\
+                      so genes and peaks share one feature space.\n\
+                      A link's score is its gate times the correlation across pseudobulks of the peak module's score and the gene's (so peaks of one ATAC module share a corr; --peak-modules sets how finely).\n\
                       \n\
-                      {out}.links.parquet has gene, peak, distance, abc, gate,\n\
-                      corr and score (gate × corr), and gene_idx and peak_idx.\n\
-                      {out}.links_by_cluster.parquet has each pair's gate and abc\n\
-                      shares in each cell group (Leiden clusters, or --groups).\n\
+                      {out}.links.parquet has gene, peak, distance, abc, gate, corr and score (gate × corr),\n\
+                      and gene_idx and peak_idx.\n\
+                      {out}.links_by_cluster.parquet has each pair's gate and abc shares in each cell group (Leiden clusters, or --groups).\n\
                       Gene, peak and cell embeddings and cell clusters are written too,\n\
                       and {out}.run.json records the samples' files, groups and flags.\n\
-                      `chickpea view {out}` looks at them; `chickpea regroup` redoes\n\
-                      the groups.",
+                      `chickpea view {out}` looks at them; `chickpea regroup` redoes the groups.",
         after_long_help = ENV_HELP,
         aliases = steps::EMBED_P2G_ALIASES
     )]
@@ -150,14 +144,12 @@ enum Commands {
     #[command(
         long_about = "Causal cis links, then the embedding with them as its gate prior.\n\
                       \n\
-                      Runs peak-to-gene natto, then embed-peak-to-gene --links on its\n\
-                      causal links, under one output prefix: the embedding pools\n\
-                      each gene's cis pairs with PIP at least --min-pip, its prior\n\
-                      each pair's share of the gene's PIP, in place of the ABC\n\
-                      contact. Both steps write their own tables and records\n\
-                      ({out}.causal_*.parquet and {out}.causal.run.json, then\n\
-                      {out}.*.parquet and {out}.run.json), and each stays runnable\n\
-                      alone. The flags are both steps' (see their --help).\n\
+                      Runs peak-to-gene natto, then embed-peak-to-gene --links on its causal links,\n\
+                      under one output prefix:\n\
+                      the embedding pools each gene's cis pairs with PIP at least --min-pip,\n\
+                      its prior each pair's share of the gene's PIP, in place of the ABC contact.\n\
+                      Both steps write their own tables and records ({out}.causal_*.parquet and {out}.causal.run.json, then {out}.*.parquet and {out}.run.json),\n\
+                      and each stays runnable alone. The flags are both steps' (see their --help).\n\
                       \n\
                       Example:\n\
                       \x20 chickpea link --rna s.rna.zarr --atac s.atac.zarr \\\n\
@@ -170,18 +162,15 @@ enum Commands {
     #[command(
         long_about = "A finished run's per-group tables again, for other cell groups.\n\
                       \n\
-                      A group's link shares need only the trained gates (in\n\
-                      {run}.links.parquet) and the peaks' accessibility in its cells,\n\
-                      so the run is not trained again: a lupin round's cell types\n\
-                      take the place of the Leiden clusters in minutes. Each sample's\n\
-                      ATAC is the file the run's record ({run}.run.json, or a\n\
-                      regrouped run's {run}.regroup.json) names; --atac gives one\n\
-                      that has moved.\n\
+                      A group's link shares need only the trained gates (in {run}.links.parquet) and the peaks' accessibility in its cells,\n\
+                      so the run is not trained again:\n\
+                      a lupin round's cell types take the place of the Leiden clusters in minutes.\n\
+                      Each sample's ATAC is the file the run's record ({run}.run.json, or a regrouped run's {run}.regroup.json) names;\n\
+                      --atac gives one that has moved.\n\
                       \n\
-                      Writes {out}.groups, cell_clusters, peak_rates and\n\
-                      links_by_cluster, and {out}.regroup.json, which names the run\n\
-                      whose links it uses, so {out} opens as a run of its own\n\
-                      (chickpea view {out}) without copying them.\n\
+                      Writes {out}.groups, cell_clusters, peak_rates and links_by_cluster,\n\
+                      and {out}.regroup.json, which names the run whose links it uses,\n\
+                      so {out} opens as a run of its own (chickpea view {out}) without copying them.\n\
                       \n\
                       Example:\n\
                       \x20 chickpea regroup --run out/embed_p2g --groups lupin/X.L2.json \\\n\
@@ -194,12 +183,11 @@ enum Commands {
     #[command(
         long_about = "Serve chickpea's tools to an agent over the Model Context Protocol.\n\
                       \n\
-                      stdin and stdout carry the protocol; logs go to stderr. The tools\n\
-                      list embed-peak-to-gene's flags, run it in the background, read the\n\
-                      links a run wrote, regroup a run by other cell groups, and look\n\
-                      at it as `chickpea view` does, figures included. Outputs, a driver script and a lab notebook are\n\
-                      kept under the project (the working directory, or\n\
-                      LEGUME_MCP_PROJECT).\n\
+                      stdin and stdout carry the protocol; logs go to stderr.\n\
+                      The tools list embed-peak-to-gene's flags, run it in the background,\n\
+                      read the links a run wrote, regroup a run by other cell groups,\n\
+                      and look at it as `chickpea view` does, figures included.\n\
+                      Outputs, a driver script and a lab notebook are kept under the project (the working directory, or LEGUME_MCP_PROJECT).\n\
                       \n\
                       Any MCP client runs it as the command `chickpea mcp`:\n\
                       \x20 claude mcp add chickpea -e LEGUME_MCP_PROJECT=\"$PWD\" -- chickpea mcp\n\
@@ -210,24 +198,25 @@ enum Commands {
     /// Set up a step in the terminal and run it
     #[cfg(feature = "tui")]
     #[command(long_about = format!(
-        "Set up a chickpea step in the terminal and run it.\n\n\
-         The data pane holds the count files, a row per sample (its RNA and\n\
-         ATAC): a opens a file browser where space marks several files, and\n\
-         each is told RNA, ATAC or both (genes and peaks in one file) and\n\
-         paired with its sample's by name.\n\
+        "Set up a chickpea step in the terminal and run it.\n\
+         \n\
+         The data pane holds the count files, a row per sample (its RNA and ATAC):\n\
+         a opens a file browser where space marks several files,\n\
+         and each is told RNA, ATAC or both (genes and peaks in one file) and paired with its sample's by name.\n\
          Tab goes to the flags: each flag of the step is a row of the form,\n\
-         with its help (those --help hides dim, at the end); enter changes\n\
-         the row under the cursor (a file flag opens the browser, e types\n\
-         it), d puts it back to its default.\n\
-         The mouse works too: a click picks a row, a second click changes it,\n\
-         the wheel scrolls, and the tabs at the top switch panes.\n\
-         The command line the form stands for is shown at the foot, checked\n\
-         as chickpea parses it. ctrl+r runs it, with its log and progress on\n\
-         screen; a run is never written over an existing one. x stops it.\n\n\
+         with its help (those --help hides dim, at the end);\n\
+         enter changes the row under the cursor (a file flag opens the browser, e types it),\n\
+         d puts it back to its default. The mouse works too: a click picks a row,\n\
+         a second click changes it, the wheel scrolls, and the tabs at the top switch panes.\n\
+         The command line the form stands for is shown at the foot, checked as chickpea parses it.\n\
+         ctrl+r runs it, with its log and progress on screen;\n\
+         a run is never written over an existing one. x stops it.\n\
+         \n\
          A step given after `--` runs at once:\n\
          \x20 chickpea run -- embed-peak-to-gene --rna r.zarr --atac a.zarr \\\n\
          \x20     --gene-coords g.tsv -o out/embed_p2g\n\
-         This is how `embed_p2g_run` on `chickpea mcp` runs in the background.\n\n\
+         This is how `embed_p2g_run` on `chickpea mcp` runs in the background.\n\
+         \n\
          {}",
         legume_tui::cli::session_help(
             &chickpea::tui::TOOL,
@@ -242,22 +231,24 @@ enum Commands {
     /// Look at a run's links, genome-wide and at a gene's locus
     #[cfg(feature = "tui")]
     #[command(long_about = format!(
-        "Look at a finished embed-peak-to-gene run's links.\n\n\
-         Genes are ranked by their links, one number each (their best link,\n\
-         or how many reach a cutoff), by score, gate, corr or abc, and drawn\n\
-         genome-wide at their TSS; a gene's locus shows its cis candidates,\n\
-         as arcs over each cell group's accessibility, or as straight lines\n\
-         from its peaks to its TSS (--layout bipartite). Either\n\
-         figure is written as PDF or PNG (--pdf, --png) or printed as text\n\
-         (--text), where a locus is a grid of its peaks by cell group.\n\
-         On the screen, the wheel moves through the genes over their list and\n\
-         zooms over the figure; a click on a gene goes to it, and a second\n\
-         click to its locus.\n\n\
+        "Look at a finished embed-peak-to-gene run's links.\n\
+         \n\
+         Genes are ranked by their links,\n\
+         one number each (their best link, or how many reach a cutoff), by score, gate, corr or abc,\n\
+         and drawn genome-wide at their TSS; a gene's locus shows its cis candidates,\n\
+         as arcs over each cell group's accessibility,\n\
+         or as straight lines from its peaks to its TSS (--layout bipartite).\n\
+         Either figure is written as PDF or PNG (--pdf, --png) or printed as text (--text),\n\
+         where a locus is a grid of its peaks by cell group.\n\
+         On the screen, the wheel moves through the genes over their list and zooms over the figure;\n\
+         a click on a gene goes to it, and a second click to its locus.\n\
+         \n\
          Examples:\n\
          \x20 chickpea view out/embed_p2g\n\
          \x20 chickpea view out/embed_p2g.links.parquet --gene GENE1\n\
          \x20 chickpea view out/embed_p2g --gene GENE1 --pdf gene1.pdf\n\
-         \x20 chickpea view out/embed_p2g --genome --summary count --text 120\n\n\
+         \x20 chickpea view out/embed_p2g --genome --summary count --text 120\n\
+         \n\
          {}",
         legume_tui::cli::session_help(
             &chickpea::tui::TOOL,

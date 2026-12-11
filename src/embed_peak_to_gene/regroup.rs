@@ -45,12 +45,10 @@ pub struct RegroupArgs {
         num_args = 1..,
         value_hint = clap::ValueHint::FilePath,
         help = "ATAC peak counts in place of the files the run's record names",
-        long_help = "ATAC peak counts (zarr/h5) in place of the files the run's record\n\
-                     ({run}.run.json, or a regrouped run's {run}.regroup.json) names,\n\
-                     for a sample whose file has moved: each\n\
-                     stands in for the sample whose name its file name has (or whose\n\
-                     recorded file has its name). A run without a record needs every\n\
-                     sample's, in the order embed-peak-to-gene was given them."
+        long_help = "ATAC peak counts (zarr/h5) in place of the files the run's record ({run}.run.json, or a regrouped run's {run}.regroup.json) names,\n\
+                     for a sample whose file has moved:\n\
+                     each stands in for the sample whose name its file name has (or whose recorded file has its name).\n\
+                     A run without a record needs every sample's, in the order embed-peak-to-gene was given them."
     )]
     atac: Vec<Box<str>>,
 
@@ -58,11 +56,10 @@ pub struct RegroupArgs {
         long,
         value_hint = clap::ValueHint::FilePath,
         help = "The new groups: a lupin round, its argmax table, or a cell, group table",
-        long_help = "The new groups: a lupin round's manifest (.json, read for its\n\
-                     annotate.argmax), its argmax table, or any table of cell and\n\
-                     cell_type (or group) columns. Unassigned cells and cells it\n\
-                     does not name are in no group; a cell is matched by name or\n\
-                     by its barcode before '@'."
+        long_help = "The new groups: a lupin round's manifest (.json, read for its annotate.argmax),\n\
+                     its argmax table, or any table of cell and cell_type (or group) columns.\n\
+                     Unassigned cells and cells it does not name are in no group;\n\
+                     a cell is matched by name or by its barcode before '@'."
     )]
     groups: Box<str>,
 

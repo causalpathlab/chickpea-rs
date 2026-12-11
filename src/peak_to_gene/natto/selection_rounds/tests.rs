@@ -179,14 +179,14 @@ fn eta_leaves_out_the_peaks_own_term() {
 
 #[test]
 fn ess_is_the_thinner_arms() {
-    // exposed: weights 2, 2; unexposed: 1/(1 - 0.5) = 2 and 1/(1 - 0.9) = 10
+    // exposed: weights 0.5, 0.5 (ess 2); unexposed: 0.5, 0.9; a weight of 0
+    // leaves its cell out
     let ess = arm_ess(
-        &[true, true, false, false],
-        &[0.5, 0.5, 0.5, 0.9],
-        &[true; 4],
+        &[true, true, false, false, false],
+        &[0.5, 0.5, 0.5, 0.9, 0.0],
     );
-    assert!((ess - 144.0 / 104.0).abs() < 1e-12, "{ess}");
-    assert_eq!(arm_ess(&[true, true], &[0.5, 0.5], &[true; 2]), 0.0);
+    assert!((ess - 1.96 / 1.06).abs() < 1e-12, "{ess}");
+    assert_eq!(arm_ess(&[true, true], &[0.5, 0.5]), 0.0);
 }
 
 #[test]

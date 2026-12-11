@@ -1,4 +1,4 @@
-//! The acceptance grid of natto's AIPW contrast, run by hand
+//! The acceptance grid of natto's contrasts, run by hand
 //! (`cargo test --release acceptance_grid -- --ignored --nocapture`): a
 //! single binary exposure on three confounders, with the propensity
 //! logistic-linear (as natto fits it) or not (a square and the interaction
@@ -8,8 +8,12 @@
 //! Each cell reports, under no effect, mean z² and the share of |z| > 1.96,
 //! and, under an effect, the bias:
 //!
-//! - `shared`: the rounds' contrast, one expected outcome for both arms;
-//! - `per-arm`: the reported effect's, an expected outcome per arm;
+//! - `overlap`: the rounds' contrast, overlap-weighted with one expected
+//!   outcome for both arms and the variance under no effect;
+//! - `shared`: the AIPW contrast with that one expected outcome, and its
+//!   sandwich variance;
+//! - `per-arm`: the overlap-weighted contrast with an expected outcome per
+//!   arm, natto's check on the propensity;
 //! - `ipw`: no expected outcome (0): the negative control, which must fail
 //!   where the propensity is poor and the confounding nonlinear.
 //!
@@ -19,10 +23,12 @@
 //! cell where the propensity and the expected outcome both miss the same
 //! interaction (`W2 W3`): no estimate built on them is right there, as the
 //! product of their errors does not shrink; it is reported, not asserted.
-//! The shared contrast must keep the null calibrated in every other cell.
+//! The overlap contrast must keep the null calibrated in every other cell.
 
-use super::aipw_contrast::{aipw_contrast, overlap, z_score};
-use super::selection_rounds::fewest_kept;
+use super::effect_contrasts::{
+    augmented_overlap_contrast, overlap, overlap_contrast, z_score, Contrast,
+};
+use super::selection_rounds::{fewest_kept, outcome_and_variance};
 use super::FineMapParams;
 use crate::peak_to_gene::expected_outcome::OutcomeParams;
 use crate::peak_to_gene::peak_exposures::Confounders;
@@ -30,6 +36,44 @@ use crate::peak_to_gene::propensity_logistic::{crossfit_propensity, sigmoid, Log
 use crate::peak_to_gene::test_data::{normal, rng};
 use nalgebra::DMatrix;
 use rand::RngExt;
+
+/// AIPW contrast of outcome `y` between the exposed (`a`) and unexposed
+/// cells over the cells `keep`, with propensities `e` and expected outcomes
+/// `mu1`, `mu0` (the same slice for a shared one): the plain average
+/// effect, the grid's comparison. Its sandwich influence function, `e` and
+/// `mu` held fixed: `psi_i = (n / n_kept)(phi_i - theta)` on a kept cell, 0
+/// elsewhere.
+fn aipw_contrast(
+    y: &[f64],
+    a: &[bool],
+    e: &[f64],
+    (mu1, mu0): (&[f64], &[f64]),
+    keep: &[bool],
+) -> Contrast {
+    let n = y.len();
+    let phi: Vec<f64> = (0..n)
+        .map(|i| {
+            let aug = mu1[i] - mu0[i];
+            match (keep[i], a[i]) {
+                (false, _) => 0.0,
+                (true, true) => aug + (y[i] - mu1[i]) / e[i],
+                (true, false) => aug - (y[i] - mu0[i]) / (1.0 - e[i]),
+            }
+        })
+        .collect();
+    let kept = keep.iter().filter(|&&k| k).count() as f64;
+    let theta = phi.iter().sum::<f64>() / kept;
+    let psi = (0..n)
+        .map(|i| {
+            if keep[i] {
+                n as f64 / kept * (phi[i] - theta)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    Contrast { theta, psi }
+}
 
 #[derive(Clone, Copy)]
 struct Cell {
@@ -105,10 +149,10 @@ const CELLS: [Cell; 6] = [
     },
 ];
 
-/// One draw's z (and effect) by each estimator: shared, per-arm, ipw;
-/// `None` when an arm keeps fewer cells in a training fold than natto's
+/// One draw's z (and effect) by each estimator: overlap, shared, per-arm,
+/// ipw; `None` when an arm keeps fewer cells in a training fold than natto's
 /// `min_kept`.
-fn draw(cell: Cell, n: usize, effect: f64, seed: u64) -> Option<[(f64, f64); 3]> {
+fn draw(cell: Cell, n: usize, effect: f64, seed: u64) -> Option<[(f64, f64); 4]> {
     let mut r = rng(seed);
     let w = DMatrix::from_fn(n, 3, |_, _| normal(&mut r));
     let row = |i: usize| [w[(i, 0)], w[(i, 1)], w[(i, 2)]];
@@ -127,20 +171,23 @@ fn draw(cell: Cell, n: usize, effect: f64, seed: u64) -> Option<[(f64, f64); 3]>
         return None;
     }
     let response = c.outcome.response(&y);
-    let m = c.outcome.shared(&response, designs);
+    let (m, v) = outcome_and_variance(&c.outcome, designs, &y, &response);
     let (mu1, mu0) = c.outcome.per_arm(&response, &a, designs);
     let zero = vec![0.0; n];
-    Some([(&m, &m), (&mu1, &mu0), (&zero, &zero)].map(|(m1, m0)| {
-        let c = aipw_contrast(&y, &a, &e, (m1, m0), &keep);
-        (z_score(c.theta, c.ij_var()), c.theta)
-    }))
+    let z = |c: Contrast| (z_score(c.theta, c.ij_var()), c.theta);
+    Some([
+        z(overlap_contrast(&y, &a, &e, (&m, &v), &keep)),
+        z(aipw_contrast(&y, &a, &e, (&m, &m), &keep)),
+        z(augmented_overlap_contrast(&y, &a, &e, (&mu1, &mu0), &keep)),
+        z(aipw_contrast(&y, &a, &e, (&zero, &zero), &keep)),
+    ])
 }
 
 #[test]
 #[ignore = "the acceptance grid: minutes in release"]
 fn acceptance_grid() {
     let seeds = 200;
-    let names = ["shared", "per-arm", "ipw"];
+    let names = ["overlap", "shared", "per-arm", "ipw"];
     let mut failures = Vec::new();
     println!("cell | n | estimator | null mean z² | null P(|z|>1.96) | bias at 0.15 | set aside");
     for cell in CELLS {
@@ -161,11 +208,11 @@ fn acceptance_grid() {
                 );
                 if k == 0 && cell.asserted && !(z2 < 1.25 && tail <= 0.08) {
                     failures.push(format!(
-                        "{} n {n}: shared z² {z2:.2}, tail {tail:.3}",
+                        "{} n {n}: overlap z² {z2:.2}, tail {tail:.3}",
                         cell.name
                     ));
                 }
-                if k == 2 && cell.name == "poor e, nonlinear y" && n == 6000 && z2 < 1.5 {
+                if k == 3 && cell.name == "poor e, nonlinear y" && n == 6000 && z2 < 1.5 {
                     failures.push(format!("ipw passed the poor-propensity cell: z² {z2:.2}"));
                 }
             }
@@ -174,18 +221,19 @@ fn acceptance_grid() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// The gene-level check that started the move to AIPW: accessibility of
-/// every peak driven by the confounder `w0` through three Bernoulli draws
-/// (so the propensity of `D >= 1` is not logistic-linear in `w0`), one
-/// causal peak, and expression confounded by `w0`. Before AIPW, a strong
-/// drive (`a` 1.2) gave a null peak a PIP above 0.5 in most seeds; now at
-/// most 5% of seeds may, the per-gene level of the stopping cutoff.
+/// The gene-level check that started the move to an expected outcome in
+/// the contrast: accessibility of every peak driven by the confounder `w0`
+/// through three Bernoulli draws (so the propensity of `D >= 1` is not
+/// logistic-linear in `w0`), one causal peak, and expression confounded by
+/// `w0`. With inverse-propensity weights alone, a strong drive (`a` 1.2)
+/// gave a null peak a PIP above 0.5 in most seeds; now at most 5% of seeds
+/// may, the per-gene level of the stopping cutoff.
 #[test]
-#[ignore = "the acceptance grid: a minute in release"]
+#[ignore = "the acceptance grid: minutes in release"]
 fn null_peaks_stay_out_under_strong_confounding() {
     use crate::peak_to_gene::natto::{fine_map_gene, FineMapParams, GeneInput};
     use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures, SparseCounts};
-    let (n, p, seeds) = (3000, 12, 100);
+    let (n, p, seeds) = (3000, 12, 400);
     let params = FineMapParams::default();
     let mut failures = Vec::new();
     println!("drive | seeds with a null PIP > 0.5 | mean max null PIP | causal PIP > 0.9");

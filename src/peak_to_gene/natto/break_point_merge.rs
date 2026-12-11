@@ -8,7 +8,7 @@
 //! points, in fqtl-rs NATTO's benchmark), while the Wald test has the right
 //! null distribution and the same recall. With one break point the two agree.
 
-use super::aipw_contrast::{ij_cov, Contrast};
+use super::effect_contrasts::{ij_cov, Contrast};
 use nalgebra::{DMatrix, DVector};
 use statrs::distribution::{ContinuousCDF, Normal};
 use statrs::function::gamma::{gamma_ur, ln_gamma};
@@ -196,7 +196,7 @@ fn normal_upper_quantile_ln(ln_tail: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::peak_to_gene::natto::aipw_contrast::{aipw_contrast, z_score};
+    use crate::peak_to_gene::natto::effect_contrasts::{overlap_contrast, z_score};
     use crate::peak_to_gene::test_data::{normal, rng};
     use rand::RngExt;
 
@@ -204,15 +204,19 @@ mod tests {
         Contrast { theta, psi }
     }
 
-    /// The break-point contrasts at 1, 2 and 3 of a randomized count
-    /// `D ~ Binomial(3, q)` (true propensities, no confounding) with
-    /// `Y = effect(D) + N(0, 1)`.
+    /// The break-point overlap contrasts, as the rounds make them, at 1, 2
+    /// and 3 of a randomized count `D ~ Binomial(3, q)` (true propensities,
+    /// no confounding) with `Y = effect(D) + N(0, 1)`: one expected outcome,
+    /// `Y`'s mean, and its variance about it.
     fn count_contrasts(n: usize, q: f64, effect: fn(u8) -> f64, seed: u64) -> Vec<Contrast> {
         let mut r = rng(seed);
         let d: Vec<u8> = (0..n)
             .map(|_| (0..3).map(|_| u8::from(r.random::<f64>() < q)).sum())
             .collect();
         let y: Vec<f64> = d.iter().map(|&k| effect(k) + normal(&mut r)).collect();
+        let mean = y.iter().sum::<f64>() / n as f64;
+        let var = y.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64;
+        let (m, v) = (vec![mean; n], vec![var; n]);
         (1..=3u8)
             .map(|tau| {
                 // Pr(D >= tau)
@@ -223,8 +227,7 @@ mod tests {
                     })
                     .sum();
                 let a: Vec<bool> = d.iter().map(|&k| k >= tau).collect();
-                let zero = vec![0.0; n];
-                aipw_contrast(&y, &a, &vec![e; n], (&zero, &zero), &vec![true; n])
+                overlap_contrast(&y, &a, &vec![e; n], (&m, &v), &vec![true; n])
             })
             .collect()
     }

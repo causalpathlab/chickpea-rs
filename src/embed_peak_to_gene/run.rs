@@ -29,12 +29,10 @@ pub struct EmbedPeakToGeneArgs {
         long,
         value_hint = clap::ValueHint::AnyPath,
         help = "Causal links of a peak-to-gene run (its out prefix) as the gate prior, in place of ABC",
-        long_help = "Causal links of a peak-to-gene run (its out prefix, or its\n\
-                     causal_links table) as the gate prior, in place of the ABC\n\
-                     contact: each gene's cis pairs are those with PIP at least\n\
-                     --min-pip, the prior each pair's share of the gene's PIP. A\n\
-                     gene with none pools no peaks. The tables' abc column holds\n\
-                     this prior."
+        long_help = "Causal links of a peak-to-gene run (its out prefix, or its causal_links table) as the gate prior,\n\
+                     in place of the ABC contact: each gene's cis pairs are those with PIP at least --min-pip,\n\
+                     the prior each pair's share of the gene's PIP. A gene with none pools no peaks.\n\
+                     The tables' abc column holds this prior."
     )]
     pub links: Option<Box<str>>,
 
@@ -69,9 +67,8 @@ pub struct EmbeddingArgs {
         default_value_t = 0.1,
         help = "Weight of the gene-to-cis-peak alignment, per unit",
         long_help = "Weight of the gene-to-cis-peak alignment, per unit.\n\
-                     Pulls each gene's profile across pseudobulks toward the\n\
-                     predicted accessibility of its cis peaks, so genes and\n\
-                     peaks share one feature space. 0 turns it off."
+                     Pulls each gene's profile across pseudobulks toward the predicted accessibility of its cis peaks,\n\
+                     so genes and peaks share one feature space. 0 turns it off."
     )]
     pub align_weight: f32,
 
@@ -80,10 +77,8 @@ pub struct EmbeddingArgs {
         default_value_t = 0.5,
         help = "Share of each gene's score taken from its cis peaks, in [0, 1)",
         long_help = "Share of each gene's score taken from its cis peaks, in [0, 1).\n\
-                     A gene with cis pairs scores (1 − mix) of its own row plus\n\
-                     mix of its cis peaks' predicted accessibility, and the\n\
-                     written gene rows carry the same mixture. 0 keeps the gene\n\
-                     likelihood exact."
+                     A gene with cis pairs scores (1 − mix) of its own row plus mix of its cis peaks' predicted accessibility,\n\
+                     and the written gene rows carry the same mixture. 0 keeps the gene likelihood exact."
     )]
     pub mix: f32,
 
@@ -112,10 +107,9 @@ pub struct EmbeddingArgs {
         default_value_t = 1e-4,
         help = "L2 weight decay on the gene and peak embeddings",
         long_help = "L2 weight decay on the gene and peak embeddings.\n\
-                     Every feature row a phase-1 step touches (each modality's\n\
-                     module and gene rows) shrinks by 1 − lr·wd before its\n\
-                     update, so directions the data never pins down decay.\n\
-                     The pseudobulk rows and biases never decay. 0 turns it off."
+                     Every feature row a phase-1 step touches (each modality's module and gene rows) shrinks by 1 − lr·wd before its update,\n\
+                     so directions the data never pins down decay. The pseudobulk rows and biases never decay.\n\
+                     0 turns it off."
     )]
     pub weight_decay: f64,
 
@@ -126,12 +120,10 @@ pub struct EmbeddingArgs {
         long,
         default_value_t = 10_000,
         help = "ATAC peak modules, when ATAC is module-only",
-        long_help = "ATAC peak modules, when ATAC is module-only (at least\n\
-                     --module-only-min-rows peaks). Then each peak's row is its\n\
-                     module's row, so this sets how finely peaks resolve; on the\n\
-                     order of the genes with their own rows keeps the two sides\n\
-                     comparable. With fewer peaks each keeps its own row and this\n\
-                     is unused."
+        long_help = "ATAC peak modules, when ATAC is module-only (at least --module-only-min-rows peaks).\n\
+                     Then each peak's row is its module's row, so this sets how finely peaks resolve;\n\
+                     on the order of the genes with their own rows keeps the two sides comparable.\n\
+                     With fewer peaks each keeps its own row and this is unused."
     )]
     pub peak_modules: usize,
 
@@ -147,8 +139,8 @@ pub struct EmbeddingArgs {
         default_value_t = 100_000,
         help = "A modality is module-only when it has at least this many rows (0 = off)",
         long_help = "A modality is module-only when it has at least this many rows:\n\
-                     each of its rows is its module's row. ATAC is, at this many\n\
-                     peaks; RNA too, at this many genes. 0 turns it off."
+                     each of its rows is its module's row. ATAC is, at this many peaks;\n\
+                     RNA too, at this many genes. 0 turns it off."
     )]
     pub module_only_min_rows: usize,
 
@@ -172,13 +164,12 @@ pub struct EmbeddingArgs {
         value_hint = clap::ValueHint::FilePath,
         conflicts_with = "n_clusters",
         help = "Cell groups in place of the Leiden clusters: a lupin round, or a cell, group table",
-        long_help = "Cell groups in place of the Leiden clusters, for the per-group\n\
-                     tables: a lupin round's manifest (.json, read for its\n\
-                     annotate.argmax), its argmax table, or any table of cell and\n\
-                     cell_type (or group) columns. Unassigned cells and cells it\n\
-                     does not name are in no group; a cell is matched by name or\n\
-                     by its barcode before '@'. `chickpea regroup` redoes the\n\
-                     groups of a finished run without training it again."
+        long_help = "Cell groups in place of the Leiden clusters, for the per-group tables:\n\
+                     a lupin round's manifest (.json, read for its annotate.argmax),\n\
+                     its argmax table, or any table of cell and cell_type (or group) columns.\n\
+                     Unassigned cells and cells it does not name are in no group;\n\
+                     a cell is matched by name or by its barcode before '@'.\n\
+                     `chickpea regroup` redoes the groups of a finished run without training it again."
     )]
     #[serde(skip)]
     pub groups: Option<Box<str>>,
