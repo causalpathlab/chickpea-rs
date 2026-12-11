@@ -1,15 +1,15 @@
 //! The real multiome a simulation is fitted to: its genes with a TSS and
-//! its peaks (on the chromosomes asked for), fitted jointly by data-beans'
-//! copula ([`fit_global_copula`]), so the latent factor is shared by both
-//! modalities.
+//! its peaks (on the chromosomes asked for), each feature's counts in each
+//! cell group fitted by data-beans' copula ([`fit_global_copula`]). Its
+//! latent factor is not used: the simulation's latent design sets how
+//! features co-vary within a group.
 //!
 //! data-beans couples every feature to one depth, the cell's total count,
 //! which ATAC dominates. Here each feature is coupled to its own modality's
 //! depth instead, and the two depths are correlated as the reference's are
 //! within each group ([`modality_depths`]): one shared depth would tie a
 //! gene to every peak, a confounder no method could see through a depth
-//! normalisation. (The copula's factor is still the HVGs' correlation
-//! beyond the total depth.)
+//! normalisation.
 
 use super::joint_sampler::JointModel;
 use crate::gene_positions::load_gene_coords_tsv;
@@ -25,18 +25,20 @@ use data_beans::sparse_io::{remove_backend_path, SparseIoBackend};
 use genomic_data::coordinates::{chr_stripped, parse_peak_coordinates, GeneTss, PeakCoord};
 use log::info;
 
+/// The rank, features and regularization of data-beans' latent factor,
+/// which is not used: kept small, so its fit costs little.
+const UNUSED_COPULA_RANK: usize = 1;
+const UNUSED_COPULA_FEATURES: usize = 50;
+const UNUSED_COPULA_REGULARIZATION: f32 = 1e-3;
+
 /// How the reference is fitted.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FitParams {
     /// Cell groups (k-means on the leading features' principal components).
     pub groups: usize,
-    /// Features in the latent factor: the most variable ones.
+    /// The most variable features, which the groups are clustered on.
     pub n_hvg: usize,
-    /// Rank of the latent factor, the confounders' dimension.
-    pub copula_rank: usize,
-    /// Least share of each factor feature's latent variance kept its own.
-    pub regularization: f32,
-    /// Least share of cells a factor feature is detected in.
+    /// Least share of cells a most variable feature is detected in.
     pub hvg_min_detection: f32,
 }
 
@@ -45,8 +47,6 @@ impl Default for FitParams {
         Self {
             groups: 8,
             n_hvg: 2000,
-            copula_rank: 20,
-            regularization: 1e-3,
             hvg_min_detection: 0.005,
         }
     }
@@ -186,9 +186,9 @@ fn fit_joint(
         .map_err(|e| anyhow::anyhow!("writing {labels}: {e}"))?;
     let fit = fit_global_copula(&GlobalCopulaArgs {
         sc,
-        n_hvg: params.n_hvg,
-        copula_rank: params.copula_rank,
-        regularization: params.regularization,
+        n_hvg: UNUSED_COPULA_FEATURES,
+        copula_rank: UNUSED_COPULA_RANK,
+        regularization: UNUSED_COPULA_REGULARIZATION,
         hvg_min_detection: params.hvg_min_detection,
         groups: GroupSpec::Labels(labels.as_str().into()),
     })?;

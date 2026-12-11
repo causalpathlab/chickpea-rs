@@ -1,6 +1,7 @@
 //! The causal links a simulation plants: which genes are linked, to which
-//! of their cis peaks, and how strongly. A link's effect `beta` is one
-//! number per pair, the same in every cell and cell type.
+//! of their cis peaks, and the sign of each link. Its size is set by the
+//! latent design ([`super::joint_sampler::LatentPlan`]): one coefficient
+//! per pair, the same in every cell and cell type.
 //!
 //! Causal peaks sit where enhancer–gene links sit in the ENCODE-rE2G
 //! predictions (Gschwind et al. 2023): each causal peak's distance to the
@@ -36,9 +37,6 @@ pub struct LinkParams {
     pub linked_fraction: f64,
     /// Causal peaks per linked gene (fewer when it has fewer cis peaks).
     pub causal_per_gene: usize,
-    /// `|beta|`: the change in the gene's log rate per standard deviation of
-    /// the peak's latent accessibility.
-    pub effect: f64,
     /// Share of links that raise expression; the rest lower it.
     pub positive_share: f64,
     pub seed: u64,
@@ -49,7 +47,6 @@ impl Default for LinkParams {
         Self {
             linked_fraction: 0.3,
             causal_per_gene: 2,
-            effect: 0.5,
             positive_share: 1.0,
             seed: 0,
         }
@@ -57,13 +54,25 @@ impl Default for LinkParams {
 }
 
 /// One planted link: gene and peak (indices into the simulation's genes and
-/// peaks), |peak − TSS| in bp, and its effect.
+/// peaks), |peak − TSS| in bp, and whether it raises expression.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlantedLink {
     pub gene: usize,
     pub peak: usize,
     pub distance: i64,
-    pub beta: f64,
+    pub positive: bool,
+}
+
+impl PlantedLink {
+    /// +1 for a link that raises expression, else -1.
+    #[must_use]
+    pub fn sign(&self) -> f64 {
+        if self.positive {
+            1.0
+        } else {
+            -1.0
+        }
+    }
 }
 
 /// The distance (bp) at quantile `u` of ENCODE-rE2G links, linear between
@@ -117,16 +126,12 @@ pub fn plant_links(cis: &CisPairs, params: &LinkParams) -> Vec<PlantedLink> {
                 })
                 .expect("a free cis peak");
             free.swap_remove(at);
-            let sign = if rng.random::<f64>() < params.positive_share {
-                1.0
-            } else {
-                -1.0
-            };
+            let positive = rng.random::<f64>() < params.positive_share;
             links.push(PlantedLink {
                 gene: g,
                 peak: cis.peak[k] as usize,
                 distance: cis.dist[k],
-                beta: sign * params.effect,
+                positive,
             });
         }
     }
@@ -269,20 +274,18 @@ mod tests {
     }
 
     #[test]
-    fn a_share_of_genes_is_linked_with_the_effect_asked() {
+    fn a_share_of_genes_is_linked_with_the_signs_asked() {
         let cis = ladder(4000, 10_000, 100_000);
         let params = LinkParams {
             linked_fraction: 0.3,
             causal_per_gene: 1,
-            effect: 0.7,
             positive_share: 0.75,
             seed: 3,
         };
         let links = plant_links(&cis, &params);
         let share = links.len() as f64 / 4000.0;
         assert!((0.27..0.33).contains(&share), "linked share {share}");
-        assert!(links.iter().all(|l| (l.beta.abs() - 0.7).abs() < 1e-12));
-        let up = links.iter().filter(|l| l.beta > 0.0).count() as f64 / links.len() as f64;
+        let up = links.iter().filter(|l| l.positive).count() as f64 / links.len() as f64;
         assert!((0.7..0.8).contains(&up), "positive share {up}");
     }
 

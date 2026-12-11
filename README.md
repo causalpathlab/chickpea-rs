@@ -220,34 +220,41 @@ chickpea simulate --reference pbmc_3k_multiome.zarr.zip \
   -o ./results/pbmc_sim
 ```
 
-- **Fit.** A Gaussian copula over genes and peaks together: each feature's
-  counts in each cell group (k-means on the reference, `--groups`), each
-  coupled to its own modality's depth, and a low-rank factor
-  (`--copula-rank`) shared by both modalities. The confounders are the
-  cell group, which sets every feature's counts, and the depths, which
-  correlate between modalities; the shared factor adds little beyond the
-  groups (on PBMC 3k, adjusting for groups and depths calibrates a null
-  cis pair as well as adjusting for the factor too). The reference's own
-  links do not survive the fit, so the planted links are the only ones.
-- **Cell state.** `--state-share` (default 0) adds a continuous cell state
-  within the cell types (`--state-factors` factors) that carries that share
-  of every feature's latent variance, keeping its counts' distribution: a
-  confounder that cell-type labels cannot adjust for. PBMC 3k shows little
-  of it (adjusting for clusters and depths calibrates its cis pairs as well
-  as adding PCs and LSI does), so it is a stress test: at 0.2, adjusting
-  for cell type alone gives 22% false positives at 0.05, and adding PCs
-  and LSI over the other chromosomes 7%.
+- **Fit.** Each feature's counts in each cell group (k-means on the
+  reference, `--groups`), from data-beans' copula fit, each coupled to its
+  own modality's depth; the two depths correlate as the reference's do.
+  Each cell group's counts are kept exactly: within a group, how features
+  co-vary is set by the latent design below. The reference's own links do
+  not survive the fit, so the planted links are the only ones.
+- **Latent variance within cell groups.** Each feature's depth-free latent
+  variance is shared out, the shares summing to 1:
+  confounders that move peaks and genes alike (`--confounder-pve`, default
+  0.1), factors that move peaks only (`--atac-only-pve`, 0.1) or genes only
+  (`--rna-only-pve`, 0.1), a linked gene's causal peaks (`--link-pve`, 0.1,
+  split over its links), and the feature's own noise. Cell groups and depths
+  confound too, so a method must adjust for the groups, the depths and the
+  confounders: adjusting for groups and depths alone leaves 16–22% of null
+  cis pairs at |z| > 1.96, and adding the true confounders, or PCs and LSI
+  over the other chromosomes, brings that to 6–7%. The peak-only factors
+  bias no null gene, so adjusting for them there costs only power (a
+  planted link's z falls from 4.2 to 3.9); but through a linked gene's
+  causal peaks they tie it to the other peaks they move, as linkage
+  disequilibrium does. Adjusting for the gene-only factors gains a little.
+  A gene's link share is less than `--link-pve` where its other shares
+  leave no room, and `--link-pve 0` plants no links.
 - **Links.** A share of the genes with cis peaks (`--linked-fraction`) get
   `--causal-per-gene` causal peaks, at distances drawn from ENCODE-rE2G's
-  enhancer–gene links. A link's effect `beta` (`--effect`, sign by
-  `--positive-share`) is one number in every cell and cell type: the change
-  in the gene's log rate per SD of the peak's latent accessibility, centred
-  so the gene keeps its mean.
+  enhancer–gene links, each raising expression or (`--positive-share`)
+  lowering it. A link acts within the cell groups, on the gene's latent
+  through the peak's depth-free latent, with one coefficient `beta` in every
+  cell and cell type.
 - **Outputs.** `{out}.rna.zarr`, `{out}.atac.zarr`, `{out}.gene_coords.tsv`,
-  `{out}.planted_links.parquet` (the truth), `{out}.true_confounders.parquet`
-  (each cell's group, depth coordinates, shared factors and cell state:
-  given them, a peak and a gene are independent but for a planted link) and
-  `{out}.simulation.json`. Simulate at least two chromosomes for
+  `{out}.planted_links.parquet` (the truth: `beta` is the link's
+  coefficient on the peak's depth-free latent), `{out}.true_confounders.parquet`
+  (each cell's group, depth coordinates, confounders `conf_*`, and the
+  one-modality factors `atac_only_*` and `rna_only_*`: given the group,
+  depths and confounders, a null gene is independent of every peak) and `{out}.simulation.json` (with each kind of feature's
+  mean variance shares). Simulate at least two chromosomes for
   `peak-to-gene natto`: its confounders come from the other chromosomes.
 
 ## Peak-to-gene: links by method

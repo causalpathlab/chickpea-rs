@@ -1,8 +1,10 @@
 //! `chickpea simulate`'s flags, and the run: fit the reference, plant the
 //! links, draw the cells, write them.
 
-use super::joint_sampler::{sample_cells, CellState, Triplets, TrueConfounders};
-use super::planted_links::{plant_links, LinkParams, PlantedLink};
+use super::joint_sampler::{
+    sample_cells, Factors, LatentDesign, LatentPlan, LinkEffect, Triplets, TrueConfounders,
+};
+use super::planted_links::{plant_links, LinkParams};
 use super::reference_fit::{fit_reference, FitParams, Reference};
 use crate::cis_candidates::{build_cis_pairs, AbcKernel};
 use crate::prelude::*;
@@ -47,23 +49,50 @@ pub struct SimulateArgs {
     #[command(flatten, next_help_heading = "Planted links")]
     pub links: LinkArgs,
 
-    #[command(flatten, next_help_heading = "Cell state")]
-    pub state: StateArgs,
+    #[command(flatten, next_help_heading = "Latent variance within cell groups")]
+    pub latent: LatentArgs,
 }
 
-/// A continuous cell state within the cell groups, confounding every peak
-/// and gene.
+/// How each feature's depth-free latent variance is shared within the cell
+/// groups; what the shares leave is the feature's own noise.
 #[derive(Args, Debug, serde::Serialize)]
-pub struct StateArgs {
+pub struct LatentArgs {
     #[arg(
         long,
-        default_value_t = 0.0,
-        help = "Share of every feature's depth-free latent variance a cell state carries, confounding peaks and genes within cell types: a stress test (PBMC 3k shows little such confounding; 0.1-0.2 makes adjusting for cell type alone fail)"
+        default_value_t = 0.1,
+        help = "Share of each feature's latent variance carried by confounders, which move peaks and genes alike: adjusting for cell type alone leaves them"
     )]
-    pub state_share: f64,
+    pub confounder_pve: f64,
 
-    #[arg(long, default_value_t = 3, help = "Factors of the cell state")]
-    pub state_factors: usize,
+    #[arg(
+        long,
+        default_value_t = 0.1,
+        help = "Share of each peak's latent variance carried by factors that move peaks only: they bias no null gene, but tie a linked gene to the peaks near its causal ones"
+    )]
+    pub atac_only_pve: f64,
+
+    #[arg(
+        long,
+        default_value_t = 0.1,
+        help = "Share of each gene's latent variance carried by factors that move genes only: adjusting for them gains power"
+    )]
+    pub rna_only_pve: f64,
+
+    #[arg(
+        long,
+        default_value_t = 0.1,
+        help = "Share of each linked gene's latent variance carried by its causal peaks (less where its other shares leave no room); 0 plants no links"
+    )]
+    pub link_pve: f64,
+
+    #[arg(long, default_value_t = 3, help = "Confounder factors")]
+    pub confounder_factors: usize,
+
+    #[arg(long, default_value_t = 3, help = "Factors that move peaks only")]
+    pub atac_only_factors: usize,
+
+    #[arg(long, default_value_t = 3, help = "Factors that move genes only")]
+    pub rna_only_factors: usize,
 }
 
 #[derive(Args, Debug, serde::Serialize)]
@@ -74,16 +103,9 @@ pub struct FitArgs {
     #[arg(
         long,
         default_value_t = FitParams::default().n_hvg,
-        help = "Most variable features in the shared latent factor"
+        help = "Most variable features, which the cell groups are clustered on"
     )]
     pub n_hvg: usize,
-
-    #[arg(
-        long,
-        default_value_t = FitParams::default().copula_rank,
-        help = "Rank of the shared latent factor (the confounders)"
-    )]
-    pub copula_rank: usize,
 }
 
 #[derive(Args, Debug, serde::Serialize)]
@@ -104,13 +126,6 @@ pub struct LinkArgs {
 
     #[arg(
         long,
-        default_value_t = LinkParams::default().effect,
-        help = "|beta|: change in the gene's log rate per SD of the peak's latent accessibility"
-    )]
-    pub effect: f64,
-
-    #[arg(
-        long,
         default_value_t = LinkParams::default().positive_share,
         help = "Share of links that raise expression"
     )]
@@ -126,11 +141,11 @@ pub struct LinkArgs {
 
 /// The planted links' table.
 pub const PLANTED_LINKS: &str = "planted_links.parquet";
-/// Each simulated cell's group.
+/// Each simulated cell's group, depths and latent factors.
 pub const TRUE_CONFOUNDERS: &str = "true_confounders.parquet";
 
-/// Salt of the cell state's loadings, apart from the links' and cells' seeds.
-const STATE_SALT: u64 = 0x0057_4741_5445;
+/// Rounding allowed in a sum of shares that is meant to be at most 1.
+const SHARE_SLACK: f64 = 1e-9;
 /// The simulation's record.
 pub const SIMULATION_JSON: &str = "simulation.json";
 
@@ -141,24 +156,33 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
         "--linked-fraction and --positive-share are shares, in [0, 1]"
     );
     anyhow::ensure!(link.window > 0, "--window must be positive");
-    anyhow::ensure!(
-        link.effect.is_finite() && link.effect >= 0.0,
-        "--effect is a size, finite and at least 0 (--positive-share sets the signs)"
-    );
     anyhow::ensure!(args.cells != Some(0), "--cells must be positive");
+    let lat = &args.latent;
     anyhow::ensure!(
-        (0.0..1.0).contains(&args.state.state_share),
-        "--state-share is a share, in [0, 1)"
+        [
+            lat.confounder_pve,
+            lat.atac_only_pve,
+            lat.rna_only_pve,
+            lat.link_pve
+        ]
+        .iter()
+        .all(|h| (0.0..=1.0).contains(h)),
+        "the --*-pve flags are shares, in [0, 1]"
+    );
+    anyhow::ensure!(
+        lat.confounder_pve + lat.atac_only_pve <= 1.0 + SHARE_SLACK
+            && lat.confounder_pve + lat.rna_only_pve + lat.link_pve <= 1.0 + SHARE_SLACK,
+        "a feature's shares sum past 1: --confounder-pve + --atac-only-pve, \
+         and --confounder-pve + --rna-only-pve + --link-pve, must each be at most 1"
     );
     mkdir_parent(&args.out)?;
     let params = FitParams {
         groups: args.fit.groups,
         n_hvg: args.fit.n_hvg,
-        copula_rank: args.fit.copula_rank,
         ..FitParams::default()
     };
     let scratch = format!("{}.reference_rows.zarr", args.out);
-    let mut reference = fit_reference(
+    let reference = fit_reference(
         &args.reference,
         &args.gene_coords,
         args.chromosomes.as_deref(),
@@ -182,33 +206,26 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
         &LinkParams {
             linked_fraction: link.linked_fraction,
             causal_per_gene: link.causal_per_gene,
-            effect: link.effect,
             positive_share: link.positive_share,
             seed: args.seed,
         },
     );
+    let n_cells = args.cells.unwrap_or(reference.n_cells);
+    let (genes, peaks) = reference.features();
+    let design = latent_design(lat, genes.len(), peaks.len(), args.seed)?;
+    let plan = LatentPlan::new(&reference.model, &design, &genes, &peaks, &links);
+    let links = plan.links();
     info!(
         "planted {} links on {} genes",
         links.len(),
         links
             .iter()
-            .map(|l| l.gene)
+            .map(|l| l.link.gene)
             .collect::<std::collections::BTreeSet<_>>()
             .len()
     );
-
-    let n_cells = args.cells.unwrap_or(reference.n_cells);
-    let (genes, peaks) = reference.features();
-    let state = &args.state;
-    if state.state_share > 0.0 {
-        reference.model.state = CellState::random(
-            genes.len() + peaks.len(),
-            state.state_factors,
-            state.state_share,
-            mix_seed(args.seed, STATE_SALT),
-        );
-    }
-    let sample = sample_cells(&reference.model, &genes, &peaks, &links, n_cells, args.seed);
+    let shares = plan.mean_shares();
+    let sample = sample_cells(&plan, n_cells, args.seed);
     let cells: Vec<Box<str>> = (0..n_cells).map(|j| format!("cell_{j}").into()).collect();
     let rna = format!("{}.rna.zarr", args.out);
     let atac = format!("{}.atac.zarr", args.out);
@@ -217,7 +234,7 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
     let gene_coords = format!("{}.gene_coords.tsv", args.out);
     write_gene_coords(&reference, &gene_coords)?;
     let planted = format!("{}.{PLANTED_LINKS}", args.out);
-    write_planted_links(&planted, &reference, &links)?;
+    write_planted_links(&planted, &reference, links)?;
     let confounders = format!("{}.{TRUE_CONFOUNDERS}", args.out);
     write_true_confounders(&confounders, &cells, &sample.confounders)?;
     write_json(
@@ -228,8 +245,8 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
             "genes": reference.genes.len(),
             "peaks": reference.peaks.len(),
             "links": links.len(),
+            "variance_shares": shares,
             "fit": {
-                "regularization": params.regularization,
                 "hvg_min_detection": params.hvg_min_detection,
             },
             "outputs": {
@@ -243,6 +260,65 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
     )?;
     info!("wrote {rna}, {atac}, {gene_coords} and the planted links");
     Ok(())
+}
+
+/// Salts of the confounder, ATAC-only and RNA-only loadings, apart from the
+/// links' and cells' seeds.
+const LOADING_SALTS: [u64; 3] = [0x00C0_4F0D, 0x00A7_AC00, 0x0040_A000];
+
+/// The latent design `lat` asks for over `n_genes` genes then `n_peaks`
+/// peaks, loadings drawn from `seed`: confounders on every feature, the
+/// one-modality factors on their modality's.
+fn latent_design(
+    lat: &LatentArgs,
+    n_genes: usize,
+    n_peaks: usize,
+    seed: u64,
+) -> anyhow::Result<LatentDesign> {
+    let features = n_genes + n_peaks;
+    // each set's flag, share, factor count, and the features it loads on
+    let sets = [
+        (
+            "confounder",
+            lat.confounder_pve,
+            lat.confounder_factors,
+            0..features,
+        ),
+        (
+            "atac-only",
+            lat.atac_only_pve,
+            lat.atac_only_factors,
+            n_genes..features,
+        ),
+        (
+            "rna-only",
+            lat.rna_only_pve,
+            lat.rna_only_factors,
+            0..n_genes,
+        ),
+    ];
+    let mut built = Vec::with_capacity(3);
+    for ((flag, pve, factors, on), salt) in sets.into_iter().zip(LOADING_SALTS) {
+        anyhow::ensure!(
+            pve == 0.0 || factors > 0,
+            "--{flag}-pve {pve} needs at least one factor (--{flag}-factors)"
+        );
+        built.push(Factors::random(
+            features,
+            factors,
+            pve,
+            mix_seed(seed, salt),
+            |f| on.contains(&f),
+        ));
+    }
+    let [confounders, atac_only, rna_only] =
+        <[Factors; 3]>::try_from(built).map_err(|_| anyhow::anyhow!("three factor sets"))?;
+    Ok(LatentDesign {
+        confounders,
+        atac_only,
+        rna_only,
+        link_pve: lat.link_pve,
+    })
 }
 
 /// Write `counts` (rows `rows`, columns `cells`) as a Zarr backend at `path`.
@@ -274,8 +350,8 @@ fn write_gene_coords(reference: &Reference, path: &str) -> anyhow::Result<()> {
 }
 
 /// Each cell's true confounders: group, RNA and ATAC depth coordinates
-/// (standard normal), the copula's shared factors `eta_1`, ..., `eta_r`,
-/// and the cell state `state_1`, ..., `state_q`.
+/// (standard normal), the confounder factors `conf_1`, ..., and the factors
+/// that move one modality only, `atac_only_1`, ... and `rna_only_1`, ....
 fn write_true_confounders(
     path: &str,
     cells: &[Box<str>],
@@ -287,17 +363,25 @@ fn write_true_confounders(
     };
     let depth = [0, 1].map(|m| column(&|c| c.depth[m]));
     let first = confounders.first();
-    let rank = first.map_or(0, |c| c.eta.len());
-    let eta: Vec<Vec<f32>> = (0..rank).map(|r| column(&|c| c.eta[r])).collect();
-    let factors = first.map_or(0, |c| c.state.len());
-    let state: Vec<Vec<f32>> = (0..factors).map(|r| column(&|c| c.state[r])).collect();
+    let block = |of: fn(&TrueConfounders) -> &[f64]| -> Vec<Vec<f32>> {
+        (0..first.map_or(0, |c| of(c).len()))
+            .map(|r| column(&|c| of(c)[r]))
+            .collect()
+    };
+    let conf = block(|c| &c.confounders);
+    let atac_only = block(|c| &c.atac_only);
+    let rna_only = block(|c| &c.rna_only);
     let mut columns = vec![
         ("cell".into(), Column::Str(cells)),
         ("group".into(), Column::I32(&group)),
         ("depth_rna".into(), Column::F32(&depth[0])),
         ("depth_atac".into(), Column::F32(&depth[1])),
     ];
-    for (name, values) in [("eta", &eta), ("state", &state)] {
+    for (name, values) in [
+        ("conf", &conf),
+        ("atac_only", &atac_only),
+        ("rna_only", &rna_only),
+    ] {
         for (r, v) in values.iter().enumerate() {
             columns.push((format!("{name}_{}", r + 1).into_boxed_str(), Column::F32(v)));
         }
@@ -309,19 +393,19 @@ fn write_true_confounders(
 fn write_planted_links(
     path: &str,
     reference: &Reference,
-    links: &[PlantedLink],
+    links: &[LinkEffect],
 ) -> anyhow::Result<()> {
     let gene: Vec<Box<str>> = links
         .iter()
-        .map(|l| reference.genes[l.gene].clone())
+        .map(|l| reference.genes[l.link.gene].clone())
         .collect();
     let peak: Vec<Box<str>> = links
         .iter()
-        .map(|l| reference.peaks[l.peak].clone())
+        .map(|l| reference.peaks[l.link.peak].clone())
         .collect();
-    let gene_idx: Vec<i32> = links.iter().map(|l| l.gene as i32).collect();
-    let peak_idx: Vec<i32> = links.iter().map(|l| l.peak as i32).collect();
-    let distance: Vec<i64> = links.iter().map(|l| l.distance).collect();
+    let gene_idx: Vec<i32> = links.iter().map(|l| l.link.gene as i32).collect();
+    let peak_idx: Vec<i32> = links.iter().map(|l| l.link.peak as i32).collect();
+    let distance: Vec<i64> = links.iter().map(|l| l.link.distance).collect();
     let beta: Vec<f32> = links.iter().map(|l| l.beta as f32).collect();
     write_table(
         path,
