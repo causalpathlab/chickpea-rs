@@ -72,7 +72,15 @@ fn peak_to_gene_writes_every_gene_and_cis_pair() {
         &out,
         "causal_break_points",
         &[],
-        &["tau", "ess", "theta", "kept", "trimmed", "smd", "newly_trimmed"],
+        &[
+            "tau",
+            "ess",
+            "theta",
+            "kept",
+            "trimmed",
+            "smd",
+            "newly_trimmed",
+        ],
     );
     assert_eq!(n[0].len(), common::N_GENES * common::PEAKS_PER_GENE);
     assert!(n[0].iter().all(|&t| t == 1.0), "one break point per peak");
@@ -87,7 +95,10 @@ fn peak_to_gene_writes_every_gene_and_cis_pair() {
             ess >= 5.0 && kept >= 5.0,
             "ess {ess} kept {kept} newly trimmed {newly}"
         );
-        assert!(newly.is_nan() || newly <= trimmed, "newly {newly} of {trimmed}");
+        assert!(
+            newly.is_nan() || newly <= trimmed,
+            "newly {newly} of {trimmed}"
+        );
         assert!(
             trimmed.is_nan() || (0.0..=1.0).contains(&trimmed),
             "trimmed {trimmed}"

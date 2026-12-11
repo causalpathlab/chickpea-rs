@@ -338,7 +338,10 @@ impl TrimmedCells {
 /// Per peak, per break point: the cells round 1's propensity trims (`None`
 /// where it fitted none), the baseline of
 /// [`FineMapParams::max_newly_trimmed`].
-type TrimmedBaseline = Vec<Vec<Option<TrimmedCells>>>;
+type TrimmedBaseline = Vec<PeakTrimmed>;
+
+/// One peak's round-1 trimmed cells, per break point (`None`: not fitted).
+type PeakTrimmed = Vec<Option<TrimmedCells>>;
 
 /// The fraction of cells `keep` leaves out that `baseline` does not
 /// (`None`: no baseline, so none).
@@ -505,7 +508,7 @@ impl<'a> Ctx<'a> {
         j: usize,
         designs: Option<(&FoldDesigns, &Starts, &[Option<TrimmedCells>])>,
         m: &[f64],
-    ) -> (PeakFit, Starts, Vec<Option<TrimmedCells>>) {
+    ) -> (PeakFit, Starts, PeakTrimmed) {
         let peak = self.input.peaks[j];
         let fitted: Vec<BreakPointFit> = (0..peak.break_points.len())
             .map(|c| {
@@ -608,7 +611,7 @@ impl<'a> Ctx<'a> {
             let m = self.outcome_on(&designs);
             (designs, m)
         });
-        let (fits, rest): (Vec<PeakFit>, Vec<(Starts, Vec<Option<TrimmedCells>>)>) = (0..p)
+        let (fits, rest): (Vec<PeakFit>, Vec<(Starts, PeakTrimmed)>) = (0..p)
             .into_par_iter()
             .map(|j| {
                 if effects.is_empty() {
