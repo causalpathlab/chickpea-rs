@@ -192,24 +192,7 @@ claude mcp add chickpea -e LEGUME_MCP_PROJECT="$PWD" -- chickpea mcp
 
 ### Simulation
 
-Paired ATAC + RNA with ground-truth peak-gene links lives in
-`data-beans-sim multiome`:
-
-```bash
-data-beans-sim multiome \
-  --out ./results/sim \
-  --n-genes 2000 --n-peaks 10000 --n-cells 5000 \
-  --n-topics 10 \
-  --linked-gene-fraction 0.3 --n-causal-per-gene 3 \
-  --depth-rna 5000 --depth-atac 2000 \
-  --rseed 42
-```
-
-It writes `{out}.rna.zarr`, `{out}.atac.zarr`, and `{out}.gene_coords.tsv.gz`
-(the `--gene-coords` input above). Optional `--reference-rna`/`--reference-atac`
-switch a modality to NB+copula sampling fitted from a real reference.
-
-`chickpea simulate` instead draws both modalities from one real multiome
+`chickpea simulate` draws paired RNA and ATAC from one real multiome
 (genes and peaks as rows of one matrix, as 10x writes it), so the cells
 keep the reference's cell types, depths and sparsity, and plants the
 causal links:

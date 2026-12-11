@@ -42,8 +42,8 @@ fn print_logo() {
                   Each gene then attends over its cis peaks, and the shares are the links.\n\
                   \n\
                   Usage:\n\
-                  data-beans-sim multiome -o sim && chickpea embed-peak-to-gene --rna sim.rna.zarr \\\n\
-                  --atac sim.atac.zarr --gene-coords sim.gene_coords.tsv.gz -o out",
+                  chickpea simulate --reference multiome.zarr --gene-coords gene_coords.tsv.gz -o sim\n\
+                  chickpea embed-peak-to-gene --rna sim.rna.zarr --atac sim.atac.zarr --gene-coords sim.gene_coords.tsv -o out",
     term_width = 80
 )]
 struct Cli {
