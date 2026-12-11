@@ -21,7 +21,7 @@ pub fn draw_locus(frame: &mut Frame, font: Font, bold: Font, locus: &Locus, styl
 
     let title = format!(
         "{} · {}:{}-{}{}",
-        locus.gene,
+        shown_gene(&locus.gene),
         locus.tss.chr,
         locus.lo,
         locus.hi,
@@ -134,8 +134,7 @@ pub fn draw_locus(frame: &mut Frame, font: Font, bold: Font, locus: &Locus, styl
     let xs = |bp: i64| x0 + (bp - locus.lo) as f32 / span * (x1 - x0);
     // The names under the ticks (see `named`), each on the first lane
     // where it is clear.
-    // Each name, its font and colour, and where it starts and ends.
-    let names: Vec<(&str, Font, Lin, (f32, f32))> = named(locus)
+    let names: Vec<GeneName> = named(locus)
         .into_iter()
         .map(|(name, t)| {
             let (f, c) = if **name == *locus.gene {
@@ -143,12 +142,18 @@ pub fn draw_locus(frame: &mut Frame, font: Font, bold: Font, locus: &Locus, styl
             } else {
                 (font, hint)
             };
-            let tw = f.width(name) as f32;
+            let name = shown_gene(name);
+            let tw = f.width(&name) as f32;
             let tx = (xs(*t) - tw / 2.0).clamp(x0, (x1 - tw).max(x0));
-            (&**name, f, c, (tx, tx + tw))
+            GeneName {
+                name,
+                font: f,
+                colour: c,
+                span: (tx, tx + tw),
+            }
         })
         .collect();
-    let spans: Vec<(f32, f32)> = names.iter().map(|n| n.3).collect();
+    let spans: Vec<(f32, f32)> = names.iter().map(|n| n.span).collect();
     let name_lanes = lanes(&spans, lh * 0.4, GENE_LANES);
     let more = name_lanes.iter().flatten().max().map_or(0, |&l| l) as f32;
     let foot = lh * (4.2 + more);
@@ -159,6 +164,17 @@ pub fn draw_locus(frame: &mut Frame, font: Font, bold: Font, locus: &Locus, styl
     let tss_x = xs(locus.tss.tss);
     let rh = (y_end - top) / rows.len() as f32;
 
+    // With any negative link drawn, every row's arcs leave a baseline
+    // halfway up, the positive arcs up and the negative ones down, so the
+    // rows line up.
+    let row_strokes: Vec<Vec<Stroke>> = rows
+        .iter()
+        .map(|&r| {
+            let row = &locus.rows[r];
+            strokes(locus, row, style.cutoff, row.scale_or(v_max), lh, &xs)
+        })
+        .collect();
+    let split = style.layout == Layout::Arcs && row_strokes.iter().flatten().any(|k| k.neg);
     for (i, &r) in rows.iter().enumerate() {
         let row = &locus.rows[r];
         let y0 = top + rh * i as f32;
@@ -203,18 +219,19 @@ pub fn draw_locus(frame: &mut Frame, font: Font, bold: Font, locus: &Locus, styl
             track_h,
             tss_x,
             lh,
+            x0,
             width: x1 - x0,
         };
-        let strokes = strokes(locus, row, style.cutoff, row.scale_or(v_max), lh, &xs);
+        let strokes = &row_strokes[i];
         match style.layout {
-            Layout::Arcs => arcs_row(frame, &strokes, &place),
+            Layout::Arcs => arcs_row(frame, strokes, &place, split),
             Layout::Bipartite => {
                 let open = if activity_max > 0.0 {
                     row.activity / activity_max
                 } else {
                     0.0
                 };
-                lines_row(frame, &strokes, &place, open);
+                lines_row(frame, strokes, &place, open);
             }
         }
     }
@@ -237,30 +254,37 @@ pub fn draw_locus(frame: &mut Frame, font: Font, bold: Font, locus: &Locus, styl
         let c = if **name == *locus.gene { ink } else { hint };
         fill(frame, x - 0.8, gy - lh * 0.35, x + 0.8, gy + lh * 0.35, c);
     }
-    for (&(name, f, c, (tx, _)), lane) in names.iter().zip(&name_lanes) {
+    for (n, lane) in names.iter().zip(&name_lanes) {
         let Some(lane) = lane else { continue };
         let y = gy + lh * (0.4 + *lane as f32);
-        text::draw(frame, f, name, tx as i32, y as i32, c, bg);
+        text::draw(
+            frame,
+            n.font,
+            &n.name,
+            n.span.0 as i32,
+            y as i32,
+            n.colour,
+            bg,
+        );
     }
 
     // The scale: positions along the window.
     let ay = y_end + lh * (2.4 + more);
-    fill(frame, x0, ay, x1, ay + 1.0, hint);
-    for t in ticks(locus.lo as f32, locus.hi as f32, 6) {
-        let x = xs(t as i64);
-        fill(frame, x - 0.5, ay, x + 0.5, ay + lh * 0.3, hint);
-        let s = bp_text(t);
-        let tw = font.width(&s) as f32;
-        text::draw(
-            frame,
-            font,
-            &s,
-            (x - tw / 2.0) as i32,
-            (ay + lh * 0.35) as i32,
-            hint,
-            bg,
-        );
-    }
+    bp_scale(
+        frame,
+        font,
+        (locus.lo as f32, locus.hi as f32),
+        (x0, x1, ay),
+    );
+}
+
+/// A gene named under its tick: as shown, its font and colour, and where
+/// it starts and ends.
+struct GeneName {
+    name: Box<str>,
+    font: Font,
+    colour: Lin,
+    span: (f32, f32),
 }
 
 /// Where a locus row's parts go, in pixels: its top and foot, the
@@ -274,6 +298,7 @@ struct RowPlace {
     track_h: f32,
     tss_x: f32,
     lh: f32,
+    x0: f32,
     width: f32,
 }
 
@@ -282,6 +307,8 @@ struct RowPlace {
 /// that come of it).
 struct Stroke {
     px: f32,
+    /// A negative link, drawn down from the row's baseline.
+    neg: bool,
     c: Lin,
     s: f32,
     alpha: f32,
@@ -316,6 +343,7 @@ fn strokes(
             let s = (v.abs() / v_max).min(1.0).sqrt();
             Some(Stroke {
                 px: xs(p.mid()),
+                neg: v < 0.0,
                 c: to_linear(if v < 0.0 { ARC_NEG } else { ARC }),
                 s,
                 alpha: (0.2 + 0.8 * s).min(1.0),
@@ -325,13 +353,33 @@ fn strokes(
         .collect()
 }
 
-/// A row's links as arcs from the TSS, standing on its track: as tall as
-/// they reach, and a peak at the TSS as a stem.
-fn arcs_row(frame: &mut Frame, strokes: &[Stroke], at: &RowPlace) {
-    let base = at.floor - at.track_h;
-    let arc_h = base - at.y0 - at.rh * 0.08;
+/// A row's links as arcs from the TSS: as tall as they reach, and a peak
+/// at the TSS as a stem. Standing on its track; or with `split`, from a
+/// baseline halfway up, a positive link's arc up from it and a negative
+/// one's down.
+fn arcs_row(frame: &mut Frame, strokes: &[Stroke], at: &RowPlace, split: bool) {
+    let (top, track_top) = (at.y0 + at.rh * 0.08, at.floor - at.track_h);
+    let base = if split {
+        (top + track_top) / 2.0
+    } else {
+        track_top
+    };
+    let up_h = base - top;
+    let down_h = track_top - base - at.rh * 0.04;
     let m = at.lh * 0.12;
+    if split {
+        fill(
+            frame,
+            at.x0,
+            base,
+            at.x0 + at.width,
+            base + 1.0,
+            to_linear(THEME.muted),
+        );
+    }
     for k in strokes {
+        // Up is -1 along y; a negative link's arc and stem go down.
+        let (dir, arc_h) = if k.neg { (-1.0, down_h) } else { (1.0, up_h) };
         let reach = ((k.px - at.tss_x).abs() / at.width * 2.2).clamp(0.12, 1.0);
         let (a, b) = (k.px.min(at.tss_x), k.px.max(at.tss_x));
         for t in 0..k.thick {
@@ -339,8 +387,8 @@ fn arcs_row(frame: &mut Frame, strokes: &[Stroke], at: &RowPlace) {
                 frame,
                 a,
                 b,
-                base - t as f32 * 0.7,
-                arc_h * reach,
+                base - dir * t as f32 * 0.7,
+                dir * arc_h * reach,
                 k.c,
                 k.alpha,
             );
@@ -357,13 +405,13 @@ fn arcs_row(frame: &mut Frame, strokes: &[Stroke], at: &RowPlace) {
         // A peak at the TSS has no arc to speak of: a stem as tall as its
         // link is strong says it instead.
         if (k.px - at.tss_x).abs() < at.lh * 0.6 {
-            let stem = arc_h * (0.15 + 0.6 * k.s);
+            let stem = dir * arc_h * (0.15 + 0.6 * k.s);
             shade(
                 frame,
                 k.px - m * 0.6,
-                base - stem,
+                base - stem.max(0.0),
                 k.px + m * 0.6,
-                base,
+                base - stem.min(0.0),
                 k.c,
                 k.alpha,
             );

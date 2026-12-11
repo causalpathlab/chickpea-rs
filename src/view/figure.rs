@@ -177,17 +177,50 @@ pub fn save(
     tall: f32,
     draw: impl Fn(&mut Frame, Font, Font),
 ) -> anyhow::Result<()> {
+    let pngs: Vec<&std::path::Path> = png.into_iter().collect();
+    save_pages(pdf, &pngs, page, tall, 1, |_, f, font, bold| {
+        draw(f, font, bold)
+    })
+}
+
+/// Write `pages` figures, page `k` as `draw(k, …)` makes it: one PDF with a
+/// page each, and/or a PNG each (`pngs`, as many as the pages, or none).
+pub fn save_pages(
+    pdf: Option<&std::path::Path>,
+    pngs: &[impl AsRef<std::path::Path>],
+    page: legume_tui::export::PageSize,
+    tall: f32,
+    pages: usize,
+    draw: impl Fn(usize, &mut Frame, Font, Font),
+) -> anyhow::Result<()> {
     use legume_tui::export::{write_pdf, Page};
+    anyhow::ensure!(
+        pngs.is_empty() || pngs.len() == pages,
+        "{} PNG paths for {pages} pages",
+        pngs.len()
+    );
     let px = page.check(tall).map_err(|e| anyhow::anyhow!(e))?;
-    if let Some(png) = png {
+    for (k, png) in pngs.iter().enumerate() {
         let mut frame = Frame::blank(px.0, px.1, THEME.background);
         let (font, bold) = page.fonts();
-        draw(&mut frame, font, bold);
-        frame.to_image().save(png)?;
+        draw(k, &mut frame, font, bold);
+        frame.to_image().save(png.as_ref())?;
     }
     if let Some(pdf) = pdf {
-        let (sheet, ()) = Page::draw(px, THEME.background, page.cell_px(), &draw);
-        write_pdf(&[sheet], page.dpi as f32, pdf)?;
+        let sheets: Vec<_> = (0..pages)
+            .map(|k| {
+                Page::draw(
+                    px,
+                    THEME.background,
+                    page.cell_px(),
+                    |f: &mut Frame, font, bold| {
+                        draw(k, f, font, bold);
+                    },
+                )
+                .0
+            })
+            .collect();
+        write_pdf(&sheets, page.dpi as f32, pdf)?;
     }
     Ok(())
 }
@@ -301,6 +334,23 @@ fn arc(frame: &mut Frame, a: f32, b: f32, base: f32, height: f32, c: Lin, alpha:
     }
 }
 
+/// A scale in base pairs from `a` to `b`, drawn at `y` between `x0` and
+/// `x1`: a line, round ticks and their labels, each kept in the frame.
+fn bp_scale(frame: &mut Frame, font: Font, (a, b): (f32, f32), (x0, x1, y): (f32, f32, f32)) {
+    let lh = font.line_height() as f32;
+    let (bg, hint) = (frame.background(), to_linear(THEME.hint));
+    let xs = |bp: f32| x0 + (bp - a) / (b - a).max(1.0) * (x1 - x0);
+    fill(frame, x0, y, x1, y + 1.0, hint);
+    for t in ticks(a, b, 6) {
+        let x = xs(t);
+        fill(frame, x - 0.5, y, x + 0.5, y + lh * 0.3, hint);
+        let s = bp_text(t).replace(".00 ", " ");
+        let tw = font.width(&s) as f32;
+        let lx = (x - tw / 2.0).clamp(x0, (x1 - tw).max(x0));
+        text::draw(frame, font, &s, lx as i32, (y + lh * 0.35) as i32, hint, bg);
+    }
+}
+
 /// Round steps for an axis over `[lo, hi]`: about `n` of them.
 fn ticks(lo: f32, hi: f32, n: usize) -> Vec<f32> {
     let raw = (hi - lo) / n.max(1) as f32;
@@ -313,13 +363,11 @@ fn ticks(lo: f32, hi: f32, n: usize) -> Vec<f32> {
         .map(|m| m * mag)
         .find(|s| *s >= raw)
         .unwrap_or(10.0 * mag);
-    let mut t = (lo / step).ceil() * step;
-    let mut out = Vec::new();
-    while t <= hi {
-        out.push(t);
-        t += step;
-    }
-    out
+    // Each a whole number of steps, so no sum drifts off 0 (`-0.00`).
+    let (first, last) = ((lo / step).ceil(), (hi / step).floor());
+    (0..=(last - first).max(-1.0) as i64)
+        .map(|k| (first + k as f32) * step + 0.0)
+        .collect()
 }
 
 /// A row's strongest link, by size.
@@ -438,6 +486,18 @@ pub fn flow(
     out
 }
 
+/// A gene's name as a figure shows it: without a leading Ensembl gene id
+/// (`ENSG00000105329_TGFB1` → `TGFB1`, its version too); any other name
+/// whole.
+#[must_use]
+pub fn shown_gene(name: &str) -> Box<str> {
+    use genomic_data::gff::{is_ensembl_gene_id, strip_ensembl_version};
+    match strip_ensembl_version(name).split_once('_') {
+        Some((id, symbol)) if is_ensembl_gene_id(id) && !symbol.is_empty() => symbol.into(),
+        _ => name.into(),
+    }
+}
+
 /// A genome position as a scale shows it: `1.25 Mb`, `250 kb`, `800 bp`.
 #[must_use]
 pub fn bp_text(bp: f32) -> String {
@@ -461,6 +521,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_gene_is_shown_by_its_symbol() {
+        assert_eq!(&*shown_gene("ENSG00000105329_TGFB1"), "TGFB1");
+        assert_eq!(&*shown_gene("ENSG00000105329.9_TGFB1"), "TGFB1");
+        assert_eq!(&*shown_gene("TGFB1"), "TGFB1");
+        // Only an Ensembl id is dropped.
+        assert_eq!(&*shown_gene("GENE_1"), "GENE_1");
+    }
+
+    #[test]
     fn a_view_stays_inside_the_genome() {
         let v = GenomeView {
             from: 0.9,
@@ -475,6 +544,10 @@ mod tests {
         let t = ticks(1_234.0, 98_765.0, 5);
         assert!(t.iter().all(|&v| (1_234.0..=98_765.0).contains(&v)));
         assert!(t.iter().all(|v| v % 10_000.0 == 0.0), "{t:?}");
+        // Across 0, a zero tick is 0, never -0.
+        let t = ticks(-0.73, 1.31, 4);
+        let zero = t.iter().find(|v| **v == 0.0).expect("a tick at 0");
+        assert_eq!(format!("{zero:.2}"), "0.00", "{t:?}");
     }
 
     /// GENE1 at 50 kb, linked to a peak at 20 kb.

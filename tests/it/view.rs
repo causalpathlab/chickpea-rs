@@ -1,7 +1,7 @@
 //! `chickpea view`'s reading of a finished run.
 
-use crate::common::{gene_names, run_embed_p2g};
-use chickpea::view::data::{Measure, Run};
+use crate::common::{assert_ok, chickpea, gene_names, run_embed_p2g};
+use chickpea::view::data::{Measure, Run, Summary};
 use serde_json::{json, Value};
 
 /// A run on the fixture, its genes reaching their own peaks only.
@@ -98,4 +98,97 @@ fn a_refused_locus_call_changes_no_setting() {
         let now = s.call("view_locus", text(json!({}))).unwrap()["settings"].clone();
         assert_eq!(now, set, "after {refused}");
     }
+}
+
+/// natto's genome-wide view by effect: each gene at its lead link's θ, the
+/// calls those whose lead PIP reaches the cutoff; and drawn chromosome by
+/// chromosome.
+#[test]
+fn natto_genes_stand_at_their_lead_links_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = crate::peak_to_gene::run_p2g(dir.path(), &[]);
+    let run = Run::open(std::slice::from_ref(&out)).unwrap();
+    let m = run.first_measure();
+    assert!(run.has_effect(m), "natto has effect sizes");
+    assert!(!run.has_effect(Measure::Score));
+
+    let links = chickpea::peak_to_gene::natto::causal_links::read_links(&out).unwrap();
+    let cut = 0.5;
+    let genome = run.genome(m, Summary::Effect(cut));
+    assert!(!genome.points.is_empty());
+    for &(g, _, v) in &genome.points {
+        let name = &run.genes[g];
+        // The gene's links with an effect; the lead is among those with
+        // the highest PIP (PIPs can tie).
+        let mine: Vec<usize> = (0..links.gene.len())
+            .filter(|&i| links.gene[i] == *name && links.theta[i].is_finite())
+            .collect();
+        let top = mine.iter().map(|&i| links.pip[i]).fold(f64::MIN, f64::max);
+        assert!(
+            mine.iter()
+                .any(|&i| links.pip[i] == top && (f64::from(v) - links.theta[i]).abs() < 1e-5),
+            "{name}: {v}"
+        );
+        assert_eq!(
+            genome.calls.contains_key(&g),
+            top >= f64::from(cut),
+            "{name}: PIP {top}"
+        );
+    }
+    // A gene by its name in another case.
+    let g = genome.points[0].0;
+    assert_eq!(run.gene(&run.genes[g].to_lowercase()), Some(g));
+
+    let png = dir.path().join("genome.png");
+    let pdf = dir.path().join("genome.pdf");
+    let st = chickpea()
+        .args(["view", &out, "--genome", "--summary", "effect", "--by-chr"])
+        .args(["--bar-se", "1.96", "--width-in", "5", "--height-in", "3"])
+        .arg("--png")
+        .arg(&png)
+        .arg("--pdf")
+        .arg(&pdf)
+        .output()
+        .unwrap();
+    assert_ok(&st);
+    // The fixture is all on chr1.
+    let page = image::open(dir.path().join("genome.chr1.png")).unwrap();
+    assert_eq!((page.width(), page.height()), (5 * 300, 3 * 300));
+    assert!(pdf.exists() && !png.exists());
+}
+
+/// By the MCP tools: the effect view's settings, kept and reported, refused
+/// with another summary; and a PNG each chromosome, as the record says.
+#[test]
+fn an_agent_exports_effects_chromosome_by_chromosome() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = crate::peak_to_gene::run_p2g(dir.path(), &[]);
+    let mut s = crate::mcp::Session::start(dir.path());
+    s.call("view_open", json!({"prefix": out})).unwrap();
+    let reply = s
+        .call(
+            "view_genome",
+            json!({"summary": "effect", "call_cutoff": 0.3, "bar_se": 1.96, "format": "text"}),
+        )
+        .unwrap();
+    assert_eq!(reply["settings"]["bar_se"], json!(1.96_f32));
+    assert!(s
+        .call(
+            "view_genome",
+            json!({"summary": "best", "call_cutoff": 0.9})
+        )
+        .is_err());
+    s.call(
+        "view_genome",
+        json!({"summary": "effect", "format": "text"}),
+    )
+    .unwrap();
+    let png = dir.path().join("effects.png");
+    s.call(
+        "view_export",
+        json!({"what": "genome", "png": png, "by_chr": true}),
+    )
+    .unwrap();
+    assert!(dir.path().join("effects.chr1.png").exists());
+    assert!(!png.exists());
 }

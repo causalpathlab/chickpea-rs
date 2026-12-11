@@ -106,6 +106,7 @@ impl Run {
                     peak: Vec::new(),
                     distance: Vec::new(),
                     values: pip,
+                    effect: None,
                 });
             }
             (abc, gate, corr, score) = (l.abc, l.gate, l.corr, l.score);
@@ -172,15 +173,22 @@ impl Run {
             .zip(at)
             .zip(names)
             .map(|((f, at), name)| {
-                let mut values = vec![f32::NAN; n];
-                for (&i, &v) in at.iter().zip(&f.values) {
-                    values[row_of_pair[i as usize]] = v as f32;
-                }
+                let in_rows = |v: &[f64]| {
+                    let mut rows = vec![f32::NAN; n];
+                    for (&i, &x) in at.iter().zip(v) {
+                        rows[row_of_pair[i as usize]] = x as f32;
+                    }
+                    rows
+                };
                 methods::Method {
                     name,
                     value: f.value,
                     from: f.from,
-                    values,
+                    values: in_rows(&f.values),
+                    effect: f.effect.as_ref().map(|(e, se)| methods::Effects {
+                        effect: in_rows(e),
+                        se: in_rows(se),
+                    }),
                 }
             })
             .collect();
@@ -213,6 +221,7 @@ impl Run {
             offset: FxHashMap::default(),
             rates: None,
             summaries: Mutex::new(None),
+            gene_index: std::sync::OnceLock::new(),
         };
         run.link_peak = order
             .iter()

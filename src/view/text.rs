@@ -6,7 +6,7 @@
 //! view is a scatter in braille, two dots across and four down a cell.
 
 use super::data::{Genome, Locus, MARGINAL};
-use super::figure::{bp_text, row_strongest, scales, short, summary_text};
+use super::figure::{bp_text, row_strongest, scales, short, shown_gene, summary_text};
 use super::figure::{GenomeView, Style as FigureStyle};
 use legume_tui::chrome::rgb;
 use legume_tui::map::colour::Srgb;
@@ -168,7 +168,7 @@ fn render_listed(
     let embedding = locus.has_embedding();
     let title = format!(
         "{} {}:{}-{} · blocks: {}{}",
-        locus.gene,
+        shown_gene(&locus.gene),
         locus.tss.chr,
         locus.lo,
         locus.hi,
@@ -354,6 +354,9 @@ const POINT: [Color; 2] = [Color::Rgb(90, 140, 210), Color::Rgb(150, 160, 175)];
 const FOCUS: Srgb = ARC;
 /// Genes listed under the genome-wide view at most.
 const LISTED: usize = 8;
+/// A dot cell holding only genes that are not calls, under
+/// [`super::data::Summary::Effect`]: drawn gray.
+const NOT_CALLED: usize = usize::MAX - 1;
 
 /// Draw `genome` into `area` of `buf`, as text; `names` the run's genes.
 pub fn render_genome(
@@ -389,13 +392,9 @@ pub fn render_genome(
     // A place's dot column, and a value's dot row (0 at the top).
     let dx = |t: f32| ((t - from) / span * (2 * w - 1) as f32).round();
     let in_sight: Vec<&(usize, u64, f32)> = genome.in_view(view).collect();
-    let hi = in_sight
-        .iter()
-        .map(|p| p.2)
-        .fold(0f32, f32::max)
-        .max(f32::MIN_POSITIVE)
-        * 1.05;
-    let lo = in_sight.iter().map(|p| p.2).fold(0f32, f32::min).min(0.0);
+    let effect = genome.summary.is_effect();
+    let (lo, hi) = genome.value_range(&in_sight);
+    let hi = hi.max(f32::MIN_POSITIVE) * 1.05;
     let dy = |v: f32| ((hi - v) / (hi - lo) * (4 * h - 1) as f32).round();
     let chrom_of = |pos: u64| genome.chrom_at(pos);
 
@@ -403,13 +402,33 @@ pub fn render_genome(
     let mut dots = Dots::new(w, h);
     let mut cell_chrom = vec![usize::MAX; w * h];
     let mut cell_best = vec![f32::NEG_INFINITY; w * h];
-    for &&(_, pos, v) in &in_sight {
+    for &&(g, pos, v) in &in_sight {
         let (x, y) = (dx(pos as f32 / len), dy(v));
-        dots.set(x, y);
-        let i = (y as usize / 4).min(h - 1) * w + (x as usize / 2).min(w - 1);
-        if v > cell_best[i] {
-            cell_best[i] = v;
-            cell_chrom[i] = chrom_of(pos);
+        // With effects, the calls rank by the size of their effect, over
+        // every gene that is not one (drawn gray).
+        let call = genome.calls.get(&g);
+        let (rank, colour) = match (effect, call) {
+            (true, None) => (f32::MIN, NOT_CALLED),
+            (true, Some(_)) => (v.abs(), chrom_of(pos)),
+            (false, _) => (v, chrom_of(pos)),
+        };
+        let mut mark = |yy: f32| {
+            dots.set(x, yy);
+            let i = (yy.max(0.0) as usize / 4).min(h - 1) * w + (x as usize / 2).min(w - 1);
+            if rank > cell_best[i] {
+                cell_best[i] = rank;
+                cell_chrom[i] = colour;
+            }
+        };
+        mark(y);
+        // A call's bars, in its colour.
+        if let Some((lo, hi)) = genome.bar(g, v) {
+            let (a, b) = (dy(hi), dy(lo));
+            let mut yy = a;
+            while yy <= b {
+                mark(yy);
+                yy += 1.0;
+            }
         }
     }
     let focus = view
@@ -429,7 +448,12 @@ pub fn render_genome(
                 continue;
             }
             let ch = char::from_u32(0x2800 + u32::from(dots.bits[i])).unwrap_or(' ');
-            let mut st = Style::default().fg(POINT[cell_chrom[i] % 2]);
+            let colour = if cell_chrom[i] == NOT_CALLED {
+                HINT
+            } else {
+                POINT[cell_chrom[i] % 2]
+            };
+            let mut st = Style::default().fg(colour);
             if focus.is_some_and(|(_, fx, fy)| fx == cx && fy == cy) {
                 st = Style::default().fg(rgb(FOCUS)).add_modifier(Modifier::BOLD);
             }
@@ -464,7 +488,7 @@ pub fn render_genome(
     }
     // The focus gene's name beside it.
     if let Some((g, fx, fy)) = focus {
-        let name = &names[g];
+        let name = shown_gene(&names[g]);
         let n = name.chars().count();
         let at = if fx + 2 + n <= w {
             fx + 2
@@ -513,10 +537,10 @@ pub fn render_genome(
     }
     // The best genes in sight with something to show, listed whole while
     // they fit.
-    let best = super::data::Genome::best_first(&in_sight);
+    let best = genome.best_first(&in_sight);
     let mut list = String::from("top:");
     for p in best.iter().take(LISTED) {
-        let entry = format!("{} {}", names[p.0], num(p.2));
+        let entry = format!("{} {}", shown_gene(&names[p.0]), num(p.2));
         let sep = if list.len() > 4 { " · " } else { " " };
         if list.chars().count() + sep.chars().count() + entry.chars().count() > area.width as usize
         {
@@ -526,7 +550,11 @@ pub fn render_genome(
         list.push_str(&entry);
     }
     if best.is_empty() {
-        list.push_str(" no gene in sight above 0");
+        list.push_str(if effect {
+            " no call in sight"
+        } else {
+            " no gene in sight above 0"
+        });
     }
     buf.set_stringn(
         area.x,

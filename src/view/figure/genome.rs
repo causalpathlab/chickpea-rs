@@ -1,9 +1,12 @@
 //! The genome-wide figure: every placed gene's summary along the genome.
 
 use super::*;
+use crate::view::data::methods::Value;
 
 /// Points of the genome-wide figure, on alternate chromosomes.
 const POINT: [Srgb; 2] = [[52, 101, 164], [120, 132, 150]];
+/// Genes that are not calls, under [`Summary::Effect`].
+const NOT_CALLED: Srgb = [190, 190, 190];
 /// Genes named on the genome-wide figure at most.
 pub const NAMED: usize = 12;
 
@@ -57,6 +60,15 @@ pub fn summary_text(genome: &Genome) -> String {
     match genome.summary {
         Summary::Best => format!("best {m}"),
         Summary::Count(c) => format!("links with {m} ≥ {c}{floor}"),
+        Summary::Effect(c) => {
+            let (v, floor) = match genome.value {
+                Some(Value::Z) => ("|z|", " and the gene's Bonferroni cutoff"),
+                Some(v) => (v.name(), ""),
+                None => (m.as_str(), ""),
+            };
+            let k = genome.bar_se;
+            format!("effect of each gene's lead {m} link · calls ({v} ≥ {c}{floor}) ± {k} se")
+        }
     }
 }
 
@@ -104,10 +116,15 @@ pub fn draw_genome(
     let seen = |t: f32| view.sees(t);
     // The axis spans the values in sight, as the text figure's does.
     let in_sight: Vec<&(usize, u64, f32)> = genome.in_view(view).collect();
-    let (lo, top) = in_sight
-        .iter()
-        .fold((0f32, 0f32), |(lo, top), p| (lo.min(p.2), top.max(p.2)));
-    let hi = if top > 0.0 { top * 1.08 } else { 1.0 };
+    let effect = genome.summary.is_effect();
+    let (lo, top) = genome.value_range(&in_sight);
+    let (lo, hi) = if effect {
+        // Room each side of the bars.
+        let pad = 0.08 * (top - lo).max(1e-6);
+        (if lo < 0.0 { lo - pad } else { lo }, top + pad)
+    } else {
+        (lo, if top > 0.0 { top * 1.08 } else { 1.0 })
+    };
     let ys = |v: f32| y1 - (v - lo) / (hi - lo) * (y1 - y0);
 
     // Chromosome bands and names.
@@ -165,16 +182,39 @@ pub fn draw_genome(
         fill(frame, x0, ys(0.0), x1, ys(0.0) + 1.0, muted);
     }
 
-    // The genes, by chromosome colour.
+    // The genes, by chromosome colour; with effects, the genes that are
+    // not calls first, small and gray, then each call over its bars and
+    // with a tick at the foot where it is.
     let chrom_of = |pos: u64| genome.chrom_at(pos);
     let r = (lh * 0.16).max(1.5);
-    for &(_, pos, v) in &genome.points {
-        let t = pos as f32 / len;
-        if !seen(t) {
+    if effect {
+        let gray = to_linear(NOT_CALLED);
+        for &&(g, pos, v) in &in_sight {
+            if !genome.calls.contains_key(&g) {
+                stamp(
+                    frame,
+                    xs(pos as f32 / len),
+                    ys(v),
+                    r * 0.6,
+                    Shape::Circle,
+                    gray,
+                    0.7,
+                );
+            }
+        }
+    }
+    for &&(g, pos, v) in &in_sight {
+        if effect && !genome.calls.contains_key(&g) {
             continue;
         }
-        let c = to_linear(POINT[chrom_of(pos) % 2]);
-        stamp(frame, xs(t), ys(v), r, Shape::Circle, c, 0.85);
+        let (x, c) = (xs(pos as f32 / len), to_linear(POINT[chrom_of(pos) % 2]));
+        if let Some((lo, hi)) = genome.bar(g, v) {
+            let (a, b) = (ys(hi), ys(lo));
+            let half = (r * 0.25).max(0.5);
+            fill(frame, x - half, a, x + half, b, c);
+            fill(frame, x - half, y1 - lh * 0.4, x + half, y1, c);
+        }
+        stamp(frame, x, ys(v), r, Shape::Circle, c, 0.85);
     }
 
     // The gene in focus, ringed and named first; then the best genes in
@@ -207,10 +247,18 @@ pub fn draw_genome(
         if seen(t) {
             let (x, y) = (xs(t), ys(v));
             ring(frame, x, y, r * 2.4, to_linear(ARC));
-            label(frame, bold, &names[g], x, y, to_linear(ARC), &mut taken);
+            label(
+                frame,
+                bold,
+                &shown_gene(&names[g]),
+                x,
+                y,
+                to_linear(ARC),
+                &mut taken,
+            );
         }
     }
-    let best = Genome::best_first(&in_sight);
+    let best = genome.best_first(&in_sight);
     let mut named = 0;
     for &&(g, pos, v) in best
         .iter()
@@ -223,7 +271,7 @@ pub fn draw_genome(
         if label(
             frame,
             font,
-            &names[g],
+            &shown_gene(&names[g]),
             xs(pos as f32 / len),
             ys(v),
             ink,
@@ -232,8 +280,10 @@ pub fn draw_genome(
             named += 1;
         }
     }
-    // Where the view is along the genome, when zoomed in.
-    if span < 0.999 {
+    // Where the view is along the genome, when zoomed in: within one
+    // chromosome, a scale along it; across several, where it starts and
+    // ends.
+    if span < 0.999 && !chrom_ticks(frame, font, genome, (from, span), (x0, x1, y1)) {
         // On the chromosomes it covers: `17: 0 bp - 131 kb`, or across
         // several, `3: 10 Mb - 5: 2 Mb`.
         let at = |t: f32, end: bool| {
@@ -248,4 +298,28 @@ pub fn draw_genome(
         };
         text::draw(frame, font, &s, x0 as i32, (y1 + lh * 0.3) as i32, hint, bg);
     }
+}
+
+/// Under a view (`from`, `span`) within one chromosome, a scale along it at
+/// `y1` between `x0` and `x1`; false, with nothing drawn, across several.
+fn chrom_ticks(
+    frame: &mut Frame,
+    font: Font,
+    genome: &Genome,
+    (from, span): (f32, f32),
+    (x0, x1, y1): (f32, f32, f32),
+) -> bool {
+    // The chromosome at the middle of the view, if the view lies within
+    // it (give or take the rounding of a fraction of the genome).
+    let len = genome.len() as f32;
+    let (_, off, l) = &genome.chroms[genome.chrom_at(((from + span / 2.0) * len) as u64)];
+    let (off, l) = (*off as f32, *l as f32);
+    let (start, end) = (from * len, (from + span) * len);
+    let slack = 1e-4 * len;
+    if start < off - slack || end > off + l + slack {
+        return false;
+    }
+    let (a, b) = ((start - off).max(0.0), (end - off).min(l));
+    bp_scale(frame, font, (a, b), (x0, x1, y1));
+    true
 }

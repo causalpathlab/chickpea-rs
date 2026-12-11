@@ -160,8 +160,22 @@ gene's locus (arcs over each group's accessibility); `--pdf`, `--png` and
 `--text` write either figure without the screen. `--with out/natto,out/ols`
 puts peak-to-gene runs beside it: each method a row of the locus above the
 groups', its links marginal, over all the cells (natto's from PIP 0.1, a z
-from the gene's Bonferroni cutoff); a peak-to-gene run opens alone too. Both run as detachable
-sessions (`chickpea attach`, `sessions`, `kill`, `rename`).
+from the gene's Bonferroni cutoff); a peak-to-gene run opens alone too.
+A positive link's arc rises from its row and a negative one's hangs down
+(natto's sign is its θ's).
+Gene names show as their symbols (`ENSG…_TGFB1` as `TGFB1`),
+and `--gene` takes a symbol, an Ensembl id or the whole name.
+
+By natto or ols, `--genome --summary effect` draws each gene at its TSS
+at the effect size of its lead link (its highest PIP or |z|):
+the calls (PIP at least `--call-cutoff`, 0.5; a z past the gene's Bonferroni cutoff)
+with bars `--bar-se` standard errors each side (1, or 1.96 for a 95% interval)
+and a tick at the foot, the rest as gray dots.
+`--by-chr` draws the genome-wide view chromosome by chromosome:
+a PDF page each, a PNG each (`genome.chr19.png`), or each in turn as text.
+`--width-in` and `--height-in` set an exported figure's size,
+and `--text-rows` the text figure's height.
+Both run as detachable sessions (`chickpea attach`, `sessions`, `kill`, `rename`).
 
 ### Agents (MCP)
 
@@ -178,9 +192,9 @@ Protocol on stdio:
 | `p2g_links` | a peak-to-gene run's links, the best first: natto's by `pip`, the others' by `\|z\|` (`abc`, `scarlink`: `score`); the method from the file given, or `method` |
 | `link_flags`, `link_run` | the same for `chickpea link` (read its links with `p2g_links` and `embed_p2g_links`) |
 | `view_open` | opens a run to look at: its genes, peaks and cell groups |
-| `view_genome` | the genes ranked genome-wide, as a figure (PNG or text) and a table |
+| `view_genome` | the genes ranked genome-wide, as a figure (PNG or text) and a table; `summary: effect` for natto's or ols's effect sizes, `width` and `height` for the figure's size |
 | `view_locus` | one gene's locus, as a figure (PNG or text) and its candidates, with their PIP when the run took causal links |
-| `view_export` | the locus or genome-wide figure as PDF and/or PNG |
+| `view_export` | the locus or genome-wide figure as PDF and/or PNG, `width_in` by `height_in`; `by_chr` for one page per chromosome |
 
 Outputs the agent does not name go to `results/<today>/` under the project (the
 working directory, or `LEGUME_MCP_PROJECT`), beside a driver script that
