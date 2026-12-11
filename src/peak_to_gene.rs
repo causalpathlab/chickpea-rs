@@ -10,9 +10,12 @@
 //!   tables are [`natto::causal_links`]'. Per gene, every cis peak's
 //!   accessibility is a treatment of the gene's expression, adjusted for
 //!   measured confounders by cross-fitted propensity scores
-//!   (`propensity_logistic`) and estimated by Hájek contrasts
-//!   (`natto::hajek_contrast`) at each of its break points, merged into one
-//!   effect and one Wald z (`natto::break_point_merge`); peaks are then
+//!   (`propensity_logistic`) and expected outcomes by ridge on a natural
+//!   spline basis of the confounders (`expected_outcome`,
+//!   `confounder_splines`), and
+//!   estimated by AIPW contrasts (`natto::aipw_contrast`) at each of its
+//!   break points, merged into one effect and one Wald z
+//!   (`natto::break_point_merge`); peaks are then
 //!   selected one effect at a time, each selection entering the other
 //!   peaks' propensity models (`natto`'s `selection_rounds`). Entry point:
 //!   [`fine_map_gene`], with the confounders and folds shared by every gene in [`Confounders`], and
@@ -26,6 +29,8 @@
 //!   matched background peaks), and the ABC contact share.
 
 mod cell_counts;
+mod confounder_splines;
+mod expected_outcome;
 mod loco_confounders;
 pub mod natto;
 mod pair_columns;

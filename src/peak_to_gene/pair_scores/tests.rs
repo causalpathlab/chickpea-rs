@@ -1,5 +1,6 @@
 use super::scarlink::pearson_dense;
 use super::*;
+use crate::peak_to_gene::expected_outcome::OutcomeParams;
 use crate::peak_to_gene::propensity_logistic::sigmoid;
 use crate::peak_to_gene::test_data::{normal, rng};
 use crate::peak_to_gene::{fine_map_gene, Confounders, FineMapParams, GeneInput, PeakExposures};
@@ -155,7 +156,7 @@ fn adjusting_for_the_confounders_separates_the_causal_peak() {
     );
 
     let params = FineMapParams::default();
-    let confounders = Confounders::random_folds(&sim.w, 5, 42).unwrap();
+    let confounders = Confounders::random_folds(&sim.w, 5, 42, OutcomeParams::default()).unwrap();
     let made: Vec<PeakExposures> = sim
         .peaks
         .iter()

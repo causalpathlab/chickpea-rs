@@ -60,7 +60,7 @@ fn run(
     break_points: &[Vec<f64>],
     params: &FineMapParams,
 ) -> Result<FineMap> {
-    let confounders = Confounders::random_folds(w, 5, 42)?;
+    let confounders = Confounders::random_folds(w, 5, 42, OutcomeParams::default())?;
     let peaks = peaks_of(d, break_points, &confounders, params)?;
     let refs: Vec<&PeakExposures> = peaks.iter().collect();
     fine_map_gene(&GeneInput { y, peaks: &refs }, &confounders, params)
@@ -164,7 +164,8 @@ fn backfitting_keeps_a_correct_selection() {
 fn eta_leaves_out_the_peaks_own_term() {
     // two cells: D = (1, 2) and (0, 0)
     let d = DMatrix::from_row_slice(2, 2, &[1.0, 2.0, 0.0, 0.0]);
-    let c = Confounders::random_folds(&DMatrix::zeros(2, 0), 2, 1).unwrap();
+    let c =
+        Confounders::random_folds(&DMatrix::zeros(2, 0), 2, 1, OutcomeParams::default()).unwrap();
     let peaks = peaks_of(&d, &[vec![1.0], vec![1.0]], &c, &FineMapParams::default()).unwrap();
     let refs: Vec<&PeakExposures> = peaks.iter().collect();
     let pr = Prediction::new(&refs, 2, &[1.0, 1.0], &[0.5, 2.0]);
@@ -179,9 +180,13 @@ fn eta_leaves_out_the_peaks_own_term() {
 #[test]
 fn ess_is_the_thinner_arms() {
     // exposed: weights 2, 2; unexposed: 1/(1 - 0.5) = 2 and 1/(1 - 0.9) = 10
-    let ess = arm_ess(&[true, true, false, false], &[0.5, 0.5, 0.5, 0.9]);
+    let ess = arm_ess(
+        &[true, true, false, false],
+        &[0.5, 0.5, 0.5, 0.9],
+        &[true; 4],
+    );
     assert!((ess - 144.0 / 104.0).abs() < 1e-12, "{ess}");
-    assert_eq!(arm_ess(&[true, true], &[0.5, 0.5]), 0.0);
+    assert_eq!(arm_ess(&[true, true], &[0.5, 0.5], &[true; 2]), 0.0);
 }
 
 #[test]
@@ -190,7 +195,7 @@ fn an_excluded_peak_gets_no_probability() {
     assert_eq!(a[0], 0.0);
     assert!((a.iter().sum::<f64>() - 1.0).abs() < 1e-12);
     assert_eq!(credible_set(&[0.05, 0.6, 0.3, 0.05], 0.85), vec![1, 2]);
-    let p = pip(&[vec![0.7, 0.3], vec![0.5, 0.5]], 2);
+    let p = pip(&[&[0.7, 0.3], &[0.5, 0.5]], 2);
     assert!((p[0] - (1.0 - 0.3 * 0.5)).abs() < 1e-12);
 }
 
@@ -222,11 +227,16 @@ fn bad_inputs_are_errors() {
     assert!(err(run(&[1.0; 19], &d, &w, &bp, &default)).contains("cells"));
     assert!(err(run(&y, &d, &w, &[vec![2.0, 1.0]], &default)).contains("increase"));
     assert!(err(run(&y, &d, &w, &[], &default)).contains("no peaks"));
-    let clip0 = FineMapParams {
-        clip: 0.0,
+    let trim0 = FineMapParams {
+        trim: 0.0,
         ..FineMapParams::default()
     };
-    assert!(err(run(&y, &d, &w, &bp, &clip0)).contains("clip"));
+    assert!(err(run(&y, &d, &w, &bp, &trim0)).contains("trim"));
+    let kept0 = FineMapParams {
+        min_kept: 0,
+        ..FineMapParams::default()
+    };
+    assert!(err(run(&y, &d, &w, &bp, &kept0)).contains("min_kept"));
     let arm0 = FineMapParams {
         min_arm: 0,
         ..FineMapParams::default()
@@ -242,7 +252,8 @@ fn a_peak_made_under_other_confounders_is_refused() {
     let w = DMatrix::zeros(40, 0);
     let y: Vec<f64> = (0..40).map(f64::from).collect();
     let params = FineMapParams::default();
-    let [made, other] = [1, 2].map(|seed| Confounders::random_folds(&w, 5, seed).unwrap());
+    let [made, other] = [1, 2]
+        .map(|seed| Confounders::random_folds(&w, 5, seed, OutcomeParams::default()).unwrap());
     let peaks = peaks_of(&d, &[vec![1.0]], &made, &params).unwrap();
     let refs: Vec<&PeakExposures> = peaks.iter().collect();
     let input = GeneInput {
@@ -252,4 +263,36 @@ fn a_peak_made_under_other_confounders_is_refused() {
     assert!(fine_map_gene(&input, &made, &params).is_ok());
     let err = fine_map_gene(&input, &other, &params).unwrap_err();
     assert!(err.to_string().contains("other confounders"), "{err}");
+}
+
+#[test]
+fn a_break_point_with_too_few_kept_cells_in_an_arm_is_set_aside() {
+    let sim = simulate(2000, 6, 3, &[(0, 0.5)], false, 21);
+    let params = FineMapParams::default();
+    let fm = fine_map(&sim, &params);
+    let stats: Vec<&BreakPointStats> = fm.last().break_points.iter().flatten().collect();
+    assert!(stats.iter().any(|s| s.theta.is_finite()));
+    for s in &stats {
+        let estimated = s.kept >= params.min_kept as f64 && s.ess >= params.min_ess;
+        assert_eq!(
+            s.theta.is_finite(),
+            estimated,
+            "kept {} ess {}",
+            s.kept,
+            s.ess
+        );
+    }
+    // more kept cells asked than any arm has: every break point set aside
+    let strict = FineMapParams {
+        min_kept: 100_000,
+        ..FineMapParams::default()
+    };
+    let fm = fine_map(&sim, &strict);
+    assert!(fm
+        .last()
+        .break_points
+        .iter()
+        .flatten()
+        .all(|s| s.theta.is_nan() && s.kept < 100_000.0));
+    assert!(fm.credible_sets.is_empty());
 }

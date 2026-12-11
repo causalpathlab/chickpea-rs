@@ -2,11 +2,19 @@
 //! embed-peak-to-gene's, so one prefix can hold both):
 //!
 //! - `causal_links`: per gene and cis peak, the effect adjusted for every
-//!   selected effect (`theta`, `se`), its joint Wald `z`, `pip`, and the
-//!   `effect` whose credible set holds it (-1 for none);
+//!   selected effect (`theta`, `se`, with the expected outcome shared by
+//!   the arms, as the rounds select on), its joint Wald `z`, `pip`, the
+//!   `effect` whose credible set holds it (-1 for none), and, for a peak in
+//!   a credible set with a PIP of at least 0.1, a check on the propensity:
+//!   the effect with an expected outcome per arm (`arm_theta`, `arm_se`;
+//!   NaN elsewhere), which a poor propensity pulls away from `theta`;
 //! - `causal_effects`: each selected effect's credible set, with `alpha`;
 //! - `causal_break_points`: each peak's break points, with their effects,
-//!   ABF weights and the effective cells of the thinner arm;
+//!   ABF weights, the effective cells of the thinner arm, the fraction of
+//!   cells left out of the overlap (`trimmed`), the fewest kept cells in an
+//!   arm of a training fold (`kept`), and the largest weighted
+//!   standardized mean difference of a confounder between the arms
+//!   (`smd`);
 //! - `causal_genes`: per gene, its peaks, effects, rounds, cutoff, and why
 //!   it was skipped;
 //! - `causal_rounds` (with `--write-rounds`): every round's estimates.
@@ -148,6 +156,7 @@ fn write_links<'a>(
     let mut rows = Rows::default();
     let (mut distance, mut theta, mut se, mut z, mut pip, mut effect) =
         (vec![], vec![], vec![], vec![], vec![], vec![]);
+    let (mut arm_theta, mut arm_se) = (vec![], vec![]);
     for (f, fm) in fits {
         let last = fm.last();
         for (j, &p) in f.peaks.iter().enumerate() {
@@ -157,6 +166,8 @@ fn write_links<'a>(
             se.push(last.se[j]);
             z.push(last.z_wald[j]);
             pip.push(fm.pip[j]);
+            arm_theta.push(fm.arm_theta[j]);
+            arm_se.push(fm.arm_se[j]);
             effect.push(
                 fm.credible_sets
                     .iter()
@@ -171,6 +182,7 @@ fn write_links<'a>(
         f32s(z.into_iter()),
         f32s(pip.into_iter()),
     );
+    let (arm_theta, arm_se) = (f32s(arm_theta.into_iter()), f32s(arm_se.into_iter()));
     write_table(
         &table(out, LINKS),
         &rows.columns(vec![
@@ -180,6 +192,8 @@ fn write_links<'a>(
             ("z".into(), Column::F32(&z)),
             ("pip".into(), Column::F32(&pip)),
             ("effect".into(), Column::I32(&effect)),
+            ("arm_theta".into(), Column::F32(&arm_theta)),
+            ("arm_se".into(), Column::F32(&arm_se)),
         ]),
     )
 }
@@ -218,7 +232,8 @@ fn write_break_points<'a>(
 ) -> anyhow::Result<()> {
     let mut rows = Rows::default();
     let (mut tau, mut theta, mut se, mut z) = (vec![], vec![], vec![], vec![]);
-    let (mut weight, mut ess) = (vec![], vec![]);
+    let (mut weight, mut ess, mut trimmed, mut smd) = (vec![], vec![], vec![], vec![]);
+    let mut kept = vec![];
     for (f, fm) in fits {
         for (j, cuts) in fm.last().break_points.iter().enumerate() {
             for (c, s) in cuts.iter().enumerate() {
@@ -229,6 +244,9 @@ fn write_break_points<'a>(
                 z.push(s.z as f32);
                 weight.push(s.weight as f32);
                 ess.push(s.ess as f32);
+                trimmed.push(s.trimmed as f32);
+                kept.push(s.kept as f32);
+                smd.push(s.smd as f32);
             }
         }
     }
@@ -241,6 +259,9 @@ fn write_break_points<'a>(
             ("z".into(), Column::F32(&z)),
             ("weight".into(), Column::F32(&weight)),
             ("ess".into(), Column::F32(&ess)),
+            ("trimmed".into(), Column::F32(&trimmed)),
+            ("kept".into(), Column::F32(&kept)),
+            ("smd".into(), Column::F32(&smd)),
         ]),
     )
 }

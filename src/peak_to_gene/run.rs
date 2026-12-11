@@ -36,8 +36,9 @@ pub enum PeakToGeneMethod {
         long_about = "Causal cis links: fine-map each gene's cis peaks on cells.\n\
                       \n\
                       Each cis peak's accessibility is a treatment of its gene's\n\
-                      expression. Its effect is a Hajek contrast at each of its break\n\
-                      points, weighted by cross-fitted propensities on the confounders:\n\
+                      expression. Its effect is an AIPW contrast at each of its break\n\
+                      points, from cross-fitted propensities and expected outcomes on\n\
+                      the confounders (a natural spline basis of each in the latter):\n\
                       each cell's RNA and ATAC depth, batch, covariate shares (mito,\n\
                       ribo) and module scores, expression PCs and accessibility LSI;\n\
                       module scores, PCs and LSI over the other chromosomes' genes\n\
@@ -55,8 +56,11 @@ pub enum PeakToGeneMethod {
                       once per block and shared by the block's genes in cis of it.\n\
                       \n\
                       {out}.causal_links.parquet has gene, peak, distance, theta, se,\n\
-                      z, pip and effect (the credible set holding the peak, -1 for\n\
-                      none); causal_effects, causal_break_points and causal_genes\n\
+                      z, pip, effect (the credible set holding the peak, -1 for\n\
+                      none) and, for a peak in a credible set with PIP >= 0.1, a\n\
+                      check on the propensity: the effect with an expected outcome\n\
+                      per arm (arm_theta, arm_se);\n\
+                      causal_effects, causal_break_points and causal_genes\n\
                       hold the credible sets, break points and genes, and\n\
                       {out}.causal.run.json the samples and flags.\n\
         \n\

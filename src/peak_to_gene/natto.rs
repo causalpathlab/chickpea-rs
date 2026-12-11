@@ -1,12 +1,14 @@
 //! `peak-to-gene natto`: NATTO's causal fine-mapping of each gene's cis
 //! peaks. `run` runs it; `selection_rounds` fine-maps one gene, round by
-//! round, from each peak's Hájek contrasts (`hajek_contrast`) merged over
+//! round, from each peak's AIPW contrasts (`aipw_contrast`) merged over
 //! its break points (`break_point_merge`); [`causal_links`] writes and
 //! reads its tables.
 
+#[cfg(test)]
+mod acceptance_grid;
+mod aipw_contrast;
 mod break_point_merge;
 pub mod causal_links;
-mod hajek_contrast;
 mod run;
 mod selection_rounds;
 

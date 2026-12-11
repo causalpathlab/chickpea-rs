@@ -9,6 +9,7 @@
 
 use super::causal_links::{self, write_tables, GeneFit, OUTPUT_STEMS, ROUNDS};
 use super::selection_rounds::{fine_map_gene, FineMapParams, GeneInput};
+use crate::peak_to_gene::expected_outcome::OutcomeParams;
 use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures};
 use crate::peak_to_gene::run::{
     record_flags, with_prepared, ConfounderArgs, PeakToGeneArgs, Prepared,
@@ -78,9 +79,30 @@ pub struct FineMapArgs {
     #[arg(
         long,
         default_value_t = 0.01,
-        help = "Propensities clipped to [clip, 1 - clip]"
+        help = "Cells with a propensity outside [trim, 1 - trim] are left out"
     )]
-    pub clip: f64,
+    pub trim: f64,
+
+    #[arg(
+        long,
+        default_value_t = 50,
+        help = "Least kept cells (propensity within the trim) on each side of a break point in every training fold"
+    )]
+    pub min_kept: usize,
+
+    #[arg(
+        long,
+        default_value_t = 5,
+        help = "Spline knots per confounder in the expected outcome (below 3: linear)"
+    )]
+    pub outcome_knots: usize,
+
+    #[arg(
+        long,
+        default_value_t = 1.0,
+        help = "Ridge penalty of the expected outcome, on standardized columns"
+    )]
+    pub outcome_ridge: f64,
 
     #[arg(
         long,
@@ -135,7 +157,12 @@ impl FineMapArgs {
         FineMapParams {
             max_effects: self.max_effects,
             coverage: self.coverage,
-            clip: self.clip,
+            trim: self.trim,
+            min_kept: self.min_kept,
+            outcome: OutcomeParams {
+                knots: self.outcome_knots,
+                ridge: self.outcome_ridge,
+            },
             cutoff: self.cutoff,
             min_arm: self.min_arm,
             min_ess: self.min_ess,
@@ -144,6 +171,10 @@ impl FineMapArgs {
         }
     }
 }
+
+/// A weighted standardized mean difference past this leaves a confounder
+/// imbalanced between a break point's arms (the usual rule of thumb).
+const SMD_FLAG: f64 = 0.1;
 
 /// The run: fine-map the cis peaks of every placed gene (in `--region`) on
 /// the cells that pass QC.
@@ -170,7 +201,12 @@ pub fn run_natto(args: &NattoArgs) -> anyhow::Result<()> {
                     chr_genes.len(),
                     names.join(", ")
                 );
-                let confounders = Confounders::random_folds(&w, fm.num_folds, args.common.seed)?;
+                let confounders = Confounders::random_folds(
+                    &w,
+                    fm.num_folds,
+                    args.common.seed,
+                    ctx.params.outcome,
+                )?;
                 drop(w); // the folds' designs hold it
                 let blocks = chr_genes.chunks(args.common.block_genes);
                 let n_blocks = blocks.len();
@@ -183,11 +219,21 @@ pub fn run_natto(args: &NattoArgs) -> anyhow::Result<()> {
             }
 
             write_tables(out, p.genes, &p.gene_chr(), p.peaks, &fits, fm.write_rounds)?;
-            let (mut n_ok, mut effects) = (0, 0);
+            let (mut n_ok, mut effects, mut aside, mut imbalanced) = (0, 0, 0, 0);
             for f in fits.iter().filter_map(|f| f.outcome.as_ref().ok()) {
                 n_ok += 1;
                 effects += f.credible_sets.len();
+                for s in f.last().break_points.iter().flatten() {
+                    aside += usize::from(s.kept < ctx.params.min_kept as f64);
+                    imbalanced += usize::from(s.theta.is_finite() && s.smd > SMD_FLAG);
+                }
             }
+            info!(
+                "Break points: {aside} set aside for overlap (fewer than {} kept cells in an \
+                 arm of a training fold), {imbalanced} estimated with a confounder's \
+                 weighted SMD over {SMD_FLAG}",
+                ctx.params.min_kept
+            );
             info!(
                 "Done: {n_ok} genes fine-mapped ({} skipped), {effects} effects → {}",
                 fits.len() - n_ok,

@@ -8,7 +8,7 @@
 //! points, in fqtl-rs NATTO's benchmark), while the Wald test has the right
 //! null distribution and the same recall. With one break point the two agree.
 
-use super::hajek_contrast::{ij_cov, Contrast};
+use super::aipw_contrast::{ij_cov, Contrast};
 use nalgebra::{DMatrix, DVector};
 use statrs::distribution::{ContinuousCDF, Normal};
 use statrs::function::gamma::{gamma_ur, ln_gamma};
@@ -196,7 +196,7 @@ fn normal_upper_quantile_ln(ln_tail: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::peak_to_gene::natto::hajek_contrast::{hajek_contrast, z_score};
+    use crate::peak_to_gene::natto::aipw_contrast::{aipw_contrast, z_score};
     use crate::peak_to_gene::test_data::{normal, rng};
     use rand::RngExt;
 
@@ -223,7 +223,8 @@ mod tests {
                     })
                     .sum();
                 let a: Vec<bool> = d.iter().map(|&k| k >= tau).collect();
-                hajek_contrast(&y, &a, &vec![e; n])
+                let zero = vec![0.0; n];
+                aipw_contrast(&y, &a, &vec![e; n], (&zero, &zero), &vec![true; n])
             })
             .collect()
     }

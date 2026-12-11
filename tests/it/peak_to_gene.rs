@@ -9,7 +9,16 @@ use legume_numeric::matrix::parquet::read_table_columns;
 /// window that reaches each gene's own two peaks only, then `extra`; the
 /// out prefix.
 fn run_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
-    let natto = ["--num-pcs", "2", "--min-arm", "5", "--min-ess", "5"];
+    let natto = [
+        "--num-pcs",
+        "2",
+        "--min-arm",
+        "5",
+        "--min-ess",
+        "5",
+        "--min-kept",
+        "5",
+    ];
     run_method(dir, write_fixture(dir), "natto", &[&natto, extra].concat())
 }
 
@@ -59,12 +68,28 @@ fn peak_to_gene_writes_every_gene_and_cis_pair() {
         assert!((0.0..=1.0).contains(&pip), "pip {pip}");
     }
 
-    let (_, n) = read(&out, "causal_break_points", &[], &["tau", "ess", "theta"]);
+    let (_, n) = read(
+        &out,
+        "causal_break_points",
+        &[],
+        &["tau", "ess", "theta", "kept", "trimmed", "smd"],
+    );
     assert_eq!(n[0].len(), common::N_GENES * common::PEAKS_PER_GENE);
     assert!(n[0].iter().all(|&t| t == 1.0), "one break point per peak");
-    for (&ess, &theta) in n[1].iter().zip(&n[2]) {
-        // Below --min-ess a break point is listed, with no effect.
-        assert_eq!(theta.is_finite(), ess >= 5.0, "ess {ess} theta {theta}");
+    for (k, &theta) in n[2].iter().enumerate() {
+        let (ess, kept, trimmed, smd) = (n[1][k], n[3][k], n[4][k], n[5][k]);
+        // below --min-ess or --min-kept, a break point is listed with no
+        // effect; with no propensity, its diagnostics are NaN
+        assert_eq!(
+            theta.is_finite(),
+            ess >= 5.0 && kept >= 5.0,
+            "ess {ess} kept {kept}"
+        );
+        assert!(
+            trimmed.is_nan() || (0.0..=1.0).contains(&trimmed),
+            "trimmed {trimmed}"
+        );
+        assert!(smd.is_nan() || smd >= 0.0, "smd {smd}");
     }
 
     let record = std::fs::read_to_string(format!("{out}.causal.run.json")).unwrap();
