@@ -317,8 +317,18 @@ peak from its neighbours (pseudobulks would average it away).
   with fewer than `--min-kept` kept cells (default 50) in an arm of some
   training fold is set aside, as is one too thin on either side
   (`--min-arm` cells in a training fold, `--min-ess` effective cells under
-  the weights). `causal_break_points` lists each break point's `trimmed`
-  share, `kept` cells and `smd`, the largest weighted standardized mean
+  the weights). `--max-newly-trimmed` (fqtl-rs NATTO's `max_trimmed`, 0.05
+  there) also sets aside a break point whose propensity, in a later round,
+  trims more than that share of the cells round 1's kept: those cells are
+  trimmed for the selected effects, as for a proxy of a selected peak;
+  trimming that the confounders alone cause never sets one aside. By
+  default (1) none is set aside and the share is only reported: the
+  overlap weights already give cells near the trim little weight, and at
+  0.05, on a 2,000-cell simulation, the rule changed no selection but took
+  the effect size from 20 of 222 links at PIP ≥ 0.5, 8 of them planted,
+  each with at least 51 kept cells in its thinnest arm. `causal_break_points` lists
+  each break point's `trimmed` share, its `newly_trimmed` share, `kept`
+  cells and `smd`, the largest weighted standardized mean
   difference of a confounder between its arms. In pure-null simulations
   of an 800-cell PBMC multiome, break points with at most 150 kept cells
   had about three null z above 3 for each one below −3, most in genes with
@@ -358,7 +368,7 @@ all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`:
 |------|----------|
 | `causal_links` | per gene and cis peak: `distance`, `theta` and `se` (the overlap-weighted effect, adjusted for every selected effect, with the expected outcome shared by the arms; `se` is its standard error under no effect, the scale of the test, not an interval's; NaN when untested), joint Wald `z`, `pip`, `effect` (the credible set holding it, -1 for none), and `arm_theta`, `arm_se` (a diagnostic, not the reported effect: the same effect from an expected outcome per arm, `arm_se` its sandwich standard error; peaks in a credible set with PIP ≥ 0.1, NaN elsewhere) |
 | `causal_effects` | each effect's credible set, with `alpha` |
-| `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, `ess` (effective cells of the thinner arm under the overlap weights; no effect below `--min-ess`), `trimmed` (share of cells left out of the overlap), `kept` (fewest kept cells in an arm of a training fold; no effect below `--min-kept`), and `smd` (largest standardized mean difference of a confounder between the arms under the overlap weights) |
+| `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, `ess` (effective cells of the thinner arm under the overlap weights; no effect below `--min-ess`), `trimmed` (share of cells left out of the overlap), `newly_trimmed` (share left out that round 1 kept; no effect above `--max-newly-trimmed`), `kept` (fewest kept cells in an arm of a training fold; no effect below `--min-kept`), and `smd` (largest standardized mean difference of a confounder between the arms under the overlap weights) |
 | `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds`, `cutoff`, and why it was `skipped` |
 | `causal_rounds` | with `--write-rounds`: every round's estimates |
 

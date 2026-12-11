@@ -296,3 +296,62 @@ fn a_break_point_with_too_few_kept_cells_in_an_arm_is_set_aside() {
         .all(|s| s.theta.is_nan() && s.kept < 100_000.0));
     assert!(fm.credible_sets.is_empty());
 }
+
+#[test]
+fn newly_trimmed_counts_the_cells_round_one_kept() {
+    let base = TrimmedCells::of(&[true, false, true, true, false, true]);
+    assert!(base.contains(1) && base.contains(4) && !base.contains(0));
+    assert!(!base.contains(1000));
+    // cells 1, 2 and 3 trimmed now; 1 was in round 1 too
+    let keep = [true, false, false, false, true, true];
+    assert!((newly_trimmed_fraction(&keep, Some(&base)) - 2.0 / 6.0).abs() < 1e-15);
+    assert_eq!(newly_trimmed_fraction(&keep, None), 0.0);
+    // across a word boundary
+    let wide: Vec<bool> = (0..130).map(|i| i != 64 && i != 129).collect();
+    let base = TrimmedCells::of(&wide);
+    assert!(base.contains(64) && base.contains(129) && !base.contains(63));
+}
+
+/// fqtl-rs NATTO's `max_trimmed`: peak 1 is open wherever the causal peak
+/// 0 is, and elsewhere with `W0`. Once peak 0 is selected, peak 1's
+/// propensity on `eta` is near 1 where peak 0 is open, and trims those
+/// cells, which round 1 kept; enough cells stay to estimate it, but they no
+/// longer stand for the cells, so it is set aside. Round 1 never sets one
+/// aside.
+#[test]
+fn a_proxy_trimmed_anew_by_eta_is_set_aside() {
+    let n = 4000;
+    let mut r = rng(21);
+    let w = DMatrix::from_fn(n, 2, |_, _| normal(&mut r));
+    let mut d = DMatrix::zeros(n, 3);
+    for i in 0..n {
+        let d0 = f64::from(r.random::<f64>() < sigmoid(0.6 * w[(i, 0)]));
+        let alone = r.random::<f64>() < sigmoid(1.5 * w[(i, 0)] - 1.0);
+        d[(i, 0)] = d0;
+        d[(i, 1)] = f64::from(d0 == 1.0 || alone);
+        d[(i, 2)] = f64::from(r.random::<f64>() < 0.4);
+    }
+    let y: Vec<f64> = (0..n)
+        .map(|i| 1.0 * d[(i, 0)] + 0.8 * w[(i, 0)] + 0.4 * w[(i, 1)] + normal(&mut r))
+        .collect();
+    let bp = vec![vec![1.0]; 3];
+    let fit = |max_newly_trimmed| {
+        let params = FineMapParams {
+            max_newly_trimmed,
+            ..FineMapParams::default()
+        };
+        run(&y, &d, &w, &bp, &params).unwrap()
+    };
+    let fm = fit(0.05);
+    assert!(fm.pip[0] > 0.9, "the causal peak: PIP {}", fm.pip[0]);
+    for s in fm.history[0].break_points.iter().flatten() {
+        assert_eq!(s.newly_trimmed, 0.0, "round 1 has no baseline");
+    }
+    let proxy = fm.last().break_points[1][0];
+    assert!(proxy.newly_trimmed > 0.05, "{proxy:?}");
+    assert!(proxy.kept >= 50.0, "kept {}", proxy.kept);
+    assert!(proxy.theta.is_nan(), "set aside");
+    // without the rule, the same break point is estimated
+    let off = fit(1.0).last().break_points[1][0];
+    assert!(off.theta.is_finite(), "{off:?}");
+}

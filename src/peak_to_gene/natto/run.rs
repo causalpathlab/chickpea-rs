@@ -107,6 +107,20 @@ pub struct FineMapArgs {
 
     #[arg(
         long,
+        default_value_t = 1.0,
+        help = "In a later round, set a break point aside when its propensity trims more than this share of the cells round 1 kept (1: never)",
+        long_help = "In a later round, set a break point aside when its propensity trims more than this share of the cells round 1 kept\n\
+                     (fqtl-rs NATTO's max_trimmed, 0.05 there).\n\
+                     Those cells are trimmed for eta, the selected effects, as for a proxy of a selected peak,\n\
+                     whose overlap may then be too small to stand for the cells;\n\
+                     trimming that the confounders alone cause never sets a break point aside.\n\
+                     By default (1) none is set aside, and the share is only reported (newly_trimmed in causal_break_points):\n\
+                     the overlap weights e(1 - e) already give cells near the trim little weight."
+    )]
+    pub max_newly_trimmed: f64,
+
+    #[arg(
+        long,
         default_value_t = 5,
         help = "Spline knots per confounder in the expected outcome (below 3: linear)"
     )]
@@ -184,6 +198,7 @@ impl FineMapArgs {
             coverage: self.coverage,
             trim: self.trim,
             min_kept: self.min_kept,
+            max_newly_trimmed: self.max_newly_trimmed,
             outcome: OutcomeParams {
                 knots: self.outcome_knots,
                 ridge: self.outcome_ridge,
@@ -246,19 +261,29 @@ pub fn run_natto(args: &NattoArgs) -> anyhow::Result<()> {
 
             write_tables(out, p.genes, &p.gene_chr(), p.peaks, &fits, fm.write_rounds)?;
             let (mut n_ok, mut effects, mut aside, mut imbalanced) = (0, 0, 0, 0);
+            let mut newly_aside = 0;
             for f in fits.iter().filter_map(|f| f.outcome.as_ref().ok()) {
                 n_ok += 1;
                 effects += f.credible_sets.len();
                 for s in f.last().break_points.iter().flatten() {
                     aside += usize::from(s.kept < ctx.params.min_kept as f64);
+                    newly_aside += usize::from(s.newly_trimmed > ctx.params.max_newly_trimmed);
                     imbalanced += usize::from(s.theta.is_finite() && s.smd > SMD_FLAG);
                 }
             }
+            let newly = if ctx.params.max_newly_trimmed < 1.0 {
+                format!(
+                    ", {newly_aside} for trimming over {}% of the cells round 1 kept",
+                    100.0 * ctx.params.max_newly_trimmed
+                )
+            } else {
+                String::new()
+            };
             info!(
                 "Break points: {aside} set aside for overlap (fewer than {} kept cells in an \
-                 arm of a training fold), {imbalanced} estimated with a confounder's \
+                 arm of a training fold){newly}, {imbalanced} estimated with a confounder's \
                  weighted SMD over {SMD_FLAG}",
-                ctx.params.min_kept
+                ctx.params.min_kept,
             );
             info!(
                 "Done: {n_ok} genes fine-mapped ({} skipped), {effects} effects → {}",
