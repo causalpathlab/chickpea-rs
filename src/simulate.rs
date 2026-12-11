@@ -1,0 +1,17 @@
+//! `chickpea simulate`: paired RNA and ATAC counts drawn from a copula
+//! fitted to a real multiome dataset, with causal peak-to-gene links
+//! planted on top.
+//!
+//! Genes and peaks are fitted jointly: each feature's count distribution
+//! within each cell group, and a low-rank latent factor shared by both
+//! modalities, which acts on peaks and genes alike as a confounder. The
+//! residual of each feature is its own, so the data's own peak-gene links do
+//! not survive the fit; the planted links ([`planted_links`]) are the only
+//! ones, each with one effect in every cell type.
+
+pub mod joint_sampler;
+pub mod planted_links;
+pub mod reference_fit;
+pub mod run;
+
+pub use run::{run_simulate, SimulateArgs};

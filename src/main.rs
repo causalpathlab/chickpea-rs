@@ -117,6 +117,35 @@ enum Commands {
         method: peak_to_gene::PeakToGeneMethod,
     },
 
+    /// Paired RNA and ATAC drawn from a real multiome, with causal links planted
+    #[command(
+        long_about = "Paired RNA and ATAC counts drawn from a real multiome, with causal\n\
+                      peak-to-gene links planted.\n\
+                      \n\
+                      The reference's genes and peaks are fitted together by a\n\
+                      Gaussian copula: each feature's counts in each cell group\n\
+                      (k-means), and a low-rank latent factor shared by both\n\
+                      modalities, which confounds peaks and genes alike. The\n\
+                      reference's own links do not survive the fit. Each linked\n\
+                      gene's causal peaks sit at distances drawn from ENCODE-rE2G's\n\
+                      enhancer-gene links; a link's effect beta is one number in\n\
+                      every cell and cell type, on the gene's log rate per SD of\n\
+                      the peak's latent accessibility, centred so the gene keeps\n\
+                      its mean.\n\
+                      \n\
+                      Writes {out}.rna.zarr, {out}.atac.zarr, {out}.gene_coords.tsv,\n\
+                      {out}.planted_links.parquet (gene, peak, gene_idx, peak_idx,\n\
+                      distance, beta), {out}.cell_groups.parquet (cell, group) and\n\
+                      {out}.simulation.json. Simulate at least two chromosomes for\n\
+                      `peak-to-gene natto`: its confounders come from the other\n\
+                      chromosomes.\n\
+                      \n\
+                      Example:\n\
+                      \x20 chickpea simulate --reference pbmc.zarr.zip \\\n\
+                      \x20     --gene-coords gene_coords.tsv.gz --chromosomes chr19,chr20 -o sim/pbmc"
+    )]
+    Simulate(Box<chickpea::simulate::SimulateArgs>),
+
     /// Causal cis links, then the embedding with them as its gate prior
     #[command(
         long_about = "Causal cis links, then the embedding with them as its gate prior.\n\
@@ -291,6 +320,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Regroup(args) => embed_peak_to_gene::run_regroup(args),
         Commands::PeakToGene { method } => peak_to_gene::run_peak_to_gene(method),
         Commands::Link(args) => chickpea::link::run_link(args),
+        Commands::Simulate(args) => chickpea::simulate::run_simulate(args),
         Commands::Mcp => legume_mcp::serve_in_project(
             legume_mcp::ServerInfo {
                 name: mcp::SERVER.into(),

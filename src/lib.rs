@@ -15,6 +15,7 @@ pub mod paired_samples;
 pub mod peak_to_gene;
 pub mod prelude;
 pub mod run_record;
+pub mod simulate;
 pub mod steps;
 #[cfg(feature = "tui")]
 pub mod tui;

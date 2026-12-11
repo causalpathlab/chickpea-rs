@@ -22,6 +22,8 @@ mod poisson_regression;
 mod run;
 mod scarlink;
 
+pub(crate) use scarlink::pearson_dense;
+
 use super::cell_counts::CellCounts;
 use super::peak_exposures::SparseCounts;
 use genomic_data::coordinates::{chr_stripped, PeakCoord};

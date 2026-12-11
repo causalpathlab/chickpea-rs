@@ -209,6 +209,34 @@ It writes `{out}.rna.zarr`, `{out}.atac.zarr`, and `{out}.gene_coords.tsv.gz`
 (the `--gene-coords` input above). Optional `--reference-rna`/`--reference-atac`
 switch a modality to NB+copula sampling fitted from a real reference.
 
+`chickpea simulate` instead draws both modalities from one real multiome
+(genes and peaks as rows of one matrix, as 10x writes it), so the cells
+keep the reference's cell types, depths and sparsity, and plants the
+causal links:
+
+```bash
+chickpea simulate --reference pbmc_3k_multiome.zarr.zip \
+  --gene-coords gene_coords.tsv.gz --chromosomes chr17,chr19,chr20,chr22 \
+  -o ./results/pbmc_sim
+```
+
+- **Fit.** A Gaussian copula over genes and peaks together: each feature's
+  counts in each cell group (k-means on the reference, `--groups`), each
+  coupled to its own modality's depth, and a low-rank factor
+  (`--copula-rank`) shared by both modalities, which confounds peaks and
+  genes alike. The reference's own links do not survive the fit, so the
+  planted links are the only ones.
+- **Links.** A share of the genes with cis peaks (`--linked-fraction`) get
+  `--causal-per-gene` causal peaks, at distances drawn from ENCODE-rE2G's
+  enhancer–gene links. A link's effect `beta` (`--effect`, sign by
+  `--positive-share`) is one number in every cell and cell type: the change
+  in the gene's log rate per SD of the peak's latent accessibility, centred
+  so the gene keeps its mean.
+- **Outputs.** `{out}.rna.zarr`, `{out}.atac.zarr`, `{out}.gene_coords.tsv`,
+  `{out}.planted_links.parquet` (the truth), `{out}.cell_groups.parquet`
+  and `{out}.simulation.json`. Simulate at least two chromosomes for
+  `peak-to-gene natto`: its confounders come from the other chromosomes.
+
 ## Peak-to-gene: links by method
 
 `chickpea peak-to-gene <method>` (alias `p2g`) links each gene to its cis
