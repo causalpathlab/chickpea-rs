@@ -20,10 +20,11 @@
 //!   [`fine_map_gene`], with the confounders and folds shared by every gene in [`Confounders`], and
 //!   each peak's sparse counts and round-1 propensities shared by every
 //!   gene in cis of it in [`PeakExposures`].
-//! - `scarlink`, `ols`, `corr`, `corr-bg`, `abc` (`pair_scores`, run by
-//!   `pair_scores`'s `run`): each scores every cis pair: SCARlink's gene
-//!   model (`pair_scores::scarlink`, fitted by
-//!   `pair_scores::poisson_regression`), least squares (on the same
+//! - `scarlink`, `snapatac`, `ols`, `corr`, `corr-bg`, `abc` (`pair_scores`,
+//!   run by `pair_scores`'s `run`): each scores every cis pair: SCARlink's
+//!   gene model (`pair_scores::scarlink`, fitted by
+//!   `pair_scores::poisson_regression`), SnapATAC's logistic regression
+//!   (`pair_scores::snapatac_logistic_regression`), least squares (on the same
 //!   confounders with `--adjust`), correlation (plain, and against
 //!   matched background peaks), and the ABC contact share.
 

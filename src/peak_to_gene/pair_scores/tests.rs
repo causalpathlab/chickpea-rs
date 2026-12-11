@@ -207,6 +207,35 @@ fn scarlink_scores_every_pair_and_abc_passes_its_shares() {
     assert!(s.fit.is_finite());
 }
 
+/// A two-sided test calls a link by its z; SnapATAC's, one-sided, by its
+/// positive z alone; the methods with a coefficient give its standard error.
+#[test]
+fn snapatac_calls_only_a_positive_z_a_link() {
+    let value = |m: ScoredMethod, z: f64| m.links_called_by().link_value(9.0, z);
+    assert_eq!(value(ScoredMethod::Corr, -4.0), -4.0);
+    assert_eq!(value(ScoredMethod::Ols, -4.0), -4.0);
+    assert_eq!(value(ScoredMethod::Abc, -4.0), 9.0);
+    assert_eq!(value(ScoredMethod::SnapAtac, -4.0), 0.0);
+    assert_eq!(value(ScoredMethod::SnapAtac, 4.0), 4.0);
+    assert!(value(ScoredMethod::SnapAtac, f64::NAN).is_nan());
+    assert!(ScoredMethod::Ols.score_is_coefficient());
+    assert!(ScoredMethod::SnapAtac.score_is_coefficient());
+    assert!(!ScoredMethod::Corr.score_is_coefficient());
+}
+
+/// SnapATAC regresses each peak, binarized, on expression: the causal
+/// peak's z is the largest, and its coefficient positive.
+#[test]
+fn snapatac_regresses_each_binarized_peak_on_expression() {
+    let sim = simulate(1500, 4, 1, 6);
+    // the counts are 0..=3: a cutoff of 2 drops the 3s
+    let s = scores(&sim, &Scorer::SnapAtac(2.0));
+    let best = (0..4).max_by(|&a, &b| s.z[a].total_cmp(&s.z[b])).unwrap();
+    assert_eq!(best, sim.causal, "{:?}", s.z);
+    assert!(s.score[sim.causal] > 0.0);
+    assert!(s.z.iter().all(|z| z.is_finite()));
+}
+
 #[test]
 fn corr_bg_sets_each_correlation_against_its_matched_pool() {
     let sim = simulate(600, 6, 0, 5);

@@ -111,7 +111,9 @@ fn peak_to_gene_needs_a_method() {
     // named alone, it lists them
     let st = chickpea().arg("p2g").output().unwrap();
     let help = String::from_utf8_lossy(&st.stderr);
-    for m in ["natto", "scarlink", "ols", "corr", "corr-bg", "abc"] {
+    for m in [
+        "natto", "scarlink", "snapatac", "ols", "corr", "corr-bg", "abc",
+    ] {
         assert!(help.contains(m), "{m}: {help}");
     }
 }
@@ -126,6 +128,7 @@ fn every_method_scores_every_cis_pair() {
         ("corr", "corr", &[]),
         ("ols", "ols", &[]),
         ("scarlink", "scarlink", &[]),
+        ("snapatac", "snapatac", &[]),
     ] {
         let out = run_method(dir.path(), fixture.clone(), method, extra);
         let mut nums = vec!["gene_idx", "peak_idx", "score", "z"];
