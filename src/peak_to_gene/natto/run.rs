@@ -96,7 +96,12 @@ pub struct FineMapArgs {
     #[arg(
         long,
         default_value_t = 50,
-        help = "Least kept cells (propensity within the trim) on each side of a break point in every training fold"
+        help = "Least kept cells (propensity within the trim) on each side of a break point in every training fold",
+        long_help = "Least kept cells (propensity within the trim) on each side of a break point in every training fold.\n\
+                     A break point with fewer is set aside, not tested.\n\
+                     Zeros hurt most: in a mostly-zero gene, an arm of few kept cells leans the null z positive;\n\
+                     a larger --min-kept tests fewer such break points, giving up some power for a more symmetric null z,\n\
+                     which matters before a z-based FDR step (ashr, locfdr)."
     )]
     pub min_kept: usize,
 
