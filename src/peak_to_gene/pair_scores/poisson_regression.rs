@@ -1,6 +1,6 @@
-//! Poisson regression, fitted by FISTA: accelerated proximal gradient with
-//! backtracking and adaptive (function-value) restart. Its coefficients
-//! are held at or above 0 under a ridge penalty, as SCARlink's are.
+//! Poisson regression, fitted by FISTA (`accelerated_proximal_gradient`).
+//! Its coefficients are held at or above 0 under a ridge penalty, as
+//! SCARlink's are.
 //!
 //! The objective, as Keras' `poisson` loss with an `l2(alpha)` kernel
 //! regularizer has it (SCARlink's model):
@@ -11,84 +11,11 @@
 //! proximal step is the projection `max(0, .)`. The exp link has no global
 //! Lipschitz constant, so the step is found by backtracking. `X` is sparse
 //! by columns: the cells with no nonzero all have `eta = b`, so they enter
-//! as one term, and an iteration costs one pass over the nonzeros and the
+//! as one term, and an evaluation costs one pass over the nonzeros and the
 //! other cells.
 
-/// Cells × columns, sparse by columns: each column's nonzero cells and
-/// values.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SparseColumns {
-    pub n: usize,
-    pub cols: Vec<(Vec<u32>, Vec<f64>)>,
-}
-
-impl SparseColumns {
-    /// Number of columns.
-    #[must_use]
-    pub fn ncols(&self) -> usize {
-        self.cols.len()
-    }
-
-    /// The cells `rows` (increasing), renumbered `0..rows.len()`.
-    #[must_use]
-    pub fn select_rows(&self, rows: &[usize]) -> Self {
-        let mut new_of = vec![u32::MAX; self.n];
-        for (k, &r) in rows.iter().enumerate() {
-            new_of[r] = k as u32;
-        }
-        let cols = self
-            .cols
-            .iter()
-            .map(|(cells, values)| {
-                cells
-                    .iter()
-                    .zip(values)
-                    .filter(|(&c, _)| new_of[c as usize] != u32::MAX)
-                    .map(|(&c, &v)| (new_of[c as usize], v))
-                    .unzip()
-            })
-            .collect();
-        Self {
-            n: rows.len(),
-            cols,
-        }
-    }
-
-    /// `b + X w`, per cell.
-    #[must_use]
-    pub fn linear(&self, b: f64, w: &[f64]) -> Vec<f64> {
-        let mut eta = vec![b; self.n];
-        for ((cells, values), &wj) in self.cols.iter().zip(w) {
-            if wj != 0.0 {
-                for (&c, &v) in cells.iter().zip(values) {
-                    eta[c as usize] += wj * v;
-                }
-            }
-        }
-        eta
-    }
-}
-
-/// Halvings of the step one iteration tries.
-const MAX_BACKTRACKS: usize = 60;
-
-/// When the iterations stop.
-#[derive(Debug, Clone, Copy)]
-pub struct FistaParams {
-    pub max_iter: usize,
-    /// Stop when an iteration moves no coefficient by more than this,
-    /// relative to the largest.
-    pub tol: f64,
-}
-
-impl Default for FistaParams {
-    fn default() -> Self {
-        Self {
-            max_iter: 500,
-            tol: 1e-6,
-        }
-    }
-}
+use super::accelerated_proximal_gradient::{minimize_by_fista, CompositeObjective, FistaParams};
+use super::sparse_columns::SparseColumns;
 
 /// A fitted model.
 #[derive(Debug, Clone, PartialEq)]
@@ -117,7 +44,7 @@ impl PoissonFit {
 
 /// The problem: the cells with some nonzero, those with none summed into
 /// one term, and the penalty.
-struct Problem {
+struct NonNegativePoissonRidge {
     /// The cells with some nonzero, and their `y`.
     x: SparseColumns,
     y: Vec<f64>,
@@ -128,16 +55,7 @@ struct Problem {
     alpha: f64,
 }
 
-/// A point: intercept, coefficients, and its linear predictor on the cells
-/// with some nonzero.
-#[derive(Clone)]
-struct Point {
-    b: f64,
-    w: Vec<f64>,
-    eta: Vec<f64>,
-}
-
-impl Problem {
+impl NonNegativePoissonRidge {
     fn new(x: &SparseColumns, y: &[f64], alpha: f64) -> Self {
         let mut some = vec![false; x.n];
         for (cells, _) in &x.cols {
@@ -155,11 +73,6 @@ impl Problem {
         }
     }
 
-    fn point(&self, b: f64, w: Vec<f64>) -> Point {
-        let eta = self.x.linear(b, &w);
-        Point { b, w, eta }
-    }
-
     /// The cells with no nonzero: their loss and its derivative in `b`.
     fn zero_cells(&self, b: f64) -> (f64, f64) {
         let mu = self.n_zero * b.exp();
@@ -169,23 +82,32 @@ impl Problem {
     fn penalty(&self, w: &[f64]) -> f64 {
         self.alpha * w.iter().map(|w| w * w).sum::<f64>()
     }
+}
 
-    fn objective(&self, p: &Point) -> f64 {
-        let loss: f64 = p
-            .eta
+/// The coordinates are the intercept, then the coefficients; the linear
+/// image is the linear predictor on the cells with some nonzero.
+impl CompositeObjective for NonNegativePoissonRidge {
+    type LinearImage = Vec<f64>;
+
+    fn linear_image(&self, x: &[f64]) -> Vec<f64> {
+        self.x.linear(x[0], &x[1..])
+    }
+
+    fn smooth_value(&self, x: &[f64], eta: &Vec<f64>) -> f64 {
+        let (b, w) = (x[0], &x[1..]);
+        let loss: f64 = eta
             .iter()
             .zip(&self.y)
             .map(|(&e, &y)| e.exp() - y * e)
             .sum();
-        (loss + self.zero_cells(p.b).0) / self.n + self.penalty(&p.w)
+        (loss + self.zero_cells(b).0) / self.n + self.penalty(w)
     }
 
-    /// The objective and its gradient in `b` and in `w`, from one pass of
-    /// `exp`.
-    fn objective_and_gradient(&self, p: &Point) -> (f64, f64, Vec<f64>) {
-        let (mut loss, mut gb) = self.zero_cells(p.b);
-        let resid: Vec<f64> = p
-            .eta
+    /// One pass of `exp`.
+    fn smooth_value_and_gradient(&self, x: &[f64], eta: &Vec<f64>) -> (f64, Vec<f64>) {
+        let (b, w) = (x[0], &x[1..]);
+        let (mut loss, mut gb) = self.zero_cells(b);
+        let resid: Vec<f64> = eta
             .iter()
             .zip(&self.y)
             .map(|(&e, &y)| {
@@ -195,21 +117,27 @@ impl Problem {
             })
             .collect();
         gb += resid.iter().sum::<f64>();
-        let gw = self
-            .x
-            .cols
-            .iter()
-            .zip(&p.w)
-            .map(|((cells, values), &w)| {
-                let dot: f64 = cells
-                    .iter()
-                    .zip(values)
-                    .map(|(&c, &v)| v * resid[c as usize])
-                    .sum();
-                dot / self.n + 2.0 * self.alpha * w
-            })
-            .collect();
-        (loss / self.n + self.penalty(&p.w), gb / self.n, gw)
+        let mut grad = Vec::with_capacity(x.len());
+        grad.push(gb / self.n);
+        grad.extend(
+            self.x
+                .transpose_times(&resid)
+                .iter()
+                .zip(w)
+                .map(|(dot, &w)| dot / self.n + 2.0 * self.alpha * w),
+        );
+        (loss / self.n + self.penalty(w), grad)
+    }
+
+    /// The constraint `w >= 0`: 0 on its set.
+    fn nonsmooth_value(&self, _x: &[f64]) -> f64 {
+        0.0
+    }
+
+    fn proximal_map(&self, v: &mut [f64], _step: f64) {
+        for w in &mut v[1..] {
+            *w = w.max(0.0);
+        }
     }
 }
 
@@ -226,99 +154,18 @@ pub fn fit_poisson_regression(
 ) -> PoissonFit {
     assert_eq!(x.n, y.len(), "a value per cell");
     assert_eq!(x.ncols(), start.coef.len(), "a start per column");
-    let prob = Problem::new(x, y, alpha);
-    let w0: Vec<f64> = start.coef.iter().map(|&w| w.max(0.0)).collect();
-    let mut cur = prob.point(start.intercept, w0);
-    let mut f_cur = prob.objective(&cur);
-    let mut prev = cur.clone();
-    let mut t = 1.0_f64;
-    let mut lip = 1.0_f64;
-    let mut converged = false;
-    let mut iterations = 0;
-    for _ in 0..params.max_iter {
-        iterations += 1;
-        // the extrapolated point; its linear predictor is the same
-        // combination of theirs
-        let t_next = 0.5 * (1.0 + (1.0 + 4.0 * t * t).sqrt());
-        let m = (t - 1.0) / t_next;
-        let ext = Point {
-            b: cur.b + m * (cur.b - prev.b),
-            w: combine(&cur.w, &prev.w, m),
-            eta: combine(&cur.eta, &prev.eta, m),
-        };
-        let (f_ext, gb, gw) = prob.objective_and_gradient(&ext);
-        let finite = f_ext.is_finite() && gb.is_finite() && gw.iter().all(|g| g.is_finite());
-        lip *= 0.8;
-        // the proximal step at `lip`, if it satisfies the descent rule
-        let step_at = |lip: f64| {
-            let b = ext.b - gb / lip;
-            let w: Vec<f64> = ext
-                .w
-                .iter()
-                .zip(&gw)
-                .map(|(&w, &g)| (w - g / lip).max(0.0))
-                .collect();
-            let cand = prob.point(b, w);
-            let f_cand = prob.objective(&cand);
-            let (db, dw) = (cand.b - ext.b, diff(&cand.w, &ext.w));
-            let lin = gb * db + gw.iter().zip(&dw).map(|(g, d)| g * d).sum::<f64>();
-            let sq = db * db + dw.iter().map(|d| d * d).sum::<f64>();
-            let bound = f_ext + lin + 0.5 * lip * sq + 1e-12 * f_ext.abs();
-            (f_cand.is_finite() && f_cand <= bound).then_some((cand, f_cand))
-        };
-        let mut next = None;
-        if finite {
-            for _ in 0..MAX_BACKTRACKS {
-                next = step_at(lip);
-                if next.is_some() {
-                    break;
-                }
-                lip *= 2.0;
-            }
-        }
-        // a step that fails, or does not descend: with momentum, drop it
-        // and step again from the better point; without, nothing is left
-        let found = next.is_some();
-        let Some((next, f_next)) = next.filter(|(_, f)| *f <= f_cur) else {
-            if m > 0.0 {
-                prev = cur.clone();
-                t = 1.0;
-                continue;
-            }
-            // a plain step that holds by the rule but not in the objective
-            // is rounding at the minimum; one that fails holds nothing
-            converged = found;
-            break;
-        };
-        let step = (next.b - cur.b).abs().max(
-            diff(&next.w, &cur.w)
-                .iter()
-                .fold(0.0, |a, d| a.max(d.abs())),
-        );
-        let scale = 1.0 + next.b.abs().max(next.w.iter().fold(0.0, |a, &w| a.max(w)));
-        prev = std::mem::replace(&mut cur, next);
-        f_cur = f_next;
-        t = t_next;
-        if step <= params.tol * scale {
-            converged = true;
-            break;
-        }
-    }
+    let prob = NonNegativePoissonRidge::new(x, y, alpha);
+    let mut x0 = Vec::with_capacity(start.coef.len() + 1);
+    x0.push(start.intercept);
+    x0.extend(start.coef.iter().map(|&w| w.max(0.0)));
+    let mut solution = minimize_by_fista(&prob, x0, params);
+    let coef = solution.x.split_off(1);
     PoissonFit {
-        intercept: cur.b,
-        coef: cur.w,
-        iterations,
-        converged,
+        intercept: solution.x[0],
+        coef,
+        iterations: solution.iterations,
+        converged: solution.converged,
     }
-}
-
-/// `a + m (a - b)`.
-fn combine(a: &[f64], b: &[f64], m: f64) -> Vec<f64> {
-    a.iter().zip(b).map(|(&a, &b)| a + m * (a - b)).collect()
-}
-
-fn diff(a: &[f64], b: &[f64]) -> Vec<f64> {
-    a.iter().zip(b).map(|(a, b)| a - b).collect()
 }
 
 #[cfg(test)]
@@ -373,10 +220,14 @@ mod tests {
         let fit = fit_poisson_regression(&x, &y, alpha, &start, &FistaParams::default());
         assert_eq!(fit.coef[1], 0.0);
         // KKT: zero gradient where w > 0, non-negative where w = 0, and in b
-        let prob = Problem::new(&x, &y, alpha);
-        let (_, gb, gw) = prob.objective_and_gradient(&prob.point(fit.intercept, fit.coef.clone()));
+        let prob = NonNegativePoissonRidge::new(&x, &y, alpha);
+        let point: Vec<f64> = std::iter::once(fit.intercept)
+            .chain(fit.coef.iter().copied())
+            .collect();
+        let (_, grad) = prob.smooth_value_and_gradient(&point, &prob.linear_image(&point));
+        let (gb, gw) = (grad[0], &grad[1..]);
         assert!(gb.abs() < 1e-4, "{gb}");
-        for (j, (&w, &g)) in fit.coef.iter().zip(&gw).enumerate() {
+        for (j, (&w, &g)) in fit.coef.iter().zip(gw).enumerate() {
             if w > 0.0 {
                 assert!(g.abs() < 1e-4, "w{j} = {w}: gradient {g}");
             } else {

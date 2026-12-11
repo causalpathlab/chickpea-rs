@@ -1,7 +1,7 @@
-//! `peak-to-gene {scarlink, snapatac, ols, corr, corr-bg, abc}`: each scores every
+//! `peak-to-gene {scarlink, snapatac, snapatac2, ols, corr, corr-bg, abc}`: each scores every
 //! cis pair whose peak is open in some cell ([`super`]), in
 //! blocks of consecutive genes, into `{out}.{stem}_links.parquet` (`gene`,
-//! `peak`, their indices, `distance`, `score`, `z`, and for `scarlink` the
+//! `peak`, their indices, `distance`, `score`, `z`, and for `scarlink` and `snapatac2` the
 //! gene's `fit`) and the run's record `{out}.{stem}.run.json`, `stem` the
 //! method's name with `_` for `-`.
 
@@ -56,7 +56,7 @@ pub struct CorrBgArgs {
 }
 
 /// A scored method's arguments: [`PeakToGeneArgs`] alone (scarlink,
-/// snapatac, corr, abc), [`OlsArgs`] or [`CorrBgArgs`].
+/// snapatac, snapatac2, corr, abc), [`OlsArgs`] or [`CorrBgArgs`].
 pub trait ScoredMethodArgs: serde::Serialize {
     fn common(&self) -> &PeakToGeneArgs;
 
@@ -285,7 +285,7 @@ fn write_links(
         ("score".into(), Column::F32(&score)),
         ("z".into(), Column::F32(&z)),
     ];
-    if method == ScoredMethod::Scarlink {
+    if method.has_gene_fit() {
         more.push(("fit".into(), Column::F32(&fit)));
     }
     write_table(&links_table(method, out), &rows.columns(more))
@@ -299,7 +299,7 @@ pub struct ScoredLinkColumns {
     pub distance: Vec<f64>,
     pub score: Vec<f64>,
     pub z: Vec<f64>,
-    /// scarlink's per-gene fit, on each of its rows.
+    /// scarlink's and snapatac2's per-gene fit, on each of its rows.
     pub fit: Option<Vec<f64>>,
 }
 

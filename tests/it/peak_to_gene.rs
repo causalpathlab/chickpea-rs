@@ -112,7 +112,14 @@ fn peak_to_gene_needs_a_method() {
     let st = chickpea().arg("p2g").output().unwrap();
     let help = String::from_utf8_lossy(&st.stderr);
     for m in [
-        "natto", "scarlink", "snapatac", "ols", "corr", "corr-bg", "abc",
+        "natto",
+        "scarlink",
+        "snapatac",
+        "snapatac2",
+        "ols",
+        "corr",
+        "corr-bg",
+        "abc",
     ] {
         assert!(help.contains(m), "{m}: {help}");
     }
@@ -129,10 +136,12 @@ fn every_method_scores_every_cis_pair() {
         ("ols", "ols", &[]),
         ("scarlink", "scarlink", &[]),
         ("snapatac", "snapatac", &[]),
+        ("snapatac2", "snapatac2", &[]),
     ] {
         let out = run_method(dir.path(), fixture.clone(), method, extra);
         let mut nums = vec!["gene_idx", "peak_idx", "score", "z"];
-        if method == "scarlink" {
+        let has_fit = ["scarlink", "snapatac2"].contains(&method);
+        if has_fit {
             nums.push("fit");
         }
         let (_, n) = read(&out, &format!("{stem}_links"), &["gene", "peak"], &nums);
@@ -141,8 +150,8 @@ fn every_method_scores_every_cis_pair() {
             assert_eq!(p as usize / common::PEAKS_PER_GENE, g as usize, "{method}");
         }
         assert!(n[2].iter().all(|v| v.is_finite()), "{method}: {:?}", n[2]);
-        if method == "scarlink" {
-            assert!(n[4].iter().any(|f| f.is_finite()), "no fit");
+        if has_fit {
+            assert!(n[4].iter().any(|f| f.is_finite()), "{method}: no fit");
         }
         let record = std::fs::read_to_string(format!("{out}.{stem}.run.json")).unwrap();
         let record: serde_json::Value = serde_json::from_str(&record).unwrap();

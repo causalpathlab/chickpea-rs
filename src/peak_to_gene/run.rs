@@ -82,6 +82,16 @@ pub enum PeakToGeneMethod {
         Writes {out}.snapatac_links.parquet."
     )]
     Snapatac(Box<PeakToGeneArgs>),
+    /// SnapATAC2's elastic net of expression on every cis peak at once
+    #[command(
+        long_about = "SnapATAC2's peak-gene model (Zhang et al., Nat Methods 2024; add_regr_scores, method elastic_net):\n\
+        the gene's expression (log1p per 10^4) regressed on all its cis peaks' counts at once over the cells\n\
+        by scikit-learn's ElasticNet(alpha=1, l1_ratio=0.5), with an intercept and neither side scaled.\n\
+        Each pair's score is its peak's coefficient, and the gene's fit its R² on those cells;\n\
+        there is no test, so no z.\n\
+        Writes {out}.snapatac2_links.parquet."
+    )]
+    Snapatac2(Box<PeakToGeneArgs>),
     /// Least squares of expression on each peak (--adjust: and the confounders)
     #[command(
         long_about = "Least squares of each gene's expression on each cis peak open or not, with an intercept;\n\
@@ -118,6 +128,7 @@ pub fn run_peak_to_gene(method: &PeakToGeneMethod) -> anyhow::Result<()> {
         PeakToGeneMethod::Natto(a) => run_natto(a),
         PeakToGeneMethod::Scarlink(a) => run_scored(M::Scarlink, &**a),
         PeakToGeneMethod::Snapatac(a) => run_scored(M::SnapAtac, &**a),
+        PeakToGeneMethod::Snapatac2(a) => run_scored(M::SnapAtac2, &**a),
         PeakToGeneMethod::Ols(a) => run_scored(M::Ols, &**a),
         PeakToGeneMethod::Corr(a) => run_scored(M::Corr, &**a),
         PeakToGeneMethod::CorrBg(a) => run_scored(M::CorrBg, &**a),
