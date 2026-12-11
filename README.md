@@ -223,9 +223,12 @@ chickpea simulate --reference pbmc_3k_multiome.zarr.zip \
 - **Fit.** A Gaussian copula over genes and peaks together: each feature's
   counts in each cell group (k-means on the reference, `--groups`), each
   coupled to its own modality's depth, and a low-rank factor
-  (`--copula-rank`) shared by both modalities, which confounds peaks and
-  genes alike. The reference's own links do not survive the fit, so the
-  planted links are the only ones.
+  (`--copula-rank`) shared by both modalities. The confounders are the
+  cell group, which sets every feature's counts, and the depths, which
+  correlate between modalities; the shared factor adds little beyond the
+  groups (on PBMC 3k, adjusting for groups and depths calibrates a null
+  cis pair as well as adjusting for the factor too). The reference's own
+  links do not survive the fit, so the planted links are the only ones.
 - **Links.** A share of the genes with cis peaks (`--linked-fraction`) get
   `--causal-per-gene` causal peaks, at distances drawn from ENCODE-rE2G's
   enhancer–gene links. A link's effect `beta` (`--effect`, sign by
@@ -233,8 +236,10 @@ chickpea simulate --reference pbmc_3k_multiome.zarr.zip \
   in the gene's log rate per SD of the peak's latent accessibility, centred
   so the gene keeps its mean.
 - **Outputs.** `{out}.rna.zarr`, `{out}.atac.zarr`, `{out}.gene_coords.tsv`,
-  `{out}.planted_links.parquet` (the truth), `{out}.cell_groups.parquet`
-  and `{out}.simulation.json`. Simulate at least two chromosomes for
+  `{out}.planted_links.parquet` (the truth), `{out}.true_confounders.parquet`
+  (each cell's group, depth coordinates and shared factors: given them, a
+  peak and a gene are independent but for a planted link) and
+  `{out}.simulation.json`. Simulate at least two chromosomes for
   `peak-to-gene natto`: its confounders come from the other chromosomes.
 
 ## Peak-to-gene: links by method

@@ -1,7 +1,7 @@
 //! `chickpea simulate`'s flags, and the run: fit the reference, plant the
 //! links, draw the cells, write them.
 
-use super::joint_sampler::{sample_cells, Triplets};
+use super::joint_sampler::{sample_cells, Triplets, TrueConfounders};
 use super::planted_links::{plant_links, LinkParams, PlantedLink};
 use super::reference_fit::{fit_reference, FitParams, Reference};
 use crate::cis_candidates::{build_cis_pairs, AbcKernel};
@@ -108,7 +108,7 @@ pub struct LinkArgs {
 /// The planted links' table.
 pub const PLANTED_LINKS: &str = "planted_links.parquet";
 /// Each simulated cell's group.
-pub const CELL_GROUPS: &str = "cell_groups.parquet";
+pub const TRUE_CONFOUNDERS: &str = "true_confounders.parquet";
 /// The simulation's record.
 pub const SIMULATION_JSON: &str = "simulation.json";
 
@@ -183,15 +183,8 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
     write_gene_coords(&reference, &gene_coords)?;
     let planted = format!("{}.{PLANTED_LINKS}", args.out);
     write_planted_links(&planted, &reference, &links)?;
-    let cell_groups = format!("{}.{CELL_GROUPS}", args.out);
-    let groups: Vec<i32> = sample.groups.iter().map(|&k| k as i32).collect();
-    write_table(
-        &cell_groups,
-        &[
-            ("cell".into(), Column::Str(&cells)),
-            ("group".into(), Column::I32(&groups)),
-        ],
-    )?;
+    let confounders = format!("{}.{TRUE_CONFOUNDERS}", args.out);
+    write_true_confounders(&confounders, &cells, &sample.confounders)?;
     write_json(
         &format!("{}.{SIMULATION_JSON}", args.out),
         &json!({
@@ -209,7 +202,7 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
                 "atac": atac,
                 "gene_coords": gene_coords,
                 "planted_links": planted,
-                "cell_groups": cell_groups,
+                "true_confounders": confounders,
             },
         }),
     )?;
@@ -243,6 +236,32 @@ fn write_gene_coords(reference: &Reference, path: &str) -> anyhow::Result<()> {
         s.push_str(&format!("{g}\t{}\t{}\n", t.chr, t.tss));
     }
     std::fs::write(path, s).map_err(|e| anyhow::anyhow!("writing {path}: {e}"))
+}
+
+/// Each cell's true confounders: group, RNA and ATAC depth coordinates
+/// (standard normal), and the shared factors `eta_1`, ..., `eta_r`.
+fn write_true_confounders(
+    path: &str,
+    cells: &[Box<str>],
+    confounders: &[TrueConfounders],
+) -> anyhow::Result<()> {
+    let group: Vec<i32> = confounders.iter().map(|c| c.group as i32).collect();
+    let column = |f: &dyn Fn(&TrueConfounders) -> f64| -> Vec<f32> {
+        confounders.iter().map(|c| f(c) as f32).collect()
+    };
+    let depth = [0, 1].map(|m| column(&|c| c.depth[m]));
+    let rank = confounders.first().map_or(0, |c| c.eta.len());
+    let eta: Vec<Vec<f32>> = (0..rank).map(|r| column(&|c| c.eta[r])).collect();
+    let mut columns = vec![
+        ("cell".into(), Column::Str(cells)),
+        ("group".into(), Column::I32(&group)),
+        ("depth_rna".into(), Column::F32(&depth[0])),
+        ("depth_atac".into(), Column::F32(&depth[1])),
+    ];
+    for (r, v) in eta.iter().enumerate() {
+        columns.push((format!("eta_{}", r + 1).into_boxed_str(), Column::F32(v)));
+    }
+    write_table(path, &columns)
 }
 
 /// The planted links: gene, peak (names and indices), distance and beta.

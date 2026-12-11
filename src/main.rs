@@ -124,8 +124,9 @@ enum Commands {
                       \n\
                       The reference's genes and peaks are fitted together by a\n\
                       Gaussian copula: each feature's counts in each cell group\n\
-                      (k-means), and a low-rank latent factor shared by both\n\
-                      modalities, which confounds peaks and genes alike. The\n\
+                      (k-means), each feature coupled to its modality's depth, and\n\
+                      a low-rank latent factor shared by both modalities. Cell\n\
+                      groups and the correlated depths confound peaks and genes. The\n\
                       reference's own links do not survive the fit. Each linked\n\
                       gene's causal peaks sit at distances drawn from ENCODE-rE2G's\n\
                       enhancer-gene links; a link's effect beta is one number in\n\
@@ -135,7 +136,8 @@ enum Commands {
                       \n\
                       Writes {out}.rna.zarr, {out}.atac.zarr, {out}.gene_coords.tsv,\n\
                       {out}.planted_links.parquet (gene, peak, gene_idx, peak_idx,\n\
-                      distance, beta), {out}.cell_groups.parquet (cell, group) and\n\
+                      distance, beta), {out}.true_confounders.parquet (cell, group,\n\
+                      depth_rna, depth_atac, eta_1..: what every peak and gene share) and\n\
                       {out}.simulation.json. Simulate at least two chromosomes for\n\
                       `peak-to-gene natto`: its confounders come from the other\n\
                       chromosomes.\n\

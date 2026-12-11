@@ -4,7 +4,10 @@
 //!
 //! Genes and peaks are fitted jointly: each feature's count distribution
 //! within each cell group, and a low-rank latent factor shared by both
-//! modalities, which acts on peaks and genes alike as a confounder. The
+//! modalities. The cell group, the two (correlated) depths and the factor
+//! are what peaks and genes share, written as each cell's true
+//! confounders; given them, a peak and a gene are independent but for a
+//! planted link. The
 //! residual of each feature is its own, so the data's own peak-gene links do
 //! not survive the fit; the planted links ([`planted_links`]) are the only
 //! ones, each with one effect in every cell type.

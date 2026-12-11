@@ -134,11 +134,23 @@ fn standard_normal(rng: &mut StdRng) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
 }
 
-/// One cell's draws: its group, RNA and ATAC depth coordinates, and
-/// depth-free latent of each feature asked for.
+/// What a cell's peaks and genes share, the confounders of every peak and
+/// gene: its group, its RNA and ATAC depth coordinates, and the shared
+/// factors `eta`. Given them, a peak and a gene are independent but for a
+/// planted link.
+#[derive(Debug, Clone)]
+pub struct TrueConfounders {
+    pub group: usize,
+    pub depth: [f64; 2],
+    pub eta: Vec<f64>,
+}
+
+/// One cell's draws: its confounders, and the depth-free latent of each
+/// feature asked for.
 struct CellDraw {
     group: usize,
     depth: [f64; 2],
+    eta: Vec<f64>,
     latent: Vec<f64>,
 }
 
@@ -162,17 +174,29 @@ fn draw_cell(model: &JointModel, features: &[usize], seed: u64, j: usize) -> Cel
         rna,
         r * rna + (1.0 - r * r).sqrt() * standard_normal(&mut rng),
     ];
-    let shared = (model.copula.dim() > 0).then(|| model.copula.sample(&mut rng));
+    // e = F eta + ridge eps over the copula's features, as data-beans
+    // samples it, with eta kept
+    let copula = &model.copula;
+    let eta: Vec<f64> = (0..copula.factor.ncols())
+        .map(|_| standard_normal(&mut rng))
+        .collect();
     let latent = features
         .iter()
-        .map(|&f| match (model.hvg_pos[f], &shared) {
-            (Some(h), Some(z)) => f64::from(z[h as usize]),
-            _ => standard_normal(&mut rng),
+        .map(|&f| match model.hvg_pos[f] {
+            Some(h) => {
+                let h = h as usize;
+                let shared: f64 = (0..eta.len())
+                    .map(|r| f64::from(copula.factor[(h, r)]) * eta[r])
+                    .sum();
+                shared + f64::from(copula.ridge_sd[h]) * standard_normal(&mut rng)
+            }
+            None => standard_normal(&mut rng),
         })
         .collect();
     CellDraw {
         group,
         depth,
+        eta,
         latent,
     }
 }
@@ -181,11 +205,11 @@ fn draw_cell(model: &JointModel, features: &[usize], seed: u64, j: usize) -> Cel
 pub type Triplets = Vec<(u64, u64, f32)>;
 
 /// Simulated cells: RNA counts (rows: `genes`), ATAC counts (rows:
-/// `peaks`), and each cell's group.
+/// `peaks`), and each cell's true confounders.
 pub struct Sample {
     pub rna: Triplets,
     pub atac: Triplets,
-    pub groups: Vec<usize>,
+    pub confounders: Vec<TrueConfounders>,
 }
 
 /// `n_cells` cells of `model`, its features `genes` as RNA and `peaks` as
@@ -252,7 +276,7 @@ pub fn sample_cells(
                 .collect()
         })
         .collect();
-    let cells: Vec<(usize, Triplets, Triplets)> = (0..n_cells)
+    let cells: Vec<(TrueConfounders, Triplets, Triplets)> = (0..n_cells)
         .into_par_iter()
         .map(|j| {
             let cell = draw_cell(model, &features, seed, j);
@@ -276,16 +300,21 @@ pub fn sample_cells(
                     }
                 }
             }
-            (cell.group, rna, atac)
+            let confounders = TrueConfounders {
+                group: cell.group,
+                depth: cell.depth,
+                eta: cell.eta,
+            };
+            (confounders, rna, atac)
         })
         .collect();
     let mut sample = Sample {
         rna: Vec::with_capacity(cells.iter().map(|c| c.1.len()).sum()),
         atac: Vec::with_capacity(cells.iter().map(|c| c.2.len()).sum()),
-        groups: Vec::with_capacity(n_cells),
+        confounders: Vec::with_capacity(n_cells),
     };
-    for (group, rna, atac) in cells {
-        sample.groups.push(group);
+    for (confounders, rna, atac) in cells {
+        sample.confounders.push(confounders);
         sample.rna.extend(rna);
         sample.atac.extend(atac);
     }
