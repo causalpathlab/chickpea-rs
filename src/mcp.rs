@@ -13,7 +13,7 @@ use crate::peak_to_gene::{NattoArgs, ScoredMethod};
 use crate::run_record::tidy;
 use crate::steps::{
     self, not_over, takes_path, Step, EMBED_P2G, LINK, P2G_ABC, P2G_CORR, P2G_CORR_BG, P2G_NATTO,
-    P2G_OLS, P2G_SCARLINK, REGROUP,
+    P2G_OLS, P2G_SCARLINK, P2G_SNAPATAC, REGROUP,
 };
 use anyhow::Context;
 use legume_mcp::cli::{check, describe, find, settable, to_argv};
@@ -83,10 +83,11 @@ either as PDF or PNG.\n\
 \n\
 Peak-to-gene links by one method each, on the same inputs: `p2g_natto_run` \
 fine-maps each gene's cis peaks on cells (causal links: theta, se, z, pip, \
-effect), and `p2g_scarlink_run`, `p2g_ols_run`, `p2g_corr_run`, \
-`p2g_corr_bg_run` and `p2g_abc_run` score every cis pair by SCARlink's gene \
-model, least squares (on the confounders with `adjust`), correlation, correlation against \
-matched background peaks, and the ABC contact share (score, z); each step's \
+effect), and `p2g_scarlink_run`, `p2g_snapatac_run`, `p2g_ols_run`, \
+`p2g_corr_run`, `p2g_corr_bg_run` and `p2g_abc_run` score every cis pair by \
+SCARlink's gene model, SnapATAC's logistic regression of the binarized peak on \
+expression, least squares (on the confounders with `adjust`), correlation, \
+correlation against matched background peaks, and the ABC contact share (score, z); each step's \
 flags from its `_flags` tool. `p2g_links` reads any of their links, the best \
 first. `link_run` runs peak-to-gene natto, then embed-peak-to-gene with its \
 causal links as the gate prior, under one out prefix (its flags from \
@@ -174,6 +175,15 @@ const P2G_SCARLINK_RUN: Runnable = scored_runnable!(
      RNA and ATAC counts; each pair's mean absolute Shapley value, the gene's held-out \
      Spearman fit"
 );
+const P2G_SNAPATAC_RUN: Runnable = scored_runnable!(
+    P2G_SNAPATAC,
+    "snapatac",
+    ScoredMethod::SnapAtac,
+    "Cis links by SnapATAC's model: chickpea peak-to-gene snapatac, a logistic regression of \
+     each cis peak, binarized (counts above the 99.9th percentile of every peak's nonzero counts set to 0), on each \
+     gene's expression over the cells of paired RNA and ATAC counts; its coefficient and \
+     Wald z (SnapATAC counts only a positive z as a link)"
+);
 const P2G_OLS_RUN: Runnable = scored_runnable!(
     P2G_OLS,
     "ols",
@@ -222,10 +232,11 @@ const LINK_RUN: Runnable = Runnable {
 };
 
 /// The steps an agent runs.
-const RUNNABLE: [&Runnable; 8] = [
+const RUNNABLE: [&Runnable; 9] = [
     &EMBED_RUN,
     &P2G_NATTO_RUN,
     &P2G_SCARLINK_RUN,
+    &P2G_SNAPATAC_RUN,
     &P2G_OLS_RUN,
     &P2G_CORR_RUN,
     &P2G_CORR_BG_RUN,
@@ -716,8 +727,9 @@ fn p2g_links(a: P2gLinksArgs) -> anyhow::Result<Value> {
     }
 }
 
-/// A scored peak-to-gene run's links, by `|z|` (negative links are as
-/// strong as positive ones) or by `score` as `method` ranks them.
+/// A scored peak-to-gene run's links, by the `|z|` each is called by
+/// (negative links are as strong as positive ones, but `snapatac`'s
+/// one-sided test calls none) or by `score` as `method` ranks them.
 fn scored_links(
     method: ScoredMethod,
     prefix: &str,
@@ -727,14 +739,14 @@ fn scored_links(
     let file = pair_scores::links_table(method, prefix);
     let file = shown_path(&tidy(Path::new(&file)));
     let l = pair_scores::read_links(&file)?;
-    let abs_z: Vec<f64>;
-    let rank = if method.ranks_by_z() {
-        abs_z = l.z.iter().map(|z| z.abs()).collect();
-        &abs_z
-    } else {
-        &l.score
-    };
-    let mut reply = links_reply(&file, &l.gene, rank, genes, top, |i| {
+    let called_by = method.links_called_by();
+    let rank: Vec<f64> = l
+        .score
+        .iter()
+        .zip(&l.z)
+        .map(|(&s, &z)| called_by.link_value(s, z).abs())
+        .collect();
+    let mut reply = links_reply(&file, &l.gene, &rank, genes, top, |i| {
         let mut row = json!({
             "gene": l.gene[i],
             "peak": l.peak[i],
@@ -866,6 +878,7 @@ mod tests {
     fn a_scored_runs_tools_and_table_are_its_methods() {
         let runs = [
             (&P2G_SCARLINK_RUN, ScoredMethod::Scarlink),
+            (&P2G_SNAPATAC_RUN, ScoredMethod::SnapAtac),
             (&P2G_OLS_RUN, ScoredMethod::Ols),
             (&P2G_CORR_RUN, ScoredMethod::Corr),
             (&P2G_CORR_BG_RUN, ScoredMethod::CorrBg),

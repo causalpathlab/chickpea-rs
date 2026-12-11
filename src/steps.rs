@@ -105,6 +105,12 @@ pub const P2G_SCARLINK: Step = scored_step!(
     PeakToGeneArgs,
     ScoredMethod::Scarlink
 );
+pub const P2G_SNAPATAC: Step = scored_step!(
+    "snapatac",
+    "SnapATAC's logistic regression of each cis peak, binarized, on expression",
+    PeakToGeneArgs,
+    ScoredMethod::SnapAtac
+);
 pub const P2G_OLS: Step = scored_step!(
     "ols",
     "Least squares of expression on each cis peak (--adjust: and the confounders)",
@@ -158,6 +164,7 @@ pub const STEPS: &[Step] = &[
     REGROUP,
     P2G_NATTO,
     P2G_SCARLINK,
+    P2G_SNAPATAC,
     P2G_OLS,
     P2G_CORR,
     P2G_CORR_BG,

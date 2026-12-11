@@ -5,7 +5,7 @@
 
 use crate::embed_peak_to_gene::link_tables;
 use crate::peak_to_gene::natto::causal_links;
-use crate::peak_to_gene::pair_scores::{self, links_table, method_of};
+use crate::peak_to_gene::pair_scores::{self, links_table, method_of, LinkCalledBy};
 use crate::peak_to_gene::{bonferroni_cutoff, ScoredMethod};
 use std::path::Path;
 
@@ -22,8 +22,8 @@ pub const Z_LEVEL: f64 = 0.05;
 pub enum Value {
     /// natto's posterior inclusion probability: drawn from [`PIP_FLOOR`].
     Pip,
-    /// A test's z (ols, corr, corr-bg): drawn from the gene's Bonferroni
-    /// cutoff.
+    /// A test's z (ols, corr, corr-bg, snapatac: its positive part alone):
+    /// drawn from the gene's Bonferroni cutoff.
     Z,
     /// A score ranked within the gene (abc, scarlink): drawn by the
     /// locus's cutoff alone.
@@ -146,16 +146,22 @@ fn natto(out: &str) -> anyhow::Result<Found> {
 
 fn scored(m: ScoredMethod, out: &str) -> anyhow::Result<Found> {
     let l = pair_scores::read_links(&links_table(m, out))?;
-    // ols's score is its coefficient, so its z gives the standard error;
-    // ols ranks by z, so the score moves into its effect.
-    let (value, values, effect) = if m == ScoredMethod::Ols {
-        let se = l.score.iter().zip(&l.z).map(|(b, z)| b / z).collect();
-        (Value::Z, l.z, Some((l.score, se)))
-    } else if m.ranks_by_z() {
-        (Value::Z, l.z, None)
-    } else {
-        (Value::Score, l.score, None)
+    let called_by = m.links_called_by();
+    let value = match called_by {
+        LinkCalledBy::Score => Value::Score,
+        LinkCalledBy::TwoSidedZ | LinkCalledBy::PositiveZ => Value::Z,
     };
+    let values = l
+        .score
+        .iter()
+        .zip(&l.z)
+        .map(|(&s, &z)| called_by.link_value(s, z))
+        .collect();
+    // a coefficient's z gives its standard error: the effect size
+    let effect = m.score_is_coefficient().then(|| {
+        let se = l.score.iter().zip(&l.z).map(|(b, z)| b / z).collect();
+        (l.score, se)
+    });
     Ok(Found {
         method: m.name(),
         value,

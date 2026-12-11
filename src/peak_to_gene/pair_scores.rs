@@ -13,7 +13,9 @@
 //! - `ols`: least squares of expression on the peak open or not, with an
 //!   intercept (and with `--adjust` the confounders `W`, as natto adjusts
 //!   for them), and its Wald `z`;
-//! - `scarlink`: SCARlink's gene model (`scarlink`).
+//! - `scarlink`: SCARlink's gene model (`scarlink`);
+//! - `snapatac`: SnapATAC's logistic regression of each peak, binarized, on
+//!   expression (`snapatac_logistic_regression`), and its Wald `z`.
 //!
 //! A run's [`MethodSetup`] makes each chromosome's [`Scorer`]: the method
 //! with what it reads for that chromosome's genes.
@@ -21,6 +23,7 @@
 mod poisson_regression;
 mod run;
 mod scarlink;
+mod snapatac_logistic_regression;
 
 pub(crate) use scarlink::pearson_dense;
 
@@ -35,6 +38,7 @@ pub use run::{
 };
 use rustc_hash::FxHashMap;
 use scarlink::{scarlink_gene, CellSplit};
+use snapatac_logistic_regression::{make_binary_outlier_cutoff, snapatac_gene_scores};
 use statrs::statistics::Statistics;
 
 /// A method that scores pairs.
@@ -45,12 +49,14 @@ pub enum ScoredMethod {
     CorrBg,
     Ols,
     Scarlink,
+    SnapAtac,
 }
 
 impl ScoredMethod {
     /// Every one, in the order `peak-to-gene` lists them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Scarlink,
+        Self::SnapAtac,
         Self::Ols,
         Self::Corr,
         Self::CorrBg,
@@ -72,6 +78,7 @@ impl ScoredMethod {
             Self::CorrBg => "corr-bg",
             Self::Ols => "ols",
             Self::Scarlink => "scarlink",
+            Self::SnapAtac => "snapatac",
         }
     }
 
@@ -85,11 +92,51 @@ impl ScoredMethod {
         }
     }
 
-    /// Whether its links rank by `z` (else by `score`: `abc` has no `z`,
-    /// and `scarlink`'s is its score standardized per gene).
+    /// What its links are called by: `abc`'s and `scarlink`'s by score
+    /// (`abc` has no `z`, and `scarlink`'s is its score standardized per
+    /// gene), the two-sided tests' by `z`, and `snapatac`'s one-sided test
+    /// by its positive `z` (SnapATAC sets p to 1 where z < 0).
     #[must_use]
-    pub fn ranks_by_z(self) -> bool {
-        matches!(self, Self::Corr | Self::CorrBg | Self::Ols)
+    pub fn links_called_by(self) -> LinkCalledBy {
+        match self {
+            Self::Abc | Self::Scarlink => LinkCalledBy::Score,
+            Self::Corr | Self::CorrBg | Self::Ols => LinkCalledBy::TwoSidedZ,
+            Self::SnapAtac => LinkCalledBy::PositiveZ,
+        }
+    }
+
+    /// Whether its `score` is a regression coefficient, `score / z` then
+    /// its standard error.
+    #[must_use]
+    pub fn score_is_coefficient(self) -> bool {
+        match self {
+            Self::Ols | Self::SnapAtac => true,
+            Self::Abc | Self::Corr | Self::CorrBg | Self::Scarlink => false,
+        }
+    }
+}
+
+/// What a scored method's links are called by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkCalledBy {
+    /// The pair's score, ranked within its gene.
+    Score,
+    /// The pair's `z`, either sign.
+    TwoSidedZ,
+    /// The pair's `z` where positive, else 0: a one-sided test.
+    PositiveZ,
+}
+
+impl LinkCalledBy {
+    /// The value a pair with `score` and `z` is called by.
+    #[must_use]
+    pub fn link_value(self, score: f64, z: f64) -> f64 {
+        match self {
+            Self::Score => score,
+            Self::TwoSidedZ => z,
+            Self::PositiveZ if z < 0.0 => 0.0,
+            Self::PositiveZ => z,
+        }
     }
 }
 
@@ -97,7 +144,8 @@ impl ScoredMethod {
 #[derive(Debug, Clone)]
 pub struct PairScores {
     /// Per pair: the method's score (`abc` share, `r`, OLS effect, mean
-    /// absolute Shapley value) and its `z` (NaN for `abc`).
+    /// absolute Shapley value, logistic coefficient) and its `z` (NaN for
+    /// `abc`).
     pub score: Vec<f64>,
     pub z: Vec<f64>,
     /// The gene's fit: `scarlink`'s test Spearman correlation, else NaN.
@@ -124,6 +172,8 @@ pub struct MethodSetup {
     sites: Vec<Option<Site>>,
     /// For `scarlink`.
     split: Option<CellSplit>,
+    /// For `snapatac`: `makeBinary`'s cutoff over every peak's counts.
+    make_binary_cutoff: Option<f64>,
     /// Background peaks per peak, for `corr-bg`.
     k: usize,
     /// `corr-bg`'s pool for the genome, read once: each chromosome's pool
@@ -181,10 +231,18 @@ impl MethodSetup {
                 .collect();
         }
         let split = (method == ScoredMethod::Scarlink).then(|| CellSplit::new(counts.len(), seed));
+        // `makeBinary` takes it over the whole peak matrix
+        let make_binary_cutoff = (method == ScoredMethod::SnapAtac)
+            .then(|| {
+                let rows: Vec<usize> = peak_rows.iter().flatten().copied().collect();
+                make_binary_outlier_cutoff(counts, &rows)
+            })
+            .transpose()?;
         Ok(Self {
             method,
             sites,
             split,
+            make_binary_cutoff,
             k,
             pool,
         })
@@ -224,6 +282,9 @@ impl MethodSetup {
                 split: self.split.as_ref().expect("made for scarlink"),
                 atac_depth: counts.atac_depths(),
             },
+            ScoredMethod::SnapAtac => {
+                Scorer::SnapAtac(self.make_binary_cutoff.expect("made for snapatac"))
+            }
         })
     }
 
@@ -289,6 +350,8 @@ pub enum Scorer<'a> {
         /// Each cell's ATAC counts.
         atac_depth: &'a [f64],
     },
+    /// `makeBinary`'s cutoff: counts above it are set to 0.
+    SnapAtac(f64),
 }
 
 /// One gene's data: for abc its ABC shares alone (`y_log` and `peaks`
@@ -364,6 +427,10 @@ impl Scorer<'_> {
                     Some(f) => (f.score, f.z, f.test_spearman),
                     None => (nan(), nan(), f64::NAN),
                 }
+            }
+            Scorer::SnapAtac(cutoff) => {
+                let (beta, z) = snapatac_gene_scores(data.y_log, data.peaks, *cutoff);
+                (beta, z, f64::NAN)
             }
         };
         PairScores { score, z, fit }

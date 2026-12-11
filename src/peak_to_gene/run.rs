@@ -72,6 +72,16 @@ pub enum PeakToGeneMethod {
         the gene's fit, its held-out Spearman. Writes {out}.scarlink_links.parquet."
     )]
     Scarlink(Box<PeakToGeneArgs>),
+    /// SnapATAC's logistic regression of each binarized peak on expression
+    #[command(
+        long_about = "SnapATAC's peak-gene model (Fang et al., Nat Commun 2021; predictGenePeakPair):\n\
+        each cis peak binarized as makeBinary does (counts above the 99.9th percentile of every peak's nonzero counts set to 0, the rest to 1),\n\
+        then a logistic regression of it on the gene's expression (log1p per 10^4) over the cells.\n\
+        Each pair's score is the coefficient of expression and z its Wald z;\n\
+        SnapATAC counts only a positive z as a link.\n\
+        Writes {out}.snapatac_links.parquet."
+    )]
+    Snapatac(Box<PeakToGeneArgs>),
     /// Least squares of expression on each peak (--adjust: and the confounders)
     #[command(
         long_about = "Least squares of each gene's expression on each cis peak open or not, with an intercept;\n\
@@ -107,6 +117,7 @@ pub fn run_peak_to_gene(method: &PeakToGeneMethod) -> anyhow::Result<()> {
     match method {
         PeakToGeneMethod::Natto(a) => run_natto(a),
         PeakToGeneMethod::Scarlink(a) => run_scored(M::Scarlink, &**a),
+        PeakToGeneMethod::Snapatac(a) => run_scored(M::SnapAtac, &**a),
         PeakToGeneMethod::Ols(a) => run_scored(M::Ols, &**a),
         PeakToGeneMethod::Corr(a) => run_scored(M::Corr, &**a),
         PeakToGeneMethod::CorrBg(a) => run_scored(M::CorrBg, &**a),

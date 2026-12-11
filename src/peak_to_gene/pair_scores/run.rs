@@ -1,4 +1,4 @@
-//! `peak-to-gene {scarlink, ols, corr, corr-bg, abc}`: each scores every
+//! `peak-to-gene {scarlink, snapatac, ols, corr, corr-bg, abc}`: each scores every
 //! cis pair whose peak is open in some cell ([`super`]), in
 //! blocks of consecutive genes, into `{out}.{stem}_links.parquet` (`gene`,
 //! `peak`, their indices, `distance`, `score`, `z`, and for `scarlink` the
@@ -55,8 +55,8 @@ pub struct CorrBgArgs {
     pub background_peaks: usize,
 }
 
-/// A scored method's arguments: [`PeakToGeneArgs`] alone (scarlink, corr,
-/// abc), [`OlsArgs`] or [`CorrBgArgs`].
+/// A scored method's arguments: [`PeakToGeneArgs`] alone (scarlink,
+/// snapatac, corr, abc), [`OlsArgs`] or [`CorrBgArgs`].
 pub trait ScoredMethodArgs: serde::Serialize {
     fn common(&self) -> &PeakToGeneArgs;
 
