@@ -2,19 +2,31 @@
 //! 2024) over a gene's cis peaks in place of its 500 bp tiles, on the same
 //! cells as the causal fine-mapping.
 //!
-//! As SCARlink does it: a quarter of the cells is held out for testing; on
-//! the rest, a Poisson regression of the gene's counts per 10^4 on its
-//! peaks' accessibility (each cell's counts over its ATAC depth, then each
-//! peak scaled by its largest value in the training cells), with
-//! non-negative coefficients under an L2 penalty `alpha` chosen from
-//! SCARlink's grid by the mean Spearman correlation on 5 folds of the
-//! training cells, then refit on all of them. The gene's fit is the
-//! Spearman correlation on the test cells (SCARlink keeps genes above 0.1).
-//! A peak's score is its mean absolute Shapley value over the training
-//! cells, on the log rate: `|w_j (x_ij - mean_j)|`, exact for a model
-//! linear in the log rate; its `z` is standardized over the gene's peaks.
-//! SCARlink's cell-type Shapley values and its Wilcoxon test of each tile
-//! need cell types; this is the marginal score. No confounder enters.
+//! As SCARlink does it (`run_model_cross_validation` in its `model.py`):
+//!
+//! - a quarter of the cells is held out for testing, and a gene zero in
+//!   more than 90% of the training cells is skipped;
+//! - on the training cells, a Poisson regression of the gene's counts per
+//!   10^4 on its peaks' accessibility (each cell's counts over its ATAC
+//!   depth, then each peak scaled by its largest value in the training
+//!   cells), with non-negative coefficients under an L2 penalty `alpha`;
+//! - for each `alpha` of SCARlink's grid, a model on each of 5 folds;
+//!   `alpha` is the smallest with the best mean Spearman correlation on
+//!   the folds left out (an `alpha` with a fold of no correlation is
+//!   passed over, and a gene with no `alpha` above -1 is skipped);
+//! - the gene's model is its 5 folds' models at that `alpha`, averaged
+//!   (coefficients and intercept), not refit.
+//!
+//! The gene's fit is that model's Spearman correlation on the test cells
+//! (SCARlink keeps genes above 0.1). A peak's score is its mean absolute
+//! Shapley value over the training cells, on the log rate:
+//! `|w_j (x_ij - mean_j)|`, exact for a model linear in the log rate; its
+//! `z` is standardized over the gene's peaks. SCARlink's Shapley values
+//! are signed means within each cell type, with a Wilcoxon test of each
+//! tile; without cell types a signed mean over all cells is 0 by
+//! construction, so this is the marginal score of absolute values. SCARlink
+//! fits by Adam for 20 epochs; here FISTA runs to convergence. No
+//! confounder enters.
 
 use super::accelerated_proximal_gradient::FistaParams;
 use super::poisson_regression::{fit_poisson_regression, PoissonFit};
@@ -25,12 +37,16 @@ use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use statrs::statistics::Statistics;
 
-/// SCARlink's grid of penalties, largest first (for warm starts).
+/// SCARlink's grid of penalties, largest first (for warm starts; SCARlink
+/// scans it smallest first).
 pub const ALPHAS: [f64; 11] = [20.0, 10.0, 5.0, 1.0, 0.1, 0.01, 1e-3, 1e-4, 1e-5, 1e-6, 0.0];
 /// The share of cells held out for testing.
 pub const TEST_FRACTION: f64 = 0.25;
 /// Folds of the training cells `alpha` is chosen on.
 pub const NUM_FOLDS: usize = 5;
+/// SCARlink's `max_zero_fraction`: a gene zero in more of its training
+/// cells is skipped.
+pub const MAX_ZERO_FRACTION: f64 = 0.9;
 
 /// The cells' test split and the training cells' folds, shared by every
 /// gene of a run.
@@ -74,61 +90,88 @@ pub struct ScarlinkFit {
 }
 
 /// Fit `y` (counts per 10^4, per cell) on `x` (the peaks' accessibility,
-/// per cell over its ATAC depth); `None` when the training cells have no
-/// expression.
+/// per cell over its ATAC depth); `None` where SCARlink skips the gene: zero
+/// in more than [`MAX_ZERO_FRACTION`] of the training cells, or with no
+/// `alpha` whose folds all correlate.
 #[must_use]
 pub fn scarlink_gene(y: &[f64], x: &SparseColumns, split: &CellSplit) -> Option<ScarlinkFit> {
-    let params = FistaParams::default();
     let x = max_abs_scaled(x, &split.train);
     let (x_train, x_test) = (x.select_rows(&split.train), x.select_rows(&split.test));
     let (y_train, y_test) = (gather(y, &split.train), gather(y, &split.test));
-    let null = PoissonFit::null(&y_train, x.ncols())?;
+    let zeros = y_train.iter().filter(|&&v| v == 0.0).count();
+    if y_train.is_empty() || zeros as f64 / y_train.len() as f64 > MAX_ZERO_FRACTION {
+        return None;
+    }
 
-    // mean validation Spearman of each alpha, its folds warm-started
-    // along the grid
-    let mut score = vec![0.0; ALPHAS.len()];
-    let mut counted = vec![0usize; ALPHAS.len()];
-    for (fit_on, val) in split.folds.train.iter().zip(&split.folds.test) {
-        let (x_fit, x_val) = (x_train.select_rows(fit_on), x_train.select_rows(val));
-        let y_fit = gather(&y_train, fit_on);
-        let val_ranks = ranks(&gather(&y_train, val));
-        let Some(mut fit) = PoissonFit::null(&y_fit, x.ncols()) else {
-            continue;
-        };
-        for (a, &alpha) in ALPHAS.iter().enumerate() {
-            fit = fit_poisson_regression(&x_fit, &y_fit, alpha, &fit, &params);
-            // the rate is monotone in the linear predictor: same ranks
-            let pred = x_val.linear(fit.intercept, &fit.coef);
-            let r = pearson_dense(&ranks(&pred), &val_ranks);
-            if r.is_finite() {
-                score[a] += r;
-                counted[a] += 1;
-            }
-        }
-    }
-    // the best mean, ties to the larger penalty; with no finite score, the
-    // smallest penalty
-    let mut best = ALPHAS.len() - 1;
-    let mut best_score = f64::NEG_INFINITY;
-    for a in 0..ALPHAS.len() {
-        if counted[a] > 0 && score[a] / counted[a] as f64 > best_score {
-            best_score = score[a] / counted[a] as f64;
-            best = a;
-        }
-    }
-    // refit on every training cell along the grid down to it
-    let mut fit = null;
-    for &a in &ALPHAS[..=best] {
-        fit = fit_poisson_regression(&x_train, &y_train, a, &fit, &params);
-    }
-    let test_spearman = spearman(&x_test.linear(fit.intercept, &fit.coef), &y_test);
-    let score = mean_abs_shapley(&x_train, &fit.coef);
+    let grid = fold_models_along_grid(&x_train, &y_train, &split.folds)?;
+    let best = scarlink_alpha_choice(&grid.spearmans)?;
+    // the folds' models at it, averaged
+    let folds = grid.spearmans[best].len() as f64;
+    let (summed_intercept, summed_coef) = &grid.summed[best];
+    let intercept = summed_intercept / folds;
+    let coef: Vec<f64> = summed_coef.iter().map(|s| s / folds).collect();
+    let test_spearman = spearman(&x_test.linear(intercept, &coef), &y_test);
+    let score = mean_abs_shapley(&x_train, &coef);
     let z = standardized(&score);
     Some(ScarlinkFit {
         score,
         z,
         test_spearman,
     })
+}
+
+/// Per penalty of [`ALPHAS`]: each fold's validation Spearman correlation,
+/// and the folds' models summed (intercept, coefficients).
+struct GridFolds {
+    spearmans: Vec<Vec<f64>>,
+    summed: Vec<(f64, Vec<f64>)>,
+}
+
+/// A model on each of `folds` of the training cells at every penalty,
+/// each fold warm-started along the grid; `None` when a fold has no
+/// expression (no correlation at any penalty).
+fn fold_models_along_grid(
+    x_train: &SparseColumns,
+    y_train: &[f64],
+    folds: &Folds,
+) -> Option<GridFolds> {
+    let params = FistaParams::default();
+    let p = x_train.ncols();
+    let mut grid = GridFolds {
+        spearmans: vec![Vec::new(); ALPHAS.len()],
+        summed: vec![(0.0, vec![0.0; p]); ALPHAS.len()],
+    };
+    for (fit_on, val) in folds.train.iter().zip(&folds.test) {
+        let (x_fit, x_val) = (x_train.select_rows(fit_on), x_train.select_rows(val));
+        let y_fit = gather(y_train, fit_on);
+        let val_ranks = ranks(&gather(y_train, val));
+        let mut fit = PoissonFit::null(&y_fit, p)?;
+        for (a, &alpha) in ALPHAS.iter().enumerate() {
+            fit = fit_poisson_regression(&x_fit, &y_fit, alpha, &fit, &params);
+            // the rate is monotone in the linear predictor: same ranks
+            let pred = x_val.linear(fit.intercept, &fit.coef);
+            grid.spearmans[a].push(pearson_dense(&ranks(&pred), &val_ranks));
+            let (intercept, coef) = &mut grid.summed[a];
+            *intercept += fit.intercept;
+            coef.iter_mut().zip(&fit.coef).for_each(|(s, w)| *s += w);
+        }
+    }
+    Some(grid)
+}
+
+/// SCARlink's penalty (`run_model_cross_validation`): scanning [`ALPHAS`]
+/// smallest first, the first with a strictly better mean of its folds'
+/// `spearmans` than any before, starting from -1; a penalty with a fold of
+/// no correlation (NaN) is passed over. `None` when none beats -1.
+fn scarlink_alpha_choice(spearmans: &[Vec<f64>]) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    for a in (0..spearmans.len()).rev() {
+        let mean = spearmans[a].iter().sum::<f64>() / spearmans[a].len() as f64;
+        if mean.is_finite() && mean > best.map_or(-1.0, |(_, m)| m) {
+            best = Some((a, mean));
+        }
+    }
+    best.map(|(a, _)| a)
 }
 
 /// `v` at `rows`.
@@ -268,6 +311,91 @@ mod tests {
         let top = (0..4).max_by(|&a, &b| fit.score[a].total_cmp(&fit.score[b]));
         assert_eq!(top, Some(0), "{:?}", fit.score);
         assert!(fit.z[0] > 1.0, "{:?}", fit.z);
+    }
+
+    /// SCARlink's choice: smallest penalty first, strictly better only, a
+    /// fold of no correlation passes a penalty over, nothing above -1 is
+    /// no choice. Penalties are indexed largest first.
+    #[test]
+    fn the_penalty_is_scarlink_s_choice() {
+        let nan = f64::NAN;
+        // ties go to the smaller penalty (the larger index)
+        assert_eq!(
+            scarlink_alpha_choice(&[vec![0.5, 0.5], vec![0.5, 0.5]]),
+            Some(1)
+        );
+        assert_eq!(
+            scarlink_alpha_choice(&[vec![0.6, 0.6], vec![0.5, 0.5]]),
+            Some(0)
+        );
+        assert_eq!(
+            scarlink_alpha_choice(&[vec![0.6, 0.6], vec![0.9, nan]]),
+            Some(0)
+        );
+        assert_eq!(
+            scarlink_alpha_choice(&[vec![-1.0, -1.0], vec![nan, 0.2]]),
+            None
+        );
+    }
+
+    /// The gene's model is its folds' models at the chosen penalty,
+    /// averaged, as SCARlink keeps it: the test correlation and scores are
+    /// that model's.
+    #[test]
+    fn the_model_is_the_folds_averaged() {
+        let n = 600;
+        let mut r = rng(8);
+        let cols: Vec<(Vec<u32>, Vec<f64>)> =
+            (0..3).map(|_| sparse_column(&mut r, n, 0.5)).collect();
+        let x = SparseColumns { n, cols };
+        let eta = x.linear(0.5, &[1.0, 0.3, 0.0]);
+        let y: Vec<f64> = eta
+            .iter()
+            .map(|&e| (e.exp() * (0.5 + r.random::<f64>())).round())
+            .collect();
+        let split = CellSplit::new(n, 2);
+        let fit = scarlink_gene(&y, &x, &split).unwrap();
+        let xs = max_abs_scaled(&x, &split.train);
+        let x_train = xs.select_rows(&split.train);
+        let grid =
+            fold_models_along_grid(&x_train, &gather(&y, &split.train), &split.folds).unwrap();
+        let best = scarlink_alpha_choice(&grid.spearmans).unwrap();
+        let k = NUM_FOLDS as f64;
+        let intercept = grid.summed[best].0 / k;
+        let coef: Vec<f64> = grid.summed[best].1.iter().map(|w| w / k).collect();
+        let test = spearman(
+            &xs.select_rows(&split.test).linear(intercept, &coef),
+            &gather(&y, &split.test),
+        );
+        assert!((fit.test_spearman - test).abs() < 1e-12);
+        assert_eq!(fit.score, mean_abs_shapley(&x_train, &coef));
+    }
+
+    /// SCARlink skips a gene zero in more than 90% of its training cells.
+    #[test]
+    fn a_gene_zero_in_most_training_cells_is_skipped() {
+        let n = 400;
+        let mut r = rng(3);
+        let x = SparseColumns {
+            n,
+            cols: vec![sparse_column(&mut r, n, 0.5)],
+        };
+        let split = CellSplit::new(n, 1);
+        let open: Vec<usize> = x.cols[0].0.iter().map(|&i| i as usize).collect();
+        // expressed where the peak is open, in 8% of the training cells,
+        // then in more than 10%
+        let train: rustc_hash::FxHashSet<usize> = split.train.iter().copied().collect();
+        let expressed = |share: f64| -> Vec<f64> {
+            let on = (split.train.len() as f64 * share) as usize;
+            let mut y = vec![0.0; n];
+            open.iter()
+                .filter(|i| train.contains(i))
+                .take(on)
+                .for_each(|&i| y[i] = 3.0);
+            y
+        };
+        assert!(scarlink_gene(&expressed(0.08), &x, &split).is_none());
+        assert!(scarlink_gene(&expressed(0.3), &x, &split).is_some());
     }
 
     #[test]

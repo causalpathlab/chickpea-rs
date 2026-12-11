@@ -107,15 +107,19 @@ pub enum PeakToGeneMethod {
     Corr(Box<PeakToGeneArgs>),
     /// Correlation against matched background peaks, as Signac's LinkPeaks
     #[command(
-        long_about = "Each pair's correlation set against background peaks on other chromosomes matched on the cells they are open in and their width,\n\
-        as Signac's LinkPeaks (which also matches GC content): z = (r - mean) / sd.\n\
+        long_about = "Each pair's correlation set against background peaks on other chromosomes, as Signac's LinkPeaks:\n\
+        z = (r - mean) / sd over --background-peaks (200) peaks drawn for the pair, weighted as Signac matches them on total count and width\n\
+        (Signac also matches GC content; there is no sequence here).\n\
+        Only peaks and genes nonzero in more than --min-cells cells are tested,\n\
+        and a gene only with at least two such peaks.\n\
         Writes {out}.corr_bg_links.parquet."
     )]
     CorrBg(Box<CorrBgArgs>),
     /// The ABC contact share of each pair: distance alone, no data
     #[command(
         long_about = "Each pair's ABC contact share among its gene's cis candidates:\n\
-        distance alone, no counts beyond telling which peaks are open (a peak open in no cell is not scored, so a gene's shares may sum below 1).\n\
+        the ABC model's power law (max(d, 5 kb) + 1)^-1.024, flat below 5 kb.\n\
+        Distance alone, no counts beyond telling which peaks are open (a peak open in no cell is not scored, so a gene's shares may sum below 1).\n\
         Writes {out}.abc_links.parquet."
     )]
     Abc(Box<PeakToGeneArgs>),
@@ -402,11 +406,7 @@ pub(super) fn with_prepared<T>(
     let pairs = build_cis_pairs(
         &positions,
         &coords,
-        &AbcKernel {
-            window: args.cis.cis_window,
-            max_per_gene: args.cis.max_cis,
-            ..AbcKernel::default()
-        },
+        &AbcKernel::abc_model(args.cis.cis_window, args.cis.max_cis),
     );
     let mut by_chr: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (g, pos) in positions.iter().enumerate() {

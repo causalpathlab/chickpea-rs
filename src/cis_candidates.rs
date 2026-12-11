@@ -2,9 +2,10 @@
 //!
 //! Every gene with a position gets the peaks whose midpoint lies within
 //! `window` bp of its TSS, capped at the `max_per_gene` nearest. Each pair
-//! carries the ABC contact `(d + pseudocount)^-γ`, normalised over the gene's
-//! candidates, so a gene's weights are its shares of regulatory input. A peak
-//! near several genes is a candidate for each.
+//! carries a power-law contact in the distance `d` ([`AbcKernel::contact`]),
+//! normalised over the gene's candidates, so a gene's weights are its
+//! shares of regulatory input. A peak near several genes is a candidate for
+//! each.
 //!
 //! Peaks are sorted by midpoint per chromosome and each gene's window is found
 //! by binary search: `O(P log P + G log P + pairs)`, never a scan over every
@@ -21,11 +22,19 @@ pub struct AbcKernel {
     pub window: i64,
     /// Keep at most this many candidates per gene, nearest first.
     pub max_per_gene: usize,
-    /// Power-law exponent `γ` of the contact `(d + pseudocount)^-γ`.
+    /// Power-law exponent `γ` of the contact `(max(d, min_distance) + c)^-γ`.
     pub gamma: f32,
-    /// Distance pseudocount (bp) so a peak at the TSS has finite contact.
+    /// Distance pseudocount `c` (bp) so a peak at the TSS has finite contact.
     pub pseudocount: f32,
+    /// Distances below this count as it (bp): the contact is flat there.
+    pub min_distance: f32,
 }
+
+/// The ABC model's `hic_gamma`.
+pub const ABC_GAMMA: f32 = 1.024;
+
+/// The ABC model's floor on the distance: its power law is flat below 5 kb.
+pub const ABC_MIN_DISTANCE: f32 = 5_000.0;
 
 impl Default for AbcKernel {
     fn default() -> Self {
@@ -34,15 +43,30 @@ impl Default for AbcKernel {
             max_per_gene: 200,
             gamma: 1.0,
             pseudocount: 5_000.0,
+            min_distance: 0.0,
         }
     }
 }
 
 impl AbcKernel {
+    /// The ABC model's contact (`get_powerlaw_at_distance` in its
+    /// `hic.py`): `(max(d, 5 kb) + 1)^-1.024`; its `exp(scale)` cancels in a
+    /// gene's shares. In `window`, with at most `max_per_gene` candidates.
+    #[must_use]
+    pub fn abc_model(window: i64, max_per_gene: usize) -> Self {
+        Self {
+            window,
+            max_per_gene,
+            gamma: ABC_GAMMA,
+            pseudocount: 1.0,
+            min_distance: ABC_MIN_DISTANCE,
+        }
+    }
+
     /// Unnormalised contact at distance `d` (bp).
     #[must_use]
     pub fn contact(&self, d: i64) -> f32 {
-        (d.abs() as f32 + self.pseudocount).powf(-self.gamma)
+        ((d.abs() as f32).max(self.min_distance) + self.pseudocount).powf(-self.gamma)
     }
 }
 
