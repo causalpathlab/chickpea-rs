@@ -103,9 +103,18 @@ pub enum Summary {
     Best,
     /// Its links at or above a cutoff.
     Count(f32),
+    /// The effect size of its lead link (a method's highest PIP or |z|),
+    /// a call where that value reaches the cutoff and the gene's floor.
+    Effect(f32),
 }
 
 impl Summary {
+    /// Whether it is [`Summary::Effect`].
+    #[must_use]
+    pub fn is_effect(self) -> bool {
+        matches!(self, Summary::Effect(_))
+    }
+
     /// In a few words, led by the word MCP's `summary` takes: `best`,
     /// `count ≥ 0.1`.
     #[must_use]
@@ -113,6 +122,7 @@ impl Summary {
         match self {
             Summary::Best => "best".into(),
             Summary::Count(c) => format!("count ≥ {c}"),
+            Summary::Effect(c) => format!("effect, calls ≥ {c}"),
         }
     }
 }
@@ -187,6 +197,14 @@ pub struct Genome {
     /// The measure's name, as [`Run::measure_name`] gives it.
     pub measure_name: String,
     pub summary: Summary,
+    /// What a method's links hold (a PIP, a z), as a call is made on it;
+    /// none for the embedding's measures.
+    pub value: Option<methods::Value>,
+    /// With [`Summary::Effect`]: each called gene's standard error, by its
+    /// index in [`Run::genes`]; the genes not in it are not calls.
+    pub calls: FxHashMap<usize, f32>,
+    /// How many standard errors each side a call's bars reach.
+    pub bar_se: f32,
 }
 
 impl Genome {
@@ -221,13 +239,47 @@ impl Genome {
             .filter(move |p| view.sees(p.1 as f32 / len))
     }
 
-    /// Of `in_sight` (as [`Genome::in_view`] gives them), those with a
-    /// value above 0, best first.
+    /// Whether gene `g`, at `v`, is worth naming: by [`Summary::Effect`] a
+    /// call, else a value above 0.
     #[must_use]
-    pub fn best_first<'a>(in_sight: &[&'a (usize, u64, f32)]) -> Vec<&'a (usize, u64, f32)> {
-        let mut best: Vec<_> = in_sight.iter().copied().filter(|p| p.2 > 0.0).collect();
-        best.sort_by(|a, b| b.2.total_cmp(&a.2));
+    pub fn named(&self, g: usize, v: f32) -> bool {
+        if self.summary.is_effect() {
+            self.calls.contains_key(&g)
+        } else {
+            v > 0.0
+        }
+    }
+
+    /// Gene `g`'s bars at `v`, if it is a call: their low and high ends.
+    #[must_use]
+    pub fn bar(&self, g: usize, v: f32) -> Option<(f32, f32)> {
+        let half = self.bar_se * self.calls.get(&g)?;
+        Some((v - half, v + half))
+    }
+
+    /// Of `in_sight` (as [`Genome::in_view`] gives them), those worth
+    /// naming ([`Genome::named`]), the best first: the largest effect
+    /// either way, else the highest.
+    #[must_use]
+    pub fn best_first<'a>(&self, in_sight: &[&'a (usize, u64, f32)]) -> Vec<&'a (usize, u64, f32)> {
+        let mut best: Vec<_> = in_sight
+            .iter()
+            .copied()
+            .filter(|p| self.named(p.0, p.2))
+            .collect();
+        let key = |v: f32| if self.summary.is_effect() { v.abs() } else { v };
+        best.sort_by(|a, b| key(b.2).total_cmp(&key(a.2)));
         best
+    }
+
+    /// The span of values in sight to draw: every value, each call's bars,
+    /// and 0.
+    #[must_use]
+    pub fn value_range(&self, in_sight: &[&(usize, u64, f32)]) -> (f32, f32) {
+        in_sight.iter().fold((0f32, 0f32), |(lo, hi), &&(g, _, v)| {
+            let (a, b) = self.bar(g, v).unwrap_or((v, v));
+            (lo.min(a), hi.max(b))
+        })
     }
 
     /// The place `t` (a fraction of the genome) is: its chromosome's name
@@ -282,6 +334,19 @@ pub fn chrom_order(chr: &str) -> (u32, String) {
 /// The least value a link counts at, for [`Summary::Count`], by default.
 pub const COUNT_CUTOFF: f32 = 0.1;
 
+/// The call cutoffs the screen steps through.
+pub const CALL_STEPS: [f32; 4] = [0.1, 0.5, 0.8, 0.95];
+
+/// How many standard errors each side a call's bars reach, by default.
+pub const BAR_SE: f32 = 1.0;
+
+/// The bars' other width the screen and `--bar-se` offer: a 95% interval.
+pub const BAR_SE_95: f32 = 1.96;
+
+/// The least PIP a lead link is a call at, for [`Summary::Effect`], by
+/// default (a z needs its gene's Bonferroni cutoff as well).
+pub const CALL_CUTOFF: f32 = 0.5;
+
 /// A finished run.
 pub struct Run {
     /// The runs opened, as given: the first, then those `--with` added.
@@ -335,10 +400,20 @@ pub struct Run {
     rates: Option<Rates>,
     /// Each gene's summary, for the measure and summary last asked.
     summaries: Mutex<Option<Held>>,
+    /// The genes' names as legume matches them across files, built at the
+    /// first name not found as it is.
+    gene_index: std::sync::OnceLock<genomic_data::name_matching::GeneIndex>,
 }
 
 /// Every gene's summary, and the measure and summary it is by.
-type Held = (Measure, Summary, Arc<Vec<f32>>);
+type Held = (Measure, Summary, Arc<Summaries>);
+
+/// Every gene's summary, and by [`Summary::Effect`] each call's standard
+/// error (none for the genes that are not calls).
+struct Summaries {
+    value: Vec<f32>,
+    call_se: Vec<Option<f32>>,
+}
 
 /// One chromosome's placed peaks (by start) and genes (by TSS).
 #[derive(Default)]
@@ -380,7 +455,8 @@ pub struct Row {
     /// Its own scale (a method's row: 1 for a PIP, else its strongest);
     /// none: the embedding rows' shared one.
     pub scale: Option<f32>,
-    /// Each link's value in this row, in [`Locus::links`] order.
+    /// Each link's value in this row, in [`Locus::links`] order: natto's
+    /// PIP with its θ's sign.
     pub value: Vec<f32>,
     /// Each peak in the window's accessibility in this row, in
     /// [`Locus::peaks`] order.
@@ -540,5 +616,34 @@ mod tests {
             c,
             ["chr1", "chr2", "chr10", "chrX", "chrY", "chrM", "chrUn_gl1"]
         );
+    }
+    /// Three genes on one chromosome, gene 1 a call by effect.
+    fn effects(bar_se: f32) -> Genome {
+        Genome {
+            chroms: vec![("1".into(), 0, 1_000)],
+            points: vec![(0, 100, 0.9), (1, 500, -0.4), (2, 900, 0.05)],
+            measure: Measure::Score,
+            measure_name: "natto".into(),
+            summary: Summary::Effect(CALL_CUTOFF),
+            value: Some(methods::Value::Pip),
+            calls: std::iter::once((1, 0.1)).collect(),
+            bar_se,
+        }
+    }
+
+    #[test]
+    fn only_calls_are_named_and_their_bars_set_the_range() {
+        let g = effects(1.0);
+        let all: Vec<&(usize, u64, f32)> = g.points.iter().collect();
+        // Gene 0 has the largest effect, but it is not a call.
+        let named: Vec<usize> = g.best_first(&all).iter().map(|p| p.0).collect();
+        assert_eq!(named, [1]);
+        let (lo, hi) = g.value_range(&all);
+        assert!(
+            (lo + 0.5).abs() < 1e-6 && (hi - 0.9).abs() < 1e-6,
+            "{lo} {hi}"
+        );
+        let (lo, _) = effects(BAR_SE_95).value_range(&all);
+        assert!((lo + 0.4 + 0.196).abs() < 1e-6, "1.96 se below: {lo}");
     }
 }

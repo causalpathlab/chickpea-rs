@@ -65,7 +65,16 @@ impl Viewer {
                 a.measure.as_deref(),
                 a.summary.as_deref(),
                 a.count_cutoff,
+                a.call_cutoff,
             )?;
+            anyhow::ensure!(
+                state.settings.summary.is_effect()
+                    || (a.bar_se.is_none() && a.call_cutoff.is_none()),
+                "bar_se and call_cutoff go with summary effect"
+            );
+            if let Some(k) = a.bar_se {
+                state.set_bar_se(k)?;
+            }
             if let Some(c) = &a.chr {
                 state.show_chr(c)?;
             }
@@ -85,7 +94,7 @@ impl Viewer {
         let ranked = run.ranked(state.settings.measure, state.settings.summary);
         let genes: Vec<Value> = ranked
             .iter()
-            .filter(|&&(g, v)| in_sight.contains(&g) && v > 0.0)
+            .filter(|&&(g, v)| in_sight.contains(&g) && genome.named(g, v))
             .take(a.n.unwrap_or(DEFAULT_N))
             .map(|&(g, v)| {
                 let mut row = json!({
@@ -93,6 +102,9 @@ impl Viewer {
                     "value": finite(v),
                     "candidates": run.n_candidates(g),
                 });
+                if let Some(&se) = genome.calls.get(&g) {
+                    row["se"] = finite(se);
+                }
                 if let Some(t) = &run.tss[g] {
                     row["chr"] = t.chr.to_string().into();
                     row["tss"] = t.tss.into();
@@ -112,17 +124,19 @@ impl Viewer {
         let figure = match a.format.as_deref() {
             Some("text") => {
                 let cols = a.width.unwrap_or(120).clamp(40, 400) as u16;
+                let rows = a.height.unwrap_or(24).clamp(8, 200) as u16;
                 Content::Text(super::text::genome_to_string(
                     &genome,
                     &run.genes,
                     &state.settings.genome_view,
                     cols,
-                    24,
+                    rows,
                 ))
             }
             None | Some("png") => {
                 let w = a.width.unwrap_or(1200).clamp(200, MAX_WIDTH);
-                Content::Png(state.png(&super::Figure::Genome(genome), w)?)
+                let h = a.height.map(|h| h.clamp(100, MAX_WIDTH));
+                Content::Png(state.png(&super::Figure::Genome(genome), w, h)?)
             }
             Some(other) => anyhow::bail!("format {other:?}: png or text"),
         };
@@ -132,7 +146,7 @@ impl Viewer {
     fn locus(&mut self, a: LocusArgs) -> anyhow::Result<Vec<Content>> {
         let state = self.state()?;
         all_or_nothing(state, |state| {
-            set(state, a.measure.as_deref(), None, None)?;
+            set(state, a.measure.as_deref(), None, None, None)?;
             if let Some(g) = &a.gene {
                 state.set_gene(g)?;
             }
@@ -224,7 +238,8 @@ impl Viewer {
                     "format: png or text"
                 );
                 let w = a.width.unwrap_or(1200).clamp(200, MAX_WIDTH);
-                let png = state.png(&super::Figure::Locus(locus), w)?;
+                let h = a.height.map(|h| h.clamp(100, MAX_WIDTH));
+                let png = state.png(&super::Figure::Locus(locus), w, h)?;
                 reply["next"] =
                     "view_export {pdf} writes this figure into the records; view_locus changes it"
                         .into();
@@ -249,6 +264,11 @@ impl Viewer {
             Some("genome") => true,
             Some(other) => anyhow::bail!("what {other:?}: locus or genome"),
         };
+        let by_chr = a.by_chr == Some(true);
+        anyhow::ensure!(
+            !by_chr || genome,
+            "by_chr draws the genome-wide view: what genome"
+        );
         let mut argv: Vec<String> = vec!["view".into(), state.run.sources[0].clone()];
         for more in &state.run.sources[1..] {
             argv.extend(["--with".into(), more.clone()]);
@@ -262,16 +282,28 @@ impl Viewer {
         }
         if genome {
             argv.push("--genome".into());
-            if let Summary::Count(c) = state.settings.summary {
-                argv.extend([
+            match state.settings.summary {
+                Summary::Best => {}
+                Summary::Count(c) => argv.extend([
                     "--summary".into(),
                     "count".into(),
                     "--count-cutoff".into(),
                     c.to_string(),
-                ]);
+                ]),
+                Summary::Effect(c) => argv.extend([
+                    "--summary".into(),
+                    "effect".into(),
+                    "--call-cutoff".into(),
+                    c.to_string(),
+                    "--bar-se".into(),
+                    state.settings.bar_se.to_string(),
+                ]),
+            }
+            if by_chr {
+                argv.push("--by-chr".into());
             }
             let (from, span) = state.settings.genome_view.window();
-            if span < 0.999 {
+            if span < 0.999 && !by_chr {
                 // Only a whole chromosome can be named on the line.
                 let g = state.genome();
                 let name = g.whole_chrom(from, span).ok_or_else(|| {
@@ -320,11 +352,20 @@ impl Viewer {
             if let Some(p) = path {
                 let p = shown_path(Path::new(p));
                 argv.extend([flag.into(), p.clone()]);
-                made.push(std::path::PathBuf::from(p));
+                // With by_chr, a PNG for each chromosome instead of the one named.
+                if flag == "--png" {
+                    let views = super::genome_views(state, &state.genome(), by_chr);
+                    made.extend(super::png_paths(Path::new(&p), &views, by_chr));
+                } else {
+                    made.push(std::path::PathBuf::from(p));
+                }
             }
         }
         if let Some(w) = a.width_in {
             argv.extend(["--width-in".into(), w.to_string()]);
+        }
+        if let Some(h) = a.height_in {
+            argv.extend(["--height-in".into(), h.to_string()]);
         }
         if let Some(d) = a.dpi {
             argv.extend(["--dpi".into(), d.to_string()]);
@@ -384,6 +425,7 @@ fn settings(state: &State) -> Value {
     json!({
         "measure": state.run.measure_name(state.settings.measure),
         "summary": state.settings.summary.name(),
+        "bar_se": state.settings.bar_se,
         "gene": state.settings.gene.map(|g| state.run.genes[g].to_string()),
         "half_window": state.settings.half_window.map_or_else(|| Value::from("the farthest link"), Value::from),
         "cutoff": state.settings.style.cutoff,
@@ -399,20 +441,32 @@ fn set(
     state: &mut State,
     measure: Option<&str>,
     summary: Option<&str>,
-    cutoff: Option<f32>,
+    count_cutoff: Option<f32>,
+    call_cutoff: Option<f32>,
 ) -> anyhow::Result<()> {
     if let Some(m) = measure {
-        state.settings.measure = state.run.measure(m)?;
+        let m = state.run.measure(m)?;
+        state.set_measure(m);
     }
-    state.settings.summary = match (summary, cutoff, state.settings.summary) {
-        (Some("best"), _, _) => Summary::Best,
-        (Some("count"), c, Summary::Count(old)) => Summary::Count(c.unwrap_or(old)),
-        (Some("count"), c, Summary::Best) => Summary::Count(c.unwrap_or(super::data::COUNT_CUTOFF)),
-        (Some(other), _, _) => anyhow::bail!("summary {other:?}: best or count"),
-        (None, Some(c), Summary::Count(_)) => Summary::Count(c),
-        (None, _, now) => now,
+    let now = state.settings.summary;
+    let how = match summary {
+        Some("best") => Summary::Best,
+        Some("count") => Summary::Count(count_cutoff.unwrap_or(match now {
+            Summary::Count(old) => old,
+            _ => super::data::COUNT_CUTOFF,
+        })),
+        Some("effect") => Summary::Effect(call_cutoff.unwrap_or(match now {
+            Summary::Effect(old) => old,
+            _ => super::data::CALL_CUTOFF,
+        })),
+        Some(other) => anyhow::bail!("summary {other:?}: best, count or effect"),
+        None => match now {
+            Summary::Count(old) => Summary::Count(count_cutoff.unwrap_or(old)),
+            Summary::Effect(old) => Summary::Effect(call_cutoff.unwrap_or(old)),
+            Summary::Best => Summary::Best,
+        },
     };
-    Ok(())
+    state.set_summary(how)
 }
 
 /// `change` made to `state`'s settings whole, or not at all: a call that
@@ -452,11 +506,14 @@ struct GenomeArgs {
     measure: Option<String>,
     summary: Option<String>,
     count_cutoff: Option<f32>,
+    call_cutoff: Option<f32>,
+    bar_se: Option<f32>,
     chr: Option<String>,
     gene: Option<String>,
     n: Option<usize>,
     format: Option<String>,
     width: Option<usize>,
+    height: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -471,6 +528,7 @@ struct LocusArgs {
     rows: Option<Vec<Value>>,
     n: Option<usize>,
     width: Option<usize>,
+    height: Option<usize>,
     format: Option<String>,
 }
 
@@ -481,7 +539,9 @@ struct ExportArgs {
     pdf: Option<String>,
     png: Option<String>,
     width_in: Option<f32>,
+    height_in: Option<f32>,
     dpi: Option<u32>,
+    by_chr: Option<bool>,
 }
 
 /// The widest figure a call draws, in pixels.
@@ -510,20 +570,26 @@ pub fn specs() -> Vec<ToolSpec> {
             "view_genome",
             "The open run genome-wide, as a figure and a table: chromosomes end to end, each \
              linked gene at its TSS by its links in one number (summary best: its best link; \
-             count: its links at or above count_cutoff; a sum is not offered, as it grows with \
-             a gene's number of candidates), the best named and the gene in focus ringed. The \
-             table lists the genes in sight, highest first. Every setting stays set.",
+             count: its links at or above count_cutoff; effect: the effect size of its lead \
+             link by natto or ols, the calls with bars of bar_se standard errors each side and a tick at the foot, the \
+             rest in gray; a sum is not offered, as it grows with a gene's number of \
+             candidates), the best named and the gene in focus ringed. The table lists the \
+             genes in sight, highest first (with effect: the calls, largest effect first, \
+             with their se). Every setting stays set.",
             json!({
                 "type": "object",
                 "properties": {
                     "measure": measure,
-                    "summary": {"enum": ["best", "count"], "description": "How a gene's links become one number [default: best]"},
+                    "summary": {"enum": ["best", "count", "effect"], "description": "How a gene's links become one number; effect needs natto or ols as the measure [default: best]"},
                     "count_cutoff": {"type": "number", "description": "With summary count: the least value a link counts at [default: 0.1]"},
+                    "bar_se": {"type": "number", "minimum": 0, "description": "With summary effect: how many standard errors each side a call's bars reach, 1.96 for a 95% interval [default: 1]"},
+                    "call_cutoff": {"type": "number", "description": "With summary effect: the least PIP a gene's lead link is a call at; a z needs the gene's Bonferroni cutoff as well [default: 0.5]"},
                     "chr": {"type": "string", "description": "Show only this chromosome; \"\" the whole genome again"},
                     "gene": {"type": "string", "description": "The gene to ring (also the one view_locus shows)"},
                     "n": {"type": "integer", "minimum": 1, "description": "How many genes to list [default: 20]"},
                     "format": {"enum": ["png", "text"], "description": "png: the figure as a picture [default]; text: in characters (braille dots), for a client that shows no images"},
                     "width": {"type": "integer", "minimum": 40, "maximum": 4096, "description": "This call only: image width in pixels [default: 1200], or text width in columns [default: 120]"},
+                    "height": {"type": "integer", "minimum": 8, "maximum": 4096, "description": "This call only: image height in pixels [default: the figure's own share of its width], or text height in rows [default: 24]"},
                 },
                 "additionalProperties": false,
             }),
@@ -556,6 +622,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "n": {"type": "integer", "minimum": 1, "description": "How many links to list [default: 20]"},
                     "format": {"enum": ["png", "text"], "description": "png: the figure as a picture [default]; text: a grid in characters, a line per linked peak and a column per row, the link's value there in blocks, for a client that shows no images"},
                     "width": {"type": "integer", "minimum": 40, "maximum": 4096, "description": "This call only: image width in pixels [default: 1200], or text width in columns [default: 120]"},
+                    "height": {"type": "integer", "minimum": 100, "maximum": 4096, "description": "This call only: image height in pixels [default: the figure's own share of its width]"},
                 },
                 "additionalProperties": false,
             }),
@@ -572,6 +639,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "pdf": {"type": "string", "description": "PDF path, ending .pdf"},
                     "png": {"type": "string", "description": "PNG path, ending .png"},
                     "width_in": {"type": "number", "exclusiveMinimum": 0, "description": "Page width in inches [default: 7]"},
+                    "height_in": {"type": "number", "exclusiveMinimum": 0, "description": "Page height in inches [default: the figure's own share of its width]"},
+                    "by_chr": {"type": "boolean", "description": "With what genome: chromosome by chromosome, a PDF page each and a PNG each ({stem}.{chr}.png) [default: false]"},
                     "dpi": {"type": "integer", "minimum": 72, "maximum": 1200, "description": "Resolution [default: 300]"},
                 },
                 "additionalProperties": false,

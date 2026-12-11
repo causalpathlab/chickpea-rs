@@ -71,7 +71,18 @@ impl Run {
             peaks.iter().map(|&p| self.rate(p, 0)).collect()
         });
         let method_rows = self.methods.iter().map(|method| {
-            let value: Vec<f32> = shown.iter().map(|&k| method.values[k]).collect();
+            // natto's PIP takes its θ's sign, so a link that lowers the
+            // gene's expression is drawn as negative.
+            let value: Vec<f32> = shown
+                .iter()
+                .map(|&k| {
+                    let v = method.values[k];
+                    match &method.effect {
+                        Some(e) if method.value == methods::Value::Pip && e.effect[k] < 0.0 => -v,
+                        _ => v,
+                    }
+                })
+                .collect();
             let scale = match method.value {
                 methods::Value::Pip => 1.0,
                 _ => super::super::figure::row_strongest(&value),
@@ -347,10 +358,19 @@ impl Run {
         self.link_peak.len()
     }
 
-    /// The gene named `name`.
+    /// The gene named `name`: by its whole name, else as legume matches
+    /// gene names across files ([`GeneIndex`]): by its symbol (`TGFB1`),
+    /// its Ensembl id (`ENSG00000105329`), a renamed HGNC symbol, or the
+    /// same gene joined differently.
+    ///
+    /// [`GeneIndex`]: genomic_data::name_matching::GeneIndex
     #[must_use]
     pub fn gene(&self, name: &str) -> Option<usize> {
-        self.gene_of.get(name).copied()
+        self.gene_of.get(name).copied().or_else(|| {
+            self.gene_index
+                .get_or_init(|| genomic_data::name_matching::GeneIndex::build(&self.genes))
+                .match_gene(name)
+        })
     }
 
     /// Gene `g`'s links by `m`, the strongest first ([`Measure::size`]).
@@ -412,35 +432,90 @@ impl Run {
     /// and a link counts only past the gene's floor too.
     #[must_use]
     pub fn summary(&self, g: usize, m: Measure, how: Summary) -> f32 {
-        let links = self.by_gene[g].clone();
-        let floor = match m {
-            Measure::Method(i) => self.methods[usize::from(i)].floor(links.clone()),
-            _ => f32::NEG_INFINITY,
-        };
         let column = self.column(m);
-        let values = links
+        let values = self.by_gene[g]
+            .clone()
             .map(|r| m.size(column[r]))
             .filter(|&v| v > f32::NEG_INFINITY);
         match how {
             Summary::Best => values.fold(f32::NAN, f32::max),
-            Summary::Count(cut) => values.filter(|&v| v >= cut.max(floor)).count() as f32,
+            Summary::Count(cut) => {
+                let floor = self.floor(g, m);
+                values.filter(|&v| v >= cut.max(floor)).count() as f32
+            }
+            Summary::Effect(_) => self.lead_effect(g, m).map_or(f32::NAN, |e| e.0),
         }
     }
 
-    /// Every gene's [`Run::summary`], worked out once for the measure and
-    /// summary last asked.
-    fn summaries(&self, m: Measure, how: Summary) -> Arc<Vec<f32>> {
+    /// The least |value| of `m` gene `g`'s links are drawn or counted at:
+    /// a method's floor ([`methods::Method::floor`]), none for the
+    /// embedding's measures.
+    fn floor(&self, g: usize, m: Measure) -> f32 {
+        match m {
+            Measure::Method(i) => self.methods[usize::from(i)].floor(self.by_gene[g].clone()),
+            _ => f32::NEG_INFINITY,
+        }
+    }
+
+    /// What `m`'s links hold, for a method: a PIP, a z or a score.
+    #[must_use]
+    pub fn value(&self, m: Measure) -> Option<methods::Value> {
+        match m {
+            Measure::Method(i) => Some(self.methods[usize::from(i)].value),
+            _ => None,
+        }
+    }
+
+    /// Whether `m` estimates an effect size for each link, so the
+    /// genome-wide view can show [`Summary::Effect`]: natto and ols.
+    #[must_use]
+    pub fn has_effect(&self, m: Measure) -> bool {
+        self.effects(m).is_some()
+    }
+
+    fn effects(&self, m: Measure) -> Option<&methods::Effects> {
+        match m {
+            Measure::Method(i) => self.methods[usize::from(i)].effect.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Gene `g`'s lead link by `m`, its highest PIP or |z| among those with
+    /// an effect: the effect size, its standard error and the link's value
+    /// by its size.
+    fn lead_effect(&self, g: usize, m: Measure) -> Option<(f32, f32, f32)> {
+        let effects = self.effects(m)?;
+        let column = self.column(m);
+        let r = self.by_gene[g]
+            .clone()
+            .filter(|&r| effects.effect[r].is_finite())
+            .max_by(|&a, &b| m.size(column[a]).total_cmp(&m.size(column[b])))?;
+        Some((effects.effect[r], effects.se[r], m.size(column[r])))
+    }
+
+    /// Every gene's [`Run::summary`] and, by [`Summary::Effect`], whether
+    /// its lead link is a call (its standard error then), worked out once
+    /// for the measure and summary last asked.
+    fn summaries(&self, m: Measure, how: Summary) -> Arc<Summaries> {
         let mut held = self.summaries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((hm, hh, v)) = &*held {
             if *hm == m && *hh == how {
                 return Arc::clone(v);
             }
         }
-        let v = Arc::new(
-            (0..self.genes.len())
-                .map(|g| self.summary(g, m, how))
-                .collect(),
-        );
+        let (value, call_se) = (0..self.genes.len())
+            .map(|g| match how {
+                Summary::Effect(cut) => match self.lead_effect(g, m) {
+                    Some((effect, se, v)) => {
+                        let call = v >= cut.max(self.floor(g, m)) && se.is_finite();
+                        (effect, call.then_some(se))
+                    }
+                    None => (f32::NAN, None),
+                },
+                _ => (self.summary(g, m, how), None),
+            })
+            .unzip();
+        let v = Arc::new(Summaries { value, call_se });
         *held = Some((m, how, Arc::clone(&v)));
         v
     }
@@ -462,12 +537,27 @@ impl Run {
         }
     }
 
-    /// Genes ordered by their summary, the highest first, undefined last.
+    /// Genes ordered by their summary, the highest first, undefined last;
+    /// by [`Summary::Effect`], the calls first, then the rest, each by the
+    /// size of its effect.
     #[must_use]
     pub fn ranked(&self, m: Measure, how: Summary) -> Vec<(usize, f32)> {
-        let mut v: Vec<(usize, f32)> = self.summaries(m, how).iter().copied().enumerate().collect();
-        let key = |x: f32| if x.is_nan() { f32::NEG_INFINITY } else { x };
-        v.sort_by(|a, b| key(b.1).total_cmp(&key(a.1)));
+        let s = self.summaries(m, how);
+        let mut v: Vec<(usize, f32)> = s.value.iter().copied().enumerate().collect();
+        let key = |x: f32| {
+            let x = if how.is_effect() { x.abs() } else { x };
+            if x.is_nan() {
+                f32::NEG_INFINITY
+            } else {
+                x
+            }
+        };
+        v.sort_by(|a, b| {
+            let call = |g: usize| s.call_se[g].is_some();
+            call(b.0)
+                .cmp(&call(a.0))
+                .then(key(b.1).total_cmp(&key(a.1)))
+        });
         v
     }
 
@@ -475,13 +565,17 @@ impl Run {
     /// links in one number.
     #[must_use]
     pub fn genome(&self, m: Measure, how: Summary) -> Genome {
-        let summaries = self.summaries(m, how);
-        let points = (0..self.genes.len())
+        let s = self.summaries(m, how);
+        let points: Vec<(usize, u64, f32)> = (0..self.genes.len())
             .filter_map(|g| {
                 let t = self.tss[g].as_ref()?;
-                Some((g, self.offset[&*t.chr] + t.tss.max(0) as u64, summaries[g]))
+                Some((g, self.offset[&*t.chr] + t.tss.max(0) as u64, s.value[g]))
             })
             .filter(|&(_, _, v)| v.is_finite())
+            .collect();
+        let calls = points
+            .iter()
+            .filter_map(|&(g, _, _)| Some((g, s.call_se[g]?)))
             .collect();
         Genome {
             chroms: self.chroms.clone(),
@@ -489,6 +583,9 @@ impl Run {
             measure: m,
             measure_name: self.measure_name(m),
             summary: how,
+            value: self.value(m),
+            calls,
+            bar_se: BAR_SE,
         }
     }
 

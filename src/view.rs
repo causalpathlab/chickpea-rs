@@ -38,18 +38,34 @@ pub struct ViewArgs {
     #[arg(long)]
     pub genome: bool,
 
-    /// How the genome-wide view sums up a gene's links: its best, or how
-    /// many reach --count-cutoff
-    #[arg(long, default_value = "best", value_parser = ["best", "count"])]
+    /// How the genome-wide view sums up a gene's links: its best, how many
+    /// reach --count-cutoff, or the effect size of its lead link (natto or
+    /// ols), the calls with bars (--bar-se) and the rest in gray
+    #[arg(long, default_value = "best", value_parser = ["best", "count", "effect"])]
     pub summary: String,
 
     /// With --summary count: the least value a link counts at
     #[arg(long, default_value_t = data::COUNT_CUTOFF)]
     pub count_cutoff: f32,
 
+    /// With --summary effect: the least PIP a gene's lead link is a call at
+    /// (a z needs the gene's Bonferroni cutoff as well)
+    #[arg(long, default_value_t = data::CALL_CUTOFF)]
+    pub call_cutoff: f32,
+
+    /// With --summary effect: how many standard errors each side a call's
+    /// bars reach (1.96 for a 95% interval)
+    #[arg(long, default_value_t = data::BAR_SE)]
+    pub bar_se: f32,
+
     /// Show only this chromosome of the genome-wide view
     #[arg(long)]
     pub chr: Option<String>,
+
+    /// Draw the genome-wide view chromosome by chromosome: a PDF page
+    /// each, a PNG each ({stem}.{chr}.png), or each in turn as text
+    #[arg(long, conflicts_with = "chr")]
+    pub by_chr: bool,
 
     /// What a link is measured by: the embedding's score, gate, corr or abc,
     /// or a method shown (natto, ols, …) [default: score, or without an
@@ -102,6 +118,15 @@ pub struct ViewArgs {
     #[arg(long, default_value_t = 7.0)]
     pub width_in: f32,
 
+    /// Height of an exported figure, in inches [default: the figure's
+    /// own share of its width]
+    #[arg(long)]
+    pub height_in: Option<f32>,
+
+    /// Rows of the genome-wide view printed as text (--text)
+    #[arg(long, default_value_t = 24)]
+    pub text_rows: u16,
+
     /// Resolution of an exported figure
     #[arg(long, default_value_t = 300)]
     pub dpi: u32,
@@ -128,6 +153,8 @@ pub struct Settings {
     pub style: figure::Style,
     /// The part of the genome the genome-wide view shows.
     pub genome_view: figure::GenomeView,
+    /// How many standard errors each side a call's bars reach.
+    pub bar_se: f32,
 }
 
 impl Default for Settings {
@@ -139,6 +166,7 @@ impl Default for Settings {
             half_window: None,
             style: figure::Style::default(),
             genome_view: figure::GenomeView::default(),
+            bar_se: data::BAR_SE,
         }
     }
 }
@@ -150,6 +178,40 @@ impl State {
             ..Settings::default()
         };
         Self { run, settings }
+    }
+
+    /// Measure links by `m`; a genome-wide view of effects by a measure
+    /// without them goes back to each gene's best link.
+    pub fn set_measure(&mut self, m: Measure) {
+        self.settings.measure = m;
+        if self.settings.summary.is_effect() && !self.run.has_effect(m) {
+            self.settings.summary = Summary::Best;
+        }
+    }
+
+    /// Sum up each gene's links by `how`: [`Summary::Effect`] needs a
+    /// measure with effect sizes (natto, ols).
+    pub fn set_summary(&mut self, how: Summary) -> anyhow::Result<()> {
+        if how.is_effect() {
+            let m = self.settings.measure;
+            anyhow::ensure!(
+                self.run.has_effect(m),
+                "{} has no effect sizes: summary effect takes natto or ols (--measure)",
+                self.run.measure_name(m)
+            );
+        }
+        self.settings.summary = how;
+        Ok(())
+    }
+
+    /// Draw a call's bars `k` standard errors each side.
+    pub fn set_bar_se(&mut self, k: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            k.is_finite() && k >= 0.0,
+            "bar se {k}: a number of standard errors, 0 or more"
+        );
+        self.settings.bar_se = k;
+        Ok(())
     }
 
     /// Show `name`'s locus.
@@ -171,8 +233,11 @@ impl State {
     /// The genome-wide view, as it is set.
     #[must_use]
     pub fn genome(&self) -> data::Genome {
-        self.run
-            .genome(self.settings.measure, self.settings.summary)
+        let mut g = self
+            .run
+            .genome(self.settings.measure, self.settings.summary);
+        g.bar_se = self.settings.bar_se;
+        g
     }
 
     /// Show only chromosome `chr` of the genome-wide view; `""` all of it.
@@ -219,9 +284,10 @@ impl State {
         }
     }
 
-    /// `fig` as a PNG `w` pixels wide.
-    pub fn png(&self, fig: &Figure, w: usize) -> anyhow::Result<Vec<u8>> {
-        let h = (w as f32 * self.aspect(fig)) as usize;
+    /// `fig` as a PNG `w` pixels wide and `h` high (by default its own
+    /// share of its width).
+    pub fn png(&self, fig: &Figure, w: usize, h: Option<usize>) -> anyhow::Result<Vec<u8>> {
+        let h = h.unwrap_or((w as f32 * self.aspect(fig)) as usize);
         figure::png_bytes((w, h), w as f32 / 46.0, |f, font, bold| {
             self.draw(fig, f, font, bold);
         })
@@ -265,12 +331,29 @@ pub fn run_view(args: &ViewArgs) -> anyhow::Result<()> {
         state.set_gene(g)?;
     }
     if let Some(m) = &args.measure {
-        state.settings.measure = state.run.measure(m)?;
+        let m = state.run.measure(m)?;
+        state.set_measure(m);
     }
-    state.settings.summary = match args.summary.as_str() {
+    state.set_summary(match args.summary.as_str() {
         "count" => Summary::Count(args.count_cutoff),
+        "effect" => Summary::Effect(args.call_cutoff),
         _ => Summary::Best,
-    };
+    })?;
+    state.set_bar_se(args.bar_se)?;
+    anyhow::ensure!(
+        !args.by_chr || args.genome,
+        "--by-chr draws the genome-wide view: add --genome"
+    );
+    anyhow::ensure!(
+        !args.by_chr || args.text.is_some() || args.pdf.is_some() || args.png.is_some(),
+        "--by-chr writes the figures: add --pdf, --png or --text"
+    );
+    if let Some(h) = args.height_in {
+        anyhow::ensure!(
+            h.is_finite() && h > 0.0,
+            "--height-in {h}: a height in inches, above 0"
+        );
+    }
     if let Some(c) = &args.chr {
         state.show_chr(c)?;
     }
@@ -289,14 +372,19 @@ pub fn run_view(args: &ViewArgs) -> anyhow::Result<()> {
     if args.genome {
         if let Some(width) = args.text {
             let g = state.genome();
-            let text = text::genome_to_string(
-                &g,
-                &state.run.genes,
-                &state.settings.genome_view,
-                width.max(40),
-                24,
-            );
-            println!("{text}");
+            let pages: Vec<String> = genome_views(&state, &g, args.by_chr)
+                .into_iter()
+                .map(|(_, view)| {
+                    text::genome_to_string(
+                        &g,
+                        &state.run.genes,
+                        &view,
+                        width.max(40),
+                        args.text_rows.max(8),
+                    )
+                })
+                .collect();
+            println!("{}", pages.join("\n\n"));
             return Ok(());
         }
         if args.pdf.is_some() || args.png.is_some() {
@@ -333,7 +421,19 @@ pub fn run_view(args: &ViewArgs) -> anyhow::Result<()> {
 /// Write the figure `state` shows (genome-wide with `--genome`, else the
 /// locus) to `--pdf` and `--png`.
 fn export(state: &State, args: &ViewArgs) -> anyhow::Result<()> {
-    for p in args.pdf.iter().chain(&args.png) {
+    let fig = state
+        .figure(args.genome)
+        .ok_or_else(|| anyhow::anyhow!("the gene has no place on the genome in this run"))?;
+    // A page each: the one figure, or with --by-chr each chromosome's view.
+    let views = match &fig {
+        Figure::Genome(g) => genome_views(state, g, args.by_chr),
+        Figure::Locus(_) => Vec::new(),
+    };
+    let pngs = args
+        .png
+        .as_deref()
+        .map_or_else(Vec::new, |p| png_paths(p, &views, args.by_chr));
+    for p in args.pdf.iter().chain(&pngs) {
         anyhow::ensure!(
             !p.exists(),
             "{} exists: a figure is not written over",
@@ -345,18 +445,102 @@ fn export(state: &State, args: &ViewArgs) -> anyhow::Result<()> {
         width_in: args.width_in,
         dpi: args.dpi,
     };
-    let fig = state
-        .figure(args.genome)
-        .ok_or_else(|| anyhow::anyhow!("the gene has no place on the genome in this run"))?;
-    figure::save(
+    let tall = args
+        .height_in
+        .map_or(state.aspect(&fig), |h| h / args.width_in);
+    let pages = if args.by_chr { views.len() } else { 1 };
+    figure::save_pages(
         args.pdf.as_deref(),
-        args.png.as_deref(),
+        &pngs,
         page,
-        state.aspect(&fig),
-        |frame, font, bold| state.draw(&fig, frame, font, bold),
+        tall,
+        pages,
+        |k, frame, font, bold| match &fig {
+            Figure::Genome(g) if args.by_chr => {
+                figure::draw_genome(frame, font, bold, g, &state.run.genes, &views[k].1);
+            }
+            _ => state.draw(&fig, frame, font, bold),
+        },
     )?;
-    for p in args.pdf.iter().chain(&args.png) {
+    for p in args.pdf.iter().chain(&pngs) {
         log::info!("Wrote {}", p.display());
     }
     Ok(())
+}
+
+/// The PNGs an export writes for `png`: it, or with `by_chr` one for each
+/// of `views`' chromosomes ([`chr_path`]).
+pub(crate) fn png_paths(
+    png: &std::path::Path,
+    views: &[(String, figure::GenomeView)],
+    by_chr: bool,
+) -> Vec<std::path::PathBuf> {
+    if by_chr {
+        views.iter().map(|(c, _)| chr_path(png, c)).collect()
+    } else {
+        vec![png.to_path_buf()]
+    }
+}
+
+/// The genome-wide views to draw: the one set, or with `by_chr` one for
+/// each chromosome of `genome`, by its name, ringing the same gene.
+pub(crate) fn genome_views(
+    state: &State,
+    genome: &data::Genome,
+    by_chr: bool,
+) -> Vec<(String, figure::GenomeView)> {
+    let set = &state.settings.genome_view;
+    if !by_chr {
+        return vec![(String::new(), set.clone())];
+    }
+    genome
+        .chroms
+        .iter()
+        .filter_map(|(name, _, _)| {
+            let (from, span) = genome.span_of(name)?;
+            Some((
+                name.to_string(),
+                figure::GenomeView {
+                    from,
+                    span,
+                    focus: set.focus,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// `path` for chromosome `chr`: `genome.png` → `genome.chr19.png`.
+pub(crate) fn chr_path(path: &std::path::Path, chr: &str) -> std::path::PathBuf {
+    let chr = format!("chr{}", genomic_data::coordinates::chr_stripped(chr));
+    let stem = path
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let name = match path.extension() {
+        Some(ext) => format!("{stem}.{chr}.{}", ext.to_string_lossy()),
+        None => format!("{stem}.{chr}"),
+    };
+    path.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chromosome_page_is_named_after_its_chromosome() {
+        let p = std::path::Path::new("out/genome.png");
+        assert_eq!(
+            chr_path(p, "19"),
+            std::path::Path::new("out/genome.chr19.png")
+        );
+        assert_eq!(
+            chr_path(p, "chrX"),
+            std::path::Path::new("out/genome.chrX.png")
+        );
+        assert_eq!(
+            chr_path(std::path::Path::new("genome"), "2"),
+            std::path::Path::new("genome.chr2")
+        );
+    }
 }

@@ -64,6 +64,16 @@ pub struct Method {
     /// Each link's value, in the order of the run's links: NaN where this
     /// method's run did not score the pair.
     pub(super) values: Vec<f32>,
+    /// Each link's effect size and its standard error, in the same order,
+    /// for a method that estimates one (natto's θ, ols's coefficient).
+    pub(super) effect: Option<Effects>,
+}
+
+/// Each link's effect size and its standard error.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Effects {
+    pub effect: Vec<f32>,
+    pub se: Vec<f32>,
 }
 
 impl Method {
@@ -87,6 +97,8 @@ pub(super) struct Found {
     pub peak: Vec<Box<str>>,
     pub distance: Vec<f64>,
     pub values: Vec<f64>,
+    /// Each link's effect size and standard error, where the method has them.
+    pub effect: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 /// The peak-to-gene runs `path` names: one table or record names its
@@ -128,15 +140,21 @@ fn natto(out: &str) -> anyhow::Result<Found> {
         peak: l.peak,
         distance: l.distance,
         values: l.pip,
+        effect: Some((l.theta, l.se)),
     })
 }
 
 fn scored(m: ScoredMethod, out: &str) -> anyhow::Result<Found> {
     let l = pair_scores::read_links(&links_table(m, out))?;
-    let (value, values) = if m.ranks_by_z() {
-        (Value::Z, l.z)
+    // ols's score is its coefficient, so its z gives the standard error;
+    // ols ranks by z, so the score moves into its effect.
+    let (value, values, effect) = if m == ScoredMethod::Ols {
+        let se = l.score.iter().zip(&l.z).map(|(b, z)| b / z).collect();
+        (Value::Z, l.z, Some((l.score, se)))
+    } else if m.ranks_by_z() {
+        (Value::Z, l.z, None)
     } else {
-        (Value::Score, l.score)
+        (Value::Score, l.score, None)
     };
     Ok(Found {
         method: m.name(),
@@ -146,6 +164,7 @@ fn scored(m: ScoredMethod, out: &str) -> anyhow::Result<Found> {
         peak: l.peak,
         distance: l.distance,
         values,
+        effect,
     })
 }
 
@@ -235,6 +254,7 @@ mod tests {
             peak: Vec::new(),
             distance: Vec::new(),
             values: Vec::new(),
+            effect: None,
         }
     }
 

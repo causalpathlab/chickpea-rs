@@ -8,7 +8,7 @@ use legume_numeric::matrix::parquet::read_table_columns;
 /// `chickpea peak-to-gene natto` on the fixture written to `dir`, with a
 /// window that reaches each gene's own two peaks only, then `extra`; the
 /// out prefix.
-fn run_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
+pub fn run_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
     let natto = [
         "--num-pcs",
         "2",

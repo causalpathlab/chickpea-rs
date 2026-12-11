@@ -253,13 +253,15 @@ impl Screen {
             return;
         }
         let moved = legume_tui::keys::list_step(&mut self.at, self.ranked.len(), &k, true);
+        // The genome-wide view of effects, where `c` and `v` set its calls.
+        let effects = self.genome && self.state.settings.summary.is_effect();
         match k.code {
             _ if moved => {}
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('/') => self.search = Some(String::new()),
             KeyCode::Char('m') => {
-                self.state.settings.measure =
-                    self.state.run.next_measure(self.state.settings.measure);
+                let next = self.state.run.next_measure(self.state.settings.measure);
+                self.state.set_measure(next);
                 self.rank();
             }
             KeyCode::Char('f') => self.figure = !self.figure,
@@ -300,6 +302,28 @@ impl Screen {
             KeyCode::Char('[') => self.zoom(0.5),
             KeyCode::Char(']') => self.zoom(2.0),
             KeyCode::Char('0') => self.state.settings.half_window = None,
+            KeyCode::Char('c') if effects => {
+                // The least PIP a lead link is a call at, round a few steps;
+                // a z's calls are its gene's Bonferroni cutoff.
+                let pip = self.state.run.value(self.state.settings.measure)
+                    == Some(crate::view::data::methods::Value::Pip);
+                match self.state.settings.summary {
+                    Summary::Effect(now) if pip => {
+                        let steps = crate::view::data::CALL_STEPS;
+                        let next = steps
+                            .iter()
+                            .copied()
+                            .find(|&c| c > now + 1e-6)
+                            .unwrap_or(steps[0]);
+                        self.state.settings.summary = Summary::Effect(next);
+                        self.note = Some(format!("calls: PIP ≥ {next}"));
+                        self.rank();
+                    }
+                    _ => {
+                        self.note = Some("calls: |z| past the gene's Bonferroni cutoff".into());
+                    }
+                }
+            }
             KeyCode::Char('c') => {
                 let c = &mut self.state.settings.style.cutoff;
                 *c = match *c {
@@ -313,11 +337,25 @@ impl Screen {
                 ));
             }
             KeyCode::Char('e') => self.export(),
-            KeyCode::Char('s') => {
-                self.state.settings.summary = match self.state.settings.summary {
-                    Summary::Best => Summary::Count(crate::view::data::COUNT_CUTOFF),
-                    Summary::Count(_) => Summary::Best,
+            KeyCode::Char('v') if effects => {
+                let k = &mut self.state.settings.bar_se;
+                *k = if *k == crate::view::data::BAR_SE {
+                    crate::view::data::BAR_SE_95
+                } else {
+                    crate::view::data::BAR_SE
                 };
+                self.note = Some(format!("bars ± {} se", self.state.settings.bar_se));
+            }
+            KeyCode::Char('s') => {
+                // best, count, then effect where the measure has effect sizes.
+                let next = match self.state.settings.summary {
+                    Summary::Best => Summary::Count(crate::view::data::COUNT_CUTOFF),
+                    Summary::Count(_) => Summary::Effect(crate::view::data::CALL_CUTOFF),
+                    Summary::Effect(_) => Summary::Best,
+                };
+                if self.state.set_summary(next).is_err() {
+                    self.state.settings.summary = Summary::Best;
+                }
                 self.rank();
             }
             _ => {}
@@ -490,7 +528,24 @@ fn draw(f: &mut Frame, s: &mut Screen) {
                     "←→".into(),
                     if s.genome { "pan" } else { "next gene" }.into(),
                 ),
-                ("c".into(), "cutoff".into()),
+                (
+                    "c".into(),
+                    if s.genome && s.state.settings.summary.is_effect() {
+                        "call PIP"
+                    } else {
+                        "cutoff"
+                    }
+                    .into(),
+                ),
+                (
+                    "v".into(),
+                    if s.genome && s.state.settings.summary.is_effect() {
+                        "bars 1/1.96 se"
+                    } else {
+                        ""
+                    }
+                    .into(),
+                ),
                 ("e".into(), "PDF".into()),
                 ("q".into(), "quit".into()),
             ];
