@@ -4,8 +4,9 @@
 //! its counts (sparse), its break points, which of them have both arms in
 //! every fold, and their round-1 propensity coefficients, fitted once.
 
+use super::expected_outcome::{ExpectedOutcome, OutcomeParams};
 use super::natto::FineMapParams;
-use super::propensity_logistic::{crossfit_propensity, FoldDesigns, Folds};
+use super::propensity_logistic::{crossfit_propensity, standardized, FoldDesigns, Folds};
 use anyhow::{ensure, Result};
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
@@ -22,9 +23,13 @@ pub(super) type Starts = Vec<Option<Vec<DVector<f64>>>>;
 
 /// The confounders `W` (`n × q`, `q` may be 0) and the cross-fitting folds,
 /// shared by every gene fine-mapped on the same cells: each fold's `[1, W]`
-/// propensity design is built once here.
+/// propensity design, and the expected outcome's spline basis of `W` with
+/// each fold's factored `X'X`, are built once here.
 pub struct Confounders {
     pub(super) designs: FoldDesigns,
+    pub(super) outcome: ExpectedOutcome,
+    /// `W` standardized over every cell, for the balance.
+    w_std: DMatrix<f64>,
     /// Tells these confounders from any other, so a peak made under one is
     /// never fine-mapped under another.
     pub(super) id: u64,
@@ -36,8 +41,13 @@ pub struct Confounders {
 
 impl Confounders {
     /// Folds given by a label per cell (`0..num_folds`), such as one fold
-    /// per group of donors.
-    pub fn new(w: &DMatrix<f64>, label: Vec<usize>, num_folds: usize) -> Result<Self> {
+    /// per group of donors; the expected outcome fitted by `outcome`.
+    pub fn new(
+        w: &DMatrix<f64>,
+        label: Vec<usize>,
+        num_folds: usize,
+        outcome: OutcomeParams,
+    ) -> Result<Self> {
         ensure!(num_folds >= 2, "need at least 2 folds");
         ensure!(
             label.len() == w.nrows(),
@@ -55,9 +65,16 @@ impl Confounders {
             fold_size[f] += 1;
         }
         ensure!(fold_size.iter().all(|&s| s > 0), "a fold has no cells");
+        ensure!(
+            outcome.ridge > 0.0,
+            "the expected outcome's ridge must be positive"
+        );
         let folds = Arc::new(Folds::new(&label, num_folds));
+        let w_std = standardized(w);
         Ok(Self {
+            outcome: ExpectedOutcome::new(w, &folds, outcome),
             designs: FoldDesigns::new(w, folds),
+            w_std,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             label,
             fold_size,
@@ -65,10 +82,48 @@ impl Confounders {
     }
 
     /// Cells spread over `num_folds` folds at random (by `seed`), evenly.
-    pub fn random_folds(w: &DMatrix<f64>, num_folds: usize, seed: u64) -> Result<Self> {
+    pub fn random_folds(
+        w: &DMatrix<f64>,
+        num_folds: usize,
+        seed: u64,
+        outcome: OutcomeParams,
+    ) -> Result<Self> {
         let mut label: Vec<usize> = (0..w.nrows()).map(|i| i % num_folds.max(1)).collect();
         label.shuffle(&mut StdRng::seed_from_u64(seed));
-        Self::new(w, label, num_folds)
+        Self::new(w, label, num_folds, outcome)
+    }
+
+    /// The largest absolute standardized mean difference of a confounder
+    /// between the arms of `a` over the cells `keep`, each weighted by its
+    /// inverse propensity (`e`): the balance the weights leave. The
+    /// confounders are standardized over every cell, so the difference is in
+    /// their sd.
+    #[must_use]
+    pub fn imbalance(&self, a: &[bool], e: &[f64], keep: &[bool]) -> f64 {
+        let w: Vec<f64> = (0..a.len())
+            .map(|i| match (keep[i], a[i]) {
+                (false, _) => 0.0,
+                (true, true) => 1.0 / e[i],
+                (true, false) => 1.0 / (1.0 - e[i]),
+            })
+            .collect();
+        let mut total = [0.0; 2];
+        for (&wi, &ai) in w.iter().zip(a) {
+            total[usize::from(ai)] += wi;
+        }
+        if total.contains(&0.0) {
+            return f64::NAN;
+        }
+        // signed so that each column's dot product is the difference
+        let w: Vec<f64> = w
+            .iter()
+            .zip(a)
+            .map(|(&wi, &ai)| if ai { wi / total[1] } else { -wi / total[0] })
+            .collect();
+        self.w_std
+            .column_iter()
+            .map(|c| c.iter().zip(&w).map(|(x, w)| x * w).sum::<f64>().abs())
+            .fold(0.0, f64::max)
     }
 
     /// Number of cells.
@@ -243,13 +298,33 @@ mod tests {
     fn confounders_check_their_folds() {
         let w = DMatrix::zeros(10, 1);
         let err = |r: Result<Confounders>| r.err().map(|e| e.to_string()).unwrap();
-        assert!(err(Confounders::new(&w, vec![0; 10], 1)).contains("2 folds"));
-        assert!(err(Confounders::new(&w, vec![0; 9], 2)).contains("labels"));
-        assert!(err(Confounders::new(&w, vec![0; 10], 2)).contains("no cells"));
+        assert!(err(Confounders::new(
+            &w,
+            vec![0; 10],
+            1,
+            OutcomeParams::default()
+        ))
+        .contains("2 folds"));
+        assert!(err(Confounders::new(
+            &w,
+            vec![0; 9],
+            2,
+            OutcomeParams::default()
+        ))
+        .contains("labels"));
+        assert!(err(Confounders::new(
+            &w,
+            vec![0; 10],
+            2,
+            OutcomeParams::default()
+        ))
+        .contains("no cells"));
         let mut label = vec![0; 10];
         label[3] = 5;
-        assert!(err(Confounders::new(&w, label, 2)).contains("fold label"));
-        assert!(Confounders::random_folds(&w, 5, 1).is_ok());
+        assert!(
+            err(Confounders::new(&w, label, 2, OutcomeParams::default())).contains("fold label")
+        );
+        assert!(Confounders::random_folds(&w, 5, 1, OutcomeParams::default()).is_ok());
     }
 
     #[test]
@@ -272,7 +347,8 @@ mod tests {
         let mut d = vec![0.0; n];
         d.iter_mut().take(80).for_each(|v| *v = 1.0);
         d[0] = 2.0; // one cell at 2: no arm for D >= 2
-        let c = Confounders::random_folds(&DMatrix::zeros(n, 0), 5, 1).unwrap();
+        let c = Confounders::random_folds(&DMatrix::zeros(n, 0), 5, 1, OutcomeParams::default())
+            .unwrap();
         let peak = c
             .peak(
                 SparseCounts::from_dense(&d).unwrap(),
@@ -288,5 +364,21 @@ mod tests {
             &FineMapParams::default(),
         );
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn inverse_propensity_weights_balance_the_confounders() {
+        use crate::peak_to_gene::propensity_logistic::sigmoid;
+        use crate::peak_to_gene::test_data::{normal, rng};
+        use rand::RngExt;
+        let n = 20_000;
+        let mut r = rng(13);
+        let w = DMatrix::from_fn(n, 1, |_, _| normal(&mut r));
+        let e: Vec<f64> = (0..n).map(|i| sigmoid(w[(i, 0)])).collect();
+        let a: Vec<bool> = e.iter().map(|&p| r.random::<f64>() < p).collect();
+        let c = Confounders::random_folds(&w, 2, 1, OutcomeParams::default()).unwrap();
+        let keep = vec![true; n];
+        assert!(c.imbalance(&a, &e, &keep) < 0.05);
+        assert!(c.imbalance(&a, &vec![0.5; n], &keep) > 0.5);
     }
 }

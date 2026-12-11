@@ -2,13 +2,22 @@
 //!
 //! Each peak's accessibility `D_j` is cut into binary exposures at its break
 //! points (`A_jc = 1[D_j >= tau_jc]`). Each exposure's effect on expression is
-//! a Hájek contrast with its own cross-fitted logistic propensity on the
-//! confounders `W`; a peak's exposures are merged by ABF weights and tested
-//! jointly by a Wald z. A single-effect softmax over the peaks' z selects one
-//! effect per round, and the selection enters only the *propensity* models of
-//! the other peaks, as the confounder `eta_j = sum_{k != j} alpha_k theta_k D_k`
-//! (a factor of at most `max_eta_levels` levels). Expression is never
-//! residualized. Peaks in a credible set are not selected again; rounds stop
+//! an AIPW contrast with its own cross-fitted logistic propensity on the
+//! confounders `W` and the expected outcome on the same covariates, over the
+//! cells whose propensity is in `[trim, 1 - trim]` (a break point with
+//! fewer than `min_kept` such cells in an arm of some training fold is set
+//! aside). The rounds use one expected outcome for both arms,
+//! `m = E[Y | W, eta]`: under no effect it is each arm's, so a poor
+//! propensity does not inflate the null z. A peak's exposures are merged by
+//! ABF weights and tested jointly by a Wald z. The peaks in a credible set
+//! with a PIP of at least `arm_min_pip` also get, as a check on the
+//! propensity, the AIPW effect with an expected outcome per arm, in the
+//! reported round; the reported effect is the shared one. A single-effect softmax
+//! over the peaks' z selects one effect per round, and the selection enters
+//! the other peaks' propensity models and expected outcome, as the
+//! confounder `eta_j = sum_{k != j} alpha_k theta_k D_k` (a factor of at
+//! most `max_eta_levels` levels). Expression is never residualized. Peaks
+//! in a credible set are not selected again; rounds stop
 //! when no selectable peak's |z| reaches the cutoff, and the last round's
 //! estimates, adjusted for every selected effect, are the ones reported.
 //!
@@ -20,8 +29,9 @@
 //! This is fqtl-rs NATTO's algorithm (there for 0/1/2 dosages and two cuts),
 //! for any break points.
 
+use super::aipw_contrast::{aipw_contrast, overlap, z_score, Contrast};
 use super::break_point_merge::{merge_break_points, normalize_log_weights, Merged};
-use super::hajek_contrast::{hajek_contrast, z_score, Contrast};
+use crate::peak_to_gene::expected_outcome::{ExpectedOutcome, OutcomeParams, Response};
 use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures, Starts};
 use crate::peak_to_gene::propensity_logistic::{
     crossfit_predict, crossfit_propensity, round6, FoldDesigns, LogitParams,
@@ -39,8 +49,13 @@ pub struct FineMapParams {
     pub max_effects: usize,
     /// Credible-set level `rho`.
     pub coverage: f64,
-    /// Propensities are clipped to `[clip, 1 - clip]`.
-    pub clip: f64,
+    /// Cells with a propensity outside `[trim, 1 - trim]` are left out.
+    pub trim: f64,
+    /// A break point with fewer kept cells than this in an arm of some
+    /// training fold is set aside: too little overlap to speak for.
+    pub min_kept: usize,
+    /// How the expected outcome is fitted.
+    pub outcome: OutcomeParams,
     /// Stopping cutoff on |z|; `None` = Bonferroni at level 0.05 over the
     /// gene's peaks. A genome-wide cutoff is
     /// `Some(bonferroni_cutoff(total_tests, level))`.
@@ -56,6 +71,11 @@ pub struct FineMapParams {
     /// `eta` enters as a factor of at most this many levels (else quantile
     /// bins).
     pub max_eta_levels: usize,
+    /// A peak in a credible set gets its effect with an expected outcome per
+    /// arm when its PIP is at least this: a fit per arm costs more than the
+    /// rounds' shared one, and a wide credible set holds many peaks of
+    /// little weight.
+    pub arm_min_pip: f64,
     pub logit: LogitParams,
     /// Backfitting sweeps after the forward rounds (0 = off).
     pub backfit_sweeps: usize,
@@ -66,12 +86,15 @@ impl Default for FineMapParams {
         Self {
             max_effects: 10,
             coverage: 0.95,
-            clip: 0.01,
+            trim: 0.01,
+            min_kept: 50,
+            outcome: OutcomeParams::default(),
             cutoff: None,
             prior_sd_ratio: 0.2,
             min_arm: 10,
             min_ess: 20.0,
             max_eta_levels: 8,
+            arm_min_pip: 0.1,
             logit: LogitParams::default(),
             backfit_sweeps: 0,
         }
@@ -97,6 +120,13 @@ pub struct BreakPointStats {
     /// Effective cells of its thinner arm under the propensity weights,
     /// `(sum w)^2 / sum w^2` (NaN where no propensity was fitted).
     pub ess: f64,
+    /// Fraction of cells left out for a propensity outside the overlap.
+    pub trimmed: f64,
+    /// The fewest kept cells in an arm of a training fold.
+    pub kept: f64,
+    /// Largest |standardized mean difference| of a confounder between the
+    /// arms under the propensity weights: the balance they leave.
+    pub smd: f64,
 }
 
 /// One round's estimates, per peak.
@@ -127,6 +157,11 @@ pub struct FineMap {
     /// Credible set of each effect (peak indices, by decreasing alpha).
     pub credible_sets: Vec<Vec<usize>>,
     pub pip: Vec<f64>,
+    /// Per peak in a credible set with a PIP of at least `arm_min_pip`, its
+    /// effect in the reported round with an expected outcome per arm, and
+    /// its IJ se; NaN elsewhere.
+    pub arm_theta: Vec<f64>,
+    pub arm_se: Vec<f64>,
     pub cutoff: f64,
     pub backfit_sweeps_run: usize,
 }
@@ -216,12 +251,38 @@ struct Effect {
 }
 
 /// One break point's fit in a round: its contrast (`None` when dropped),
-/// propensity coefficients (`None` when not fitted), and thinner arm's
-/// effective cells.
+/// propensity coefficients (`None` when not fitted), and diagnostics.
 struct BreakPointFit {
     contrast: Option<Contrast>,
     coef: Option<Vec<DVector<f64>>>,
     ess: f64,
+    trimmed: f64,
+    kept: f64,
+    smd: f64,
+}
+
+/// Where a break point's propensity in a round comes from.
+#[derive(Clone, Copy)]
+enum Propensity<'d> {
+    /// Round 1: the one the peak was made with.
+    First,
+    /// Fitted on these designs, started from these coefficients.
+    Refit(&'d FoldDesigns, Option<&'d [DVector<f64>]>),
+    /// Already fitted on these designs: these coefficients.
+    Fitted(&'d FoldDesigns, &'d [DVector<f64>]),
+}
+
+/// One break point's exposure and cross-fitted propensity in a round, the
+/// cells it keeps, and its diagnostics.
+struct Exposure {
+    a: Vec<bool>,
+    e: Vec<f64>,
+    keep: Vec<bool>,
+    coef: Vec<DVector<f64>>,
+    ess: f64,
+    trimmed: f64,
+    /// The fewest kept cells in an arm of a training fold.
+    kept: usize,
 }
 
 /// One peak's fit in a round.
@@ -236,6 +297,12 @@ struct Ctx<'a> {
     params: &'a FineMapParams,
     /// The folds' `[1, W]` designs, whose dense blocks later designs share.
     base: &'a FoldDesigns,
+    confounders: &'a Confounders,
+    outcome: &'a ExpectedOutcome,
+    /// Expression, with what every expected outcome of it shares.
+    response: Response<'a>,
+    /// The expected outcome on `[1, W]`: every peak's in round 1.
+    m_base: Vec<f64>,
     cutoff: f64,
     /// ABF prior variance.
     w0: f64,
@@ -248,10 +315,16 @@ impl<'a> Ctx<'a> {
         params: &'a FineMapParams,
     ) -> Self {
         let p = input.peaks.len();
+        let response = confounders.outcome.response(input.y);
+        let m_base = confounders.outcome.shared(&response, &confounders.designs);
         Self {
             input,
             params,
             base: &confounders.designs,
+            confounders,
+            outcome: &confounders.outcome,
+            response,
+            m_base,
             cutoff: params.cutoff.unwrap_or_else(|| bonferroni_cutoff(p, 0.05)),
             w0: (params.prior_sd_ratio * input.y.population_std_dev()).powi(2),
         }
@@ -261,46 +334,78 @@ impl<'a> Ctx<'a> {
         self.input.peaks.len()
     }
 
+    /// Break point `c` of peak `j`: its exposure and its `propensity`.
+    /// `None` when it has none (too few cells on a side).
+    fn exposure(&self, j: usize, c: usize, propensity: Propensity) -> Option<Exposure> {
+        let peak = self.input.peaks[j];
+        let first = peak.first[c].as_ref()?;
+        let a = peak.counts.exposure(peak.break_points[c]);
+        let (e, coef) = match propensity {
+            Propensity::First => (crossfit_predict(self.base, first), first.clone()),
+            Propensity::Refit(designs, start) => {
+                let fit = crossfit_propensity(&a, start, designs, &self.params.logit);
+                (fit.e, fit.coef)
+            }
+            Propensity::Fitted(designs, coef) => (crossfit_predict(designs, coef), coef.to_vec()),
+        };
+        let (keep, trimmed) = overlap(&e, self.params.trim);
+        let ess = arm_ess(&a, &e, &keep);
+        let kept = fewest_kept(&a, &keep, &self.base.folds().test);
+        Some(Exposure {
+            a,
+            e,
+            keep,
+            coef,
+            ess,
+            trimmed,
+            kept,
+        })
+    }
+
+    /// Whether an exposure's contrast is estimated: enough kept cells, and
+    /// enough effective cells, on each side.
+    fn estimable(&self, x: &Exposure) -> bool {
+        x.kept >= self.params.min_kept && x.ess >= self.params.min_ess
+    }
+
     /// Peak `j`'s break points: their contrasts merged, and their propensity
-    /// coefficients. On `designs`, each fit started from `starts`; with no
-    /// designs (round 1), the propensities the peak was made with.
+    /// coefficients. On `designs`, with expected outcome `m` on them, each
+    /// fit started from `starts`; with no designs (round 1), the
+    /// propensities the peak was made with.
     fn fit_peak(
         &self,
         j: usize,
         designs: Option<&FoldDesigns>,
         starts: Option<&Starts>,
+        m: &[f64],
     ) -> (PeakFit, Starts) {
         let peak = self.input.peaks[j];
-        let clip = self.params.clip;
-        let fitted: Vec<BreakPointFit> = peak
-            .break_points
-            .iter()
-            .enumerate()
-            .map(|(c, &tau)| {
-                let Some(first) = peak.first[c].as_ref() else {
+        let fitted: Vec<BreakPointFit> = (0..peak.break_points.len())
+            .map(|c| {
+                let propensity = match designs {
+                    None => Propensity::First,
+                    Some(d) => Propensity::Refit(d, starts.and_then(|s| s[c].as_deref())),
+                };
+                let Some(x) = self.exposure(j, c, propensity) else {
                     return BreakPointFit {
                         contrast: None,
                         coef: None,
                         ess: f64::NAN,
+                        trimmed: f64::NAN,
+                        kept: f64::NAN,
+                        smd: f64::NAN,
                     };
                 };
-                let a = peak.counts.exposure(tau);
-                let (mut e, coef) = match designs {
-                    None => (crossfit_predict(self.base, first), first.clone()),
-                    Some(designs) => {
-                        let start = starts.and_then(|s| s[c].as_deref());
-                        let fit = crossfit_propensity(&a, start, designs, &self.params.logit);
-                        (fit.e, fit.coef)
-                    }
-                };
-                e.iter_mut().for_each(|v| *v = v.clamp(clip, 1.0 - clip));
-                let ess = arm_ess(&a, &e);
-                let contrast =
-                    (ess >= self.params.min_ess).then(|| hajek_contrast(self.input.y, &a, &e));
+                let contrast = self
+                    .estimable(&x)
+                    .then(|| aipw_contrast(self.input.y, &x.a, &x.e, (m, m), &x.keep));
                 BreakPointFit {
                     contrast,
-                    coef: Some(coef),
-                    ess,
+                    smd: self.confounders.imbalance(&x.a, &x.e, &x.keep),
+                    coef: Some(x.coef),
+                    ess: x.ess,
+                    trimmed: x.trimmed,
+                    kept: x.kept as f64,
                 }
             })
             .collect();
@@ -328,6 +433,9 @@ impl<'a> Ctx<'a> {
                     z,
                     weight,
                     ess: f.ess,
+                    trimmed: f.trimmed,
+                    kept: f.kept,
+                    smd: f.smd,
                 }
             })
             .collect();
@@ -348,29 +456,29 @@ impl<'a> Ctx<'a> {
     /// predictions' designs, built once.
     fn round(&self, effects: &[&Effect], starts: &[Starts]) -> (RoundStats, Vec<Starts>) {
         let p = self.p();
-        let vanishes = |j: usize| effects.iter().all(|e| e.pred.vanishes[j]);
+        let vanishes = |j: usize| own_term_vanishes(effects, j);
         let full = (!effects.is_empty() && (0..p).any(vanishes)).then(|| {
-            let totals: Vec<&[f64]> = effects.iter().map(|e| e.pred.total.as_slice()).collect();
-            self.base.with_etas(&totals, self.params.max_eta_levels)
+            let designs = self.full_designs(effects);
+            let m = self.outcome.shared(&self.response, &designs);
+            (designs, m)
         });
         let (fits, coefs): (Vec<PeakFit>, Vec<Starts>) = (0..p)
             .into_par_iter()
             .map(|j| {
                 if effects.is_empty() {
-                    return self.fit_peak(j, None, None);
+                    return self.fit_peak(j, None, None, &self.m_base);
                 }
                 let own;
-                let designs = if vanishes(j) {
-                    full.as_ref().expect("built when a term vanishes")
+                let (designs, m) = if vanishes(j) {
+                    let (d, m) = full.as_ref().expect("built when a term vanishes");
+                    (d, m.as_slice())
                 } else {
-                    let peak = self.input.peaks[j];
-                    let etas: Vec<Vec<f64>> =
-                        effects.iter().map(|e| e.pred.without(j, peak)).collect();
-                    let etas: Vec<&[f64]> = etas.iter().map(Vec::as_slice).collect();
-                    own = self.base.with_etas(&etas, self.params.max_eta_levels);
-                    &own
+                    let d = self.own_designs(j, effects);
+                    let m = self.outcome.shared(&self.response, &d);
+                    own = (d, m);
+                    (&own.0, own.1.as_slice())
                 };
-                self.fit_peak(j, Some(designs), Some(&starts[j]))
+                self.fit_peak(j, Some(designs), Some(&starts[j]), m)
             })
             .unzip();
         let mut selectable = vec![true; p];
@@ -380,6 +488,68 @@ impl<'a> Ctx<'a> {
             }
         }
         (round_stats(fits, selectable), coefs)
+    }
+
+    /// The designs with every effect's full prediction as a factor.
+    fn full_designs(&self, effects: &[&Effect]) -> FoldDesigns {
+        let totals: Vec<&[f64]> = effects.iter().map(|e| e.pred.total.as_slice()).collect();
+        self.base.with_etas(&totals, self.params.max_eta_levels)
+    }
+
+    /// The designs of peak `j`: every effect's prediction without its own
+    /// term as a factor.
+    fn own_designs(&self, j: usize, effects: &[&Effect]) -> FoldDesigns {
+        let peak = self.input.peaks[j];
+        let etas: Vec<Vec<f64>> = effects.iter().map(|e| e.pred.without(j, peak)).collect();
+        let etas: Vec<&[f64]> = etas.iter().map(Vec::as_slice).collect();
+        self.base.with_etas(&etas, self.params.max_eta_levels)
+    }
+
+    /// Peak `j`'s effect in the reported round (adjusted for `effects`, with
+    /// the propensity coefficients `coefs` it fitted) with an expected
+    /// outcome per arm: its break points' AIPW contrasts merged,
+    /// `(theta, se)`.
+    fn arm_effect(&self, j: usize, effects: &[&Effect], coefs: &Starts) -> (f64, f64) {
+        let designs = (!effects.is_empty()).then(|| {
+            if own_term_vanishes(effects, j) {
+                self.full_designs(effects)
+            } else {
+                self.own_designs(j, effects)
+            }
+        });
+        let contrasts: Vec<Option<Contrast>> = (0..self.input.peaks[j].break_points.len())
+            .map(|c| {
+                let propensity = match (&designs, coefs[c].as_deref()) {
+                    (Some(d), Some(coef)) => Propensity::Fitted(d, coef),
+                    _ => Propensity::First,
+                };
+                let x = self.exposure(j, c, propensity)?;
+                if !self.estimable(&x) {
+                    return None;
+                }
+                let (mu1, mu0) = self.outcome.per_arm(
+                    &self.response,
+                    &x.a,
+                    designs.as_ref().unwrap_or(self.base),
+                );
+                Some(aipw_contrast(
+                    self.input.y,
+                    &x.a,
+                    &x.e,
+                    (&mu1, &mu0),
+                    &x.keep,
+                ))
+            })
+            .collect();
+        let merged = merge_break_points(
+            &contrasts.iter().map(Option::as_ref).collect::<Vec<_>>(),
+            self.w0,
+        );
+        if merged.var.is_finite() {
+            (merged.theta, merged.var.sqrt())
+        } else {
+            (f64::NAN, f64::NAN)
+        }
     }
 
     /// Single-effect selection from a round's Wald z.
@@ -444,14 +614,37 @@ impl<'a> Ctx<'a> {
             }
             // the reported round: every peak adjusted for every effect
             let refs: Vec<&Effect> = effects.iter().collect();
-            history.push(self.round(&refs, &first_starts).0);
+            let (stats, coefs) = self.round(&refs, &first_starts);
+            history.push(stats);
+            starts = coefs;
+        }
+
+        // the selected peaks' effects with an expected outcome per arm, in
+        // the reported round, on the propensities it fitted
+        let alpha: Vec<&[f64]> = effects.iter().map(|e| e.alpha.as_slice()).collect();
+        let pip = pip(&alpha, p);
+        let in_cs = |j: &usize| effects.iter().any(|e| e.cs.contains(j));
+        let selected: Vec<usize> = (0..p)
+            .filter(|j| pip[*j] >= self.params.arm_min_pip && in_cs(j))
+            .collect();
+        let refs: Vec<&Effect> = effects.iter().collect();
+        let (mut arm_theta, mut arm_se) = (vec![f64::NAN; p], vec![f64::NAN; p]);
+        let arm: Vec<(f64, f64)> = selected
+            .par_iter()
+            .map(|&j| self.arm_effect(j, &refs, &starts[j]))
+            .collect();
+        for (&j, (t, s)) in selected.iter().zip(arm) {
+            arm_theta[j] = t;
+            arm_se[j] = s;
         }
 
         let (alpha, credible_sets): (Vec<Vec<f64>>, Vec<Vec<usize>>) =
             effects.into_iter().map(|e| (e.alpha, e.cs)).unzip();
         FineMap {
             history,
-            pip: pip(&alpha, p),
+            pip,
+            arm_theta,
+            arm_se,
             alpha,
             credible_sets,
             cutoff: self.cutoff,
@@ -461,11 +654,11 @@ impl<'a> Ctx<'a> {
 }
 
 /// The effective cells of the thinner arm of exposure `a` under inverse
-/// propensity weights `1 / e` (exposed) and `1 / (1 - e)` (not):
-/// `(sum w)^2 / sum w^2` per arm.
-fn arm_ess(a: &[bool], e: &[f64]) -> f64 {
+/// propensity weights `1 / e` (exposed) and `1 / (1 - e)` (not), over the
+/// cells `keep`: `(sum w)^2 / sum w^2` per arm.
+fn arm_ess(a: &[bool], e: &[f64], keep: &[bool]) -> f64 {
     let mut s = [[0.0; 2]; 2];
-    for (&ai, &ei) in a.iter().zip(e) {
+    for ((&ai, &ei), _) in a.iter().zip(e).zip(keep).filter(|(_, &k)| k) {
         let w = if ai { 1.0 / ei } else { 1.0 / (1.0 - ei) };
         let arm = &mut s[usize::from(ai)];
         arm[0] += w;
@@ -474,6 +667,32 @@ fn arm_ess(a: &[bool], e: &[f64]) -> f64 {
     s.iter()
         .map(|[sw, sw2]| if *sw2 > 0.0 { sw * sw / sw2 } else { 0.0 })
         .fold(f64::INFINITY, f64::min)
+}
+
+/// Whether every effect's term of peak `j` vanishes at the coding's
+/// precision: its designs are then the full predictions'.
+fn own_term_vanishes(effects: &[&Effect], j: usize) -> bool {
+    effects.iter().all(|e| e.pred.vanishes[j])
+}
+
+/// The fewest kept cells (`keep`) in an arm of exposure `a` over the
+/// training folds: all cells less each fold's `test` cells.
+pub(super) fn fewest_kept(a: &[bool], keep: &[bool], test: &[Vec<usize>]) -> usize {
+    let count = |cells: &mut dyn Iterator<Item = usize>| {
+        let mut n = [0usize; 2];
+        cells
+            .filter(|&i| keep[i])
+            .for_each(|i| n[usize::from(a[i])] += 1);
+        n
+    };
+    let total = count(&mut (0..a.len()));
+    test.iter()
+        .map(|t| {
+            let held = count(&mut t.iter().copied());
+            (total[0] - held[0]).min(total[1] - held[1])
+        })
+        .min()
+        .unwrap_or(0)
 }
 
 /// `alpha_j ∝ exp(z_j^2 / 2)` over the selectable peaks (the uniform prior
@@ -505,7 +724,7 @@ fn credible_set(alpha: &[f64], coverage: f64) -> Vec<usize> {
 }
 
 /// `PIP_j = 1 - prod_l (1 - alpha_lj)`.
-fn pip(alpha: &[Vec<f64>], p: usize) -> Vec<f64> {
+fn pip(alpha: &[&[f64]], p: usize) -> Vec<f64> {
     (0..p)
         .map(|j| {
             let log_excl: f64 = alpha.iter().map(|a| (1.0 - a[j]).max(1e-15).ln()).sum();
@@ -567,9 +786,10 @@ fn validate(input: &GeneInput, confounders: &Confounders, params: &FineMapParams
     );
     ensure!(input.y.population_std_dev() > 0.0, "expression is constant");
     ensure!(
-        params.clip > 0.0 && params.clip < 0.5,
-        "clip must be in (0, 0.5)"
+        params.trim > 0.0 && params.trim < 0.5,
+        "trim must be in (0, 0.5)"
     );
+    ensure!(params.min_kept >= 1, "min_kept must be at least 1");
     ensure!(params.min_ess >= 0.0, "min_ess must not be negative");
     ensure!(
         params.coverage > 0.0 && params.coverage < 1.0,

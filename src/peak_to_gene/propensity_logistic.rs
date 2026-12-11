@@ -402,6 +402,14 @@ impl DenseCoding {
     }
 }
 
+/// `w`'s columns standardized over every row, as a design codes them (the
+/// constant ones left out).
+#[must_use]
+pub fn standardized(w: &DMatrix<f64>) -> DMatrix<f64> {
+    let all: Vec<usize> = (0..w.nrows()).collect();
+    DenseCoding::learn(w, &all).build(w, &all).remove_column(0)
+}
+
 /// The designs of every fold, on its training and its test rows, for one set
 /// of covariates: built once, shared by every exposure fitted on them.
 #[derive(Debug, Clone, PartialEq)]
@@ -452,6 +460,33 @@ impl FoldDesigns {
             folds: self.folds.clone(),
             designs,
         }
+    }
+
+    /// The folds the designs are on.
+    #[must_use]
+    pub fn folds(&self) -> &Folds {
+        &self.folds
+    }
+
+    /// Fold `f`'s factor columns (`eta`), as the expected outcome takes
+    /// them: on its training rows and on its test rows, each factor's
+    /// column per row as an index from 1 among the factor columns (0 the
+    /// reference level), and how many factor columns there are.
+    #[must_use]
+    pub fn factor_levels(&self, f: usize) -> (Vec<Vec<u32>>, Vec<Vec<u32>>, usize) {
+        let (xtr, xte) = &self.designs[f];
+        let pd = xtr.dense.ncols();
+        let shift = |d: &Design| -> Vec<Vec<u32>> {
+            d.levels
+                .iter()
+                .map(|lv| {
+                    lv.iter()
+                        .map(|&c| if c > 0 { c + 1 - pd as u32 } else { 0 })
+                        .collect()
+                })
+                .collect()
+        };
+        (shift(xtr), shift(xte), xtr.ncols - pd)
     }
 }
 
