@@ -12,10 +12,11 @@
 //!   away from `theta`;
 //! - `causal_effects`: each selected effect's credible set, with `alpha`;
 //! - `causal_break_points`: each peak's break points, with their effects,
-//!   ABF weights, the effective cells of the thinner arm, the fraction of
-//!   cells left out of the overlap (`trimmed`), the fraction of cells left
-//!   out that round 1 kept (`newly_trimmed`), the fewest kept cells in an
-//!   arm of a training fold (`kept`), and the largest weighted
+//!   ABF weights, the effective cells of the thinner arm
+//!   (`fewest_effective`), the share of cells outside the overlap (`outside_overlap`), the share of
+//!   all cells that left round 1's overlap (`left_overlap`), the fewest
+//!   cells in the overlap in an arm of a training fold
+//!   (`fewest_in_overlap`), and the largest weighted
 //!   standardized mean difference of a confounder between the arms
 //!   (`smd`);
 //! - `causal_genes`: per gene, its peaks, effects, rounds, cutoff, and why
@@ -248,8 +249,8 @@ fn write_break_points<'a>(
 ) -> anyhow::Result<()> {
     let mut rows = Rows::default();
     let (mut tau, mut theta, mut se, mut z) = (vec![], vec![], vec![], vec![]);
-    let (mut weight, mut ess, mut trimmed, mut smd) = (vec![], vec![], vec![], vec![]);
-    let (mut kept, mut newly_trimmed) = (vec![], vec![]);
+    let (mut weight, mut fewest_effective, mut smd) = (vec![], vec![], vec![]);
+    let (mut outside_overlap, mut left_overlap, mut fewest_in_overlap) = (vec![], vec![], vec![]);
     for (f, fm) in fits {
         for (j, cuts) in fm.last().break_points.iter().enumerate() {
             for (c, s) in cuts.iter().enumerate() {
@@ -259,10 +260,10 @@ fn write_break_points<'a>(
                 se.push(s.se as f32);
                 z.push(s.z as f32);
                 weight.push(s.weight as f32);
-                ess.push(s.ess as f32);
-                trimmed.push(s.trimmed as f32);
-                newly_trimmed.push(s.newly_trimmed as f32);
-                kept.push(s.kept as f32);
+                fewest_effective.push(s.fewest_effective as f32);
+                outside_overlap.push(s.outside_overlap as f32);
+                left_overlap.push(s.left_overlap as f32);
+                fewest_in_overlap.push(s.fewest_in_overlap as f32);
                 smd.push(s.smd as f32);
             }
         }
@@ -275,10 +276,10 @@ fn write_break_points<'a>(
             ("se".into(), Column::F32(&se)),
             ("z".into(), Column::F32(&z)),
             ("weight".into(), Column::F32(&weight)),
-            ("ess".into(), Column::F32(&ess)),
-            ("trimmed".into(), Column::F32(&trimmed)),
-            ("newly_trimmed".into(), Column::F32(&newly_trimmed)),
-            ("kept".into(), Column::F32(&kept)),
+            ("fewest_effective".into(), Column::F32(&fewest_effective)),
+            ("outside_overlap".into(), Column::F32(&outside_overlap)),
+            ("left_overlap".into(), Column::F32(&left_overlap)),
+            ("fewest_in_overlap".into(), Column::F32(&fewest_in_overlap)),
             ("smd".into(), Column::F32(&smd)),
         ]),
     )

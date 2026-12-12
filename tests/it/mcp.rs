@@ -528,8 +528,7 @@ fn a_causal_run_then_the_embedding_over_it() {
     let inputs = json!({"rna": rna, "atac": atac, "gene_coords": genes, "out": out});
 
     let mut p2g = inputs.clone();
-    p2g["flags"] =
-        json!({"cis-window": 10000, "num-pcs": 2, "min-arm": 5, "min-ess": 5, "min-kept": 5});
+    p2g["flags"] = json!({"cis-window": 10000, "num-pcs": 2, "min-arm": 5, "min-effective": 5, "min-in-overlap": 5});
     p2g["background"] = json!(false);
     let err = s
         .call("p2g_natto_run", {

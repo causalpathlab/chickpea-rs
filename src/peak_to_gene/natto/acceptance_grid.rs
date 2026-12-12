@@ -18,15 +18,16 @@
 //!   where the propensity is poor and the confounding nonlinear.
 //!
 //! Plus a positivity cell, a strong propensity whose tails are trimmed (a
-//! draw with fewer than natto's `min_kept` kept cells in an arm of a
-//! training fold is set aside, as natto sets the break point aside), and a
+//! draw with fewer than natto's `min_in_overlap` cells in the overlap in an
+//! arm of a training fold is set aside, as natto sets the break point
+//! aside), and a
 //! cell where the propensity and the expected outcome both miss the same
 //! interaction (`W2 W3`): no estimate built on them is right there, as the
 //! product of their errors does not shrink; it is reported, not asserted.
-//! The overlap contrast must keep the null calibrated in every other cell.
+//! The overlap contrast must in_overlap the null calibrated in every other cell.
 
 use super::effect_contrasts::{augmented_overlap_contrast, overlap_contrast, z_score, Contrast};
-use super::overlap_rule::fewest_kept;
+use super::overlap_rule::fewest_in_overlap;
 use super::selection_rounds::outcome_and_variance;
 use super::FineMapParams;
 use crate::peak_to_gene::expected_outcome::OutcomeParams;
@@ -37,35 +38,35 @@ use nalgebra::DMatrix;
 use rand::RngExt;
 
 /// AIPW contrast of outcome `y` between the exposed (`a`) and unexposed
-/// cells over the cells `keep`, with propensities `e` and expected outcomes
-/// `mu1`, `mu0` (the same slice for a shared one): the plain average
-/// effect, the grid's comparison. Its sandwich influence function, `e` and
-/// `mu` held fixed: `psi_i = (n / n_kept)(phi_i - theta)` on a kept cell, 0
-/// elsewhere.
+/// cells over the cells `in_overlap`, with propensities `e` and expected
+/// outcomes `mu1`, `mu0` (the same slice for a shared one): the plain
+/// average effect, the grid's comparison. Its sandwich influence function,
+/// `e` and `mu` held fixed: `psi_i = (n / n_overlap)(phi_i - theta)` on a
+/// cell in the overlap, 0 elsewhere.
 fn aipw_contrast(
     y: &[f64],
     a: &[bool],
     e: &[f64],
     (mu1, mu0): (&[f64], &[f64]),
-    keep: &[bool],
+    in_overlap: &[bool],
 ) -> Contrast {
     let n = y.len();
     let phi: Vec<f64> = (0..n)
         .map(|i| {
             let aug = mu1[i] - mu0[i];
-            match (keep[i], a[i]) {
+            match (in_overlap[i], a[i]) {
                 (false, _) => 0.0,
                 (true, true) => aug + (y[i] - mu1[i]) / e[i],
                 (true, false) => aug - (y[i] - mu0[i]) / (1.0 - e[i]),
             }
         })
         .collect();
-    let kept = keep.iter().filter(|&&k| k).count() as f64;
-    let theta = phi.iter().sum::<f64>() / kept;
+    let n_overlap = in_overlap.iter().filter(|&&k| k).count() as f64;
+    let theta = phi.iter().sum::<f64>() / n_overlap;
     let psi = (0..n)
         .map(|i| {
-            if keep[i] {
-                n as f64 / kept * (phi[i] - theta)
+            if in_overlap[i] {
+                n as f64 / n_overlap * (phi[i] - theta)
             } else {
                 0.0
             }
@@ -150,7 +151,7 @@ const CELLS: [Cell; 6] = [
 
 /// One draw's z (and effect) by each estimator: overlap, shared, per-arm,
 /// ipw; `None` when an arm keeps fewer cells in a training fold than natto's
-/// `min_kept`.
+/// `min_in_overlap`.
 fn draw(cell: Cell, n: usize, effect: f64, seed: u64) -> Option<[(f64, f64); 4]> {
     let mut r = rng(seed);
     let w = DMatrix::from_fn(n, 3, |_, _| normal(&mut r));
@@ -166,8 +167,8 @@ fn draw(cell: Cell, n: usize, effect: f64, seed: u64) -> Option<[(f64, f64); 4]>
     let designs = &c.designs;
     let e = crossfit_propensity(&a, None, designs, &LogitParams::default()).e;
     let rule = FineMapParams::default().overlap;
-    let (keep, _) = rule.kept_cells(&e);
-    if fewest_kept(&a, &keep, &designs.folds().test) < rule.min_kept {
+    let (in_overlap, _) = rule.cells_in_overlap(&e);
+    if fewest_in_overlap(&a, &in_overlap, &designs.folds().test) < rule.min_in_overlap {
         return None;
     }
     let response = c.outcome.response(&y);
@@ -176,10 +177,16 @@ fn draw(cell: Cell, n: usize, effect: f64, seed: u64) -> Option<[(f64, f64); 4]>
     let zero = vec![0.0; n];
     let z = |c: Contrast| (z_score(c.theta, c.ij_var()), c.theta);
     Some([
-        z(overlap_contrast(&y, &a, &e, (&m, &v), &keep)),
-        z(aipw_contrast(&y, &a, &e, (&m, &m), &keep)),
-        z(augmented_overlap_contrast(&y, &a, &e, (&mu1, &mu0), &keep)),
-        z(aipw_contrast(&y, &a, &e, (&zero, &zero), &keep)),
+        z(overlap_contrast(&y, &a, &e, (&m, &v), &in_overlap)),
+        z(aipw_contrast(&y, &a, &e, (&m, &m), &in_overlap)),
+        z(augmented_overlap_contrast(
+            &y,
+            &a,
+            &e,
+            (&mu1, &mu0),
+            &in_overlap,
+        )),
+        z(aipw_contrast(&y, &a, &e, (&zero, &zero), &in_overlap)),
     ])
 }
 

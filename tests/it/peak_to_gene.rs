@@ -14,9 +14,9 @@ pub fn run_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
         "2",
         "--min-arm",
         "5",
-        "--min-ess",
+        "--min-effective",
         "5",
-        "--min-kept",
+        "--min-in-overlap",
         "5",
     ];
     run_method(dir, write_fixture(dir), "natto", &[&natto, extra].concat())
@@ -74,34 +74,35 @@ fn peak_to_gene_writes_every_gene_and_cis_pair() {
         &[],
         &[
             "tau",
-            "ess",
+            "fewest_effective",
             "theta",
-            "kept",
-            "trimmed",
+            "fewest_in_overlap",
+            "outside_overlap",
             "smd",
-            "newly_trimmed",
+            "left_overlap",
         ],
     );
     assert_eq!(n[0].len(), common::N_GENES * common::PEAKS_PER_GENE);
     assert!(n[0].iter().all(|&t| t == 1.0), "one break point per peak");
     for (k, &theta) in n[2].iter().enumerate() {
-        let (ess, kept, trimmed, smd) = (n[1][k], n[3][k], n[4][k], n[5][k]);
-        let newly = n[6][k];
-        // below --min-ess or --min-kept, a break point is listed with no
-        // effect (--max-newly-trimmed is off by default); with no
-        // propensity, its diagnostics are NaN
+        let (effective, in_overlap, outside, smd) = (n[1][k], n[3][k], n[4][k], n[5][k]);
+        let left = n[6][k];
+        // below --min-effective or --min-in-overlap, a break point is
+        // listed with no effect (--max-left-overlap is off by default);
+        // with no propensity, its diagnostics are NaN
         assert_eq!(
             theta.is_finite(),
-            ess >= 5.0 && kept >= 5.0,
-            "ess {ess} kept {kept} newly trimmed {newly}"
+            effective >= 5.0 && in_overlap >= 5.0,
+            "effective {effective} in overlap {in_overlap} left overlap {left}"
+        );
+        // the cells that left the overlap are outside it
+        assert!(
+            left.is_nan() || left <= outside,
+            "left overlap {left}, outside {outside}"
         );
         assert!(
-            newly.is_nan() || newly <= trimmed,
-            "newly {newly} of {trimmed}"
-        );
-        assert!(
-            trimmed.is_nan() || (0.0..=1.0).contains(&trimmed),
-            "trimmed {trimmed}"
+            outside.is_nan() || (0.0..=1.0).contains(&outside),
+            "outside overlap {outside}"
         );
         assert!(smd.is_nan() || smd >= 0.0, "smd {smd}");
     }

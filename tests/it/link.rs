@@ -16,9 +16,9 @@ fn link_runs_both_steps_under_one_prefix() {
             "2",
             "--min-arm",
             "5",
-            "--min-ess",
+            "--min-effective",
             "5",
-            "--min-kept",
+            "--min-in-overlap",
             "5",
         ])
         .args(small())
