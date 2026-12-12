@@ -347,8 +347,12 @@ peak from its neighbours (pseudobulks would average it away).
 - **Selection.** Effects are selected one at a time, SuSiE-like: each
   round's softmax over the peaks' z gives an effect's credible set
   (`--coverage`), and the selected effects enter every other peak's
-  propensities, until no peak passes the cutoff (Bonferroni at 0.05 over
-  the gene's peaks, or `--cutoff`). Each peak gets a PIP.
+  propensities and expected outcome, until no peak passes the cutoff
+  (Bonferroni at 0.05 over the gene's peaks, or `--cutoff`). Each peak
+  gets a PIP. An effect enters as its predicted effect on expression
+  (each peak's effect sizes where it is open, weighted by its `alpha`),
+  a factor of up to 8 levels, the cells where none of its peaks is open
+  one of them.
 - **Confounders** (`natto`, and `ols --adjust`), per cell, never the embedding: log RNA and ATAC depth;
   batch; covariate shares (mito, ribo: `ln(1 + 10⁴ · share)` of the cell's
   whole expression); and, leaving the tested gene's chromosome out,

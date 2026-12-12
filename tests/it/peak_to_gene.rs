@@ -1,13 +1,15 @@
 //! `chickpea peak-to-gene <method>` as a user runs it, on the shared fixture.
 
 use crate::common::{
-    self, assert_ok, chickpea, write_fixture, write_fixture_with_background, write_gene_coords,
+    self, assert_ok, chickpea, write_fixture, write_fixture_with_background,
+    write_fixture_with_distinct_peaks, write_gene_coords,
 };
 use legume_numeric::matrix::parquet::read_table_columns;
 
-/// `chickpea peak-to-gene natto` on the fixture written to `dir`, with a
-/// window that reaches each gene's own two peaks only, then `extra`; the
-/// out prefix.
+/// `chickpea peak-to-gene natto` on the fixture written to `dir`,
+/// each gene's two peaks distinct,
+/// with a window that reaches each gene's own two peaks only,
+/// then `extra`; the out prefix.
 pub fn run_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
     let natto = [
         "--num-pcs",
@@ -19,7 +21,12 @@ pub fn run_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
         "--min-in-overlap",
         "5",
     ];
-    run_method(dir, write_fixture(dir), "natto", &[&natto, extra].concat())
+    run_method(
+        dir,
+        write_fixture_with_distinct_peaks(dir),
+        "natto",
+        &[&natto, extra].concat(),
+    )
 }
 
 /// `chickpea peak-to-gene {method}` on the fixture `(rna, atac)` already
@@ -283,7 +290,9 @@ fn the_embedding_takes_causal_links_as_its_prior() {
     assert!(!kept.is_empty(), "the fixture's peaks are causal");
 
     // the same prefix holds both runs
-    let embedded = common::run_embed_p2g(dir.path(), &["--links", &out]);
+    let fixture = write_fixture_with_distinct_peaks(dir.path());
+    let (mut cmd, embedded) = common::embed_p2g_cmd_on(dir.path(), fixture, &["--links", &out]);
+    assert_ok(&cmd.output().unwrap());
     assert_eq!(embedded, out);
     let (s, n) = read(&out, "links", &["gene", "peak"], &["abc"]);
     let pairs: std::collections::BTreeSet<(Box<str>, Box<str>)> =
@@ -317,7 +326,8 @@ fn view_shows_peak_to_gene_runs_as_marginal_rows() {
     use chickpea::view::data::{Measure, Run};
     let dir = tempfile::tempdir().unwrap();
     let out = run_p2g(dir.path(), &[]);
-    let ols = run_method(dir.path(), write_fixture(dir.path()), "ols", &[]);
+    let fixture = write_fixture_with_distinct_peaks(dir.path());
+    let ols = run_method(dir.path(), fixture, "ols", &[]);
     assert_eq!(ols, out, "one prefix holds both");
 
     let run = Run::open(std::slice::from_ref(&out)).unwrap();

@@ -161,21 +161,111 @@ fn backfitting_keeps_a_correct_selection() {
     assert_eq!(lead, vec![2, 15]);
 }
 
+/// A round's statistics with these `(theta, weight)` per break point of
+/// each peak, and nothing else.
+fn round_with(break_points: &[&[(f64, f64)]]) -> RoundStats {
+    let stats = |&(theta, weight): &(f64, f64)| BreakPointStats {
+        theta,
+        se: f64::NAN,
+        z: f64::NAN,
+        weight,
+        fewest_effective: f64::NAN,
+        outside_overlap: f64::NAN,
+        left_overlap: f64::NAN,
+        fewest_in_overlap: f64::NAN,
+        smd: f64::NAN,
+        set_aside: None,
+    };
+    let p = break_points.len();
+    RoundStats {
+        theta: vec![f64::NAN; p],
+        se: vec![f64::NAN; p],
+        z: vec![f64::NAN; p],
+        z_wald: vec![f64::NAN; p],
+        break_points: break_points
+            .iter()
+            .map(|b| b.iter().map(stats).collect())
+            .collect(),
+        selectable: vec![true; p],
+    }
+}
+
+/// `eta` is each selected peak's predicted effect, in the units of its
+/// exposures' effect sizes: `theta` where the peak is open, whatever its
+/// count, and each break point's weighted share at and above it.
 #[test]
-fn eta_leaves_out_the_peaks_own_term() {
+fn eta_is_the_predicted_effect_without_the_peaks_own_term() {
     // two cells: D = (1, 2) and (0, 0)
     let d = DMatrix::from_row_slice(2, 2, &[1.0, 2.0, 0.0, 0.0]);
     let c =
         Confounders::random_folds(&DMatrix::zeros(2, 0), 2, 1, OutcomeParams::default()).unwrap();
-    let peaks = peaks_of(&d, &[vec![1.0], vec![1.0]], &c, &FineMapParams::default()).unwrap();
+    let params = FineMapParams::default();
+    let peaks = peaks_of(&d, &[vec![1.0], vec![1.0]], &c, &params).unwrap();
     let refs: Vec<&PeakExposures> = peaks.iter().collect();
-    let pr = Prediction::new(&refs, 2, &[1.0, 1.0], &[0.5, 2.0]);
-    assert_eq!(pr.total, vec![4.5, 0.0]);
-    assert_eq!(pr.without(0, refs[0]), vec![4.0, 0.0]);
+    let one = round_with(&[&[(0.5, 1.0)], &[(2.0, 1.0)]]);
+    let pr = Prediction::new(&refs, 2, &[1.0, 1.0], &one);
+    assert_eq!(pr.total, vec![2.5, 0.0]);
+    assert_eq!(pr.without(0, refs[0]), vec![2.0, 0.0]);
     assert_eq!(pr.vanishes, vec![false, false]);
     // a negligible or unselected term vanishes
-    let tiny = Prediction::new(&refs, 2, &[1.0, 0.0], &[1e-9, 2.0]);
+    let tiny = Prediction::new(
+        &refs,
+        2,
+        &[1.0, 0.0],
+        &round_with(&[&[(1e-9, 1.0)], &[(2.0, 1.0)]]),
+    );
     assert_eq!(tiny.vanishes, vec![true, true]);
+    // break points 1 and 2 weighted 1/4 and 3/4: a count of 2 passes both
+    let peaks = peaks_of(&d, &[vec![1.0], vec![1.0, 2.0]], &c, &params).unwrap();
+    let refs: Vec<&PeakExposures> = peaks.iter().collect();
+    let two = round_with(&[&[(0.0, 1.0)], &[(1.0, 0.25), (2.0, 0.75)]]);
+    let pr = Prediction::new(&refs, 2, &[0.0, 0.5], &two);
+    assert_eq!(pr.total, vec![0.5 * (0.25 + 1.5), 0.0]);
+}
+
+/// A rarely open causal peak whose counts spread over 1..=9, and a proxy
+/// that shares its open cells 85% of the time: once the causal peak is
+/// selected, the adjustment for it must reach the proxy, so the proxy is
+/// not selected as a second effect. (With `eta` the count times the
+/// effect, its many values once fell into one quantile bin, and the proxy
+/// was selected.)
+#[test]
+fn a_selected_peak_with_spread_counts_still_adjusts_its_proxy() {
+    for seed in 0..3 {
+        let n = 2000;
+        let mut r = rng(100 + seed);
+        let w = DMatrix::from_fn(n, 1, |_, _| normal(&mut r));
+        let mut d = DMatrix::zeros(n, 5);
+        let mut y = vec![0.0; n];
+        for i in 0..n {
+            let open = r.random::<f64>() < 0.08;
+            if open {
+                d[(i, 0)] = f64::from(r.random_range(1..=9u8));
+            }
+            let proxy = if r.random::<f64>() < 0.85 {
+                open
+            } else {
+                r.random::<f64>() < 0.08
+            };
+            d[(i, 1)] = f64::from(u8::from(proxy));
+            for j in 2..5 {
+                d[(i, j)] = f64::from(u8::from(r.random::<f64>() < 0.1));
+            }
+            y[i] = 0.6 * f64::from(u8::from(open)) + 0.3 * w[(i, 0)] + normal(&mut r);
+        }
+        let bp = vec![vec![1.0]; 5];
+        let fm = run(&y, &d, &w, &bp, &FineMapParams::default()).unwrap();
+        // one effect holds the causal peak or its proxy, the first
+        let theirs: Vec<usize> = (0..fm.credible_sets.len())
+            .filter(|&l| fm.credible_sets[l].iter().any(|&j| j < 2))
+            .collect();
+        assert_eq!(theirs, [0], "seed {seed}: {:?}", fm.credible_sets);
+        assert!(
+            fm.credible_sets[0].contains(&0),
+            "seed {seed}: {:?}",
+            fm.credible_sets
+        );
+    }
 }
 
 #[test]

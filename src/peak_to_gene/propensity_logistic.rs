@@ -289,6 +289,43 @@ pub fn round6(x: f64) -> f64 {
     (x * 1e6).round() / 1e6
 }
 
+/// `runs` (distinct values, increasing, with their counts, `n` in all)
+/// grouped as [`FactorCoding::learn`] groups them: at most `k` groups
+/// `(lowest, highest, cells)`, in order.
+fn equal_cell_groups(runs: &[(f64, usize)], n: usize, k: usize) -> Vec<(f64, f64, usize)> {
+    let heavy = |c: usize| c * k > n;
+    let num_heavy = runs.iter().filter(|r| heavy(r.1)).count();
+    let light: usize = runs.iter().filter(|r| !heavy(r.1)).map(|r| r.1).sum();
+    // each heavy value holds more than n / k cells, so fewer than k are
+    let target = light as f64 / (k - num_heavy) as f64;
+    let mut groups: Vec<(f64, f64, usize)> = Vec::new();
+    let mut open: Option<(f64, f64, usize)> = None;
+    for &(x, c) in runs {
+        // a heavy value holds more than n / k >= target cells
+        if c as f64 >= target {
+            groups.extend(open.take());
+            groups.push((x, x, c));
+            continue;
+        }
+        let g = open.get_or_insert((x, x, 0));
+        g.1 = x;
+        g.2 += c;
+        if g.2 as f64 >= target {
+            groups.extend(open.take());
+        }
+    }
+    groups.extend(open);
+    while groups.len() > k {
+        let i = (0..groups.len() - 1)
+            .min_by_key(|&i| groups[i].2 + groups[i + 1].2)
+            .expect("more than k >= 2 groups");
+        let next = groups.remove(i + 1);
+        groups[i].1 = next.1;
+        groups[i].2 += next.2;
+    }
+    groups
+}
+
 /// How one `eta` column enters a design: a factor whose levels are the
 /// intervals between `cuts` (sorted). A value falls in level
 /// `#{cuts < value}`; level 0 is the reference and gets no column.
@@ -298,27 +335,28 @@ pub struct FactorCoding {
 }
 
 impl FactorCoding {
-    /// Levels learned from the training values. With at most `max_levels`
-    /// distinct values (rounded to 1e-6), each value is its own level and the
-    /// cut points are the midpoints between them, so an unseen test value maps
-    /// to the nearest seen one. Otherwise the levels are `max_levels` quantile
-    /// bins of the training values.
+    /// Levels learned from the training values (rounded to 1e-6). With at
+    /// most `max_levels` distinct values, each value is its own level.
+    /// Otherwise a value held by more than `1 / max_levels` of the cells (the
+    /// cells where no selected peak is open, say) is a level of its own, and
+    /// the other values are grouped into runs of about equal cells over the
+    /// levels left, a value holding a run's worth standing alone; adjacent
+    /// groups are then merged, the smallest pair first, down to
+    /// `max_levels`. The cut points are the midpoints between the groups, so
+    /// no level is empty and an unseen test value maps to the nearest seen
+    /// one.
     pub fn learn(train: impl Iterator<Item = f64>, max_levels: usize) -> Self {
         let k = max_levels.max(2);
         let mut v: Vec<f64> = train.map(round6).collect();
         v.sort_by(f64::total_cmp);
-        let steps = v.windows(2).filter(|w| w[0] < w[1]);
-        let cuts = if steps.clone().count() < k {
-            steps.map(|w| 0.5 * (w[0] + w[1])).collect()
+        // distinct values and their counts
+        let runs: Vec<(f64, usize)> = v.chunk_by(|a, b| a == b).map(|c| (c[0], c.len())).collect();
+        let groups: Vec<(f64, f64, usize)> = if runs.len() <= k {
+            runs.iter().map(|&(x, c)| (x, x, c)).collect()
         } else {
-            let mut c: Vec<f64> = (1..k)
-                .map(|b| v[(b * v.len() / k).min(v.len() - 1)])
-                .collect();
-            c.dedup();
-            // a cut at the minimum would leave level 0 empty
-            c.retain(|&x| x > v[0]);
-            c
+            equal_cell_groups(&runs, v.len(), k)
         };
+        let cuts = groups.windows(2).map(|g| 0.5 * (g[0].1 + g[1].0)).collect();
         Self { cuts }
     }
 
@@ -653,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn many_eta_values_fall_back_to_quantile_bins() {
+    fn many_eta_values_fall_into_groups_of_equal_cells() {
         let f = FactorCoding::learn((0..100).map(f64::from), 4);
         assert_eq!(f.ncols(), 3);
         assert_eq!(f.level(0.0), 0);
@@ -662,6 +700,57 @@ mod tests {
         let g = FactorCoding::learn([0.0, 0.5, 0.5, 1.0].into_iter(), 8);
         assert_eq!(g.ncols(), 2);
         assert_eq!((g.level(0.1), g.level(0.6), g.level(2.0)), (0, 1, 2));
+    }
+
+    /// Cells per level of `f` over `train`.
+    fn level_sizes(f: &FactorCoding, train: &[f64]) -> Vec<usize> {
+        let mut n = vec![0; f.ncols() + 1];
+        for &x in train {
+            n[f.level(x)] += 1;
+        }
+        n
+    }
+
+    /// Most cells closed: the closed cells' `eta` (0) is a level of its own,
+    /// and the open cells' values fill the other levels, whatever the sign
+    /// of the effect, a tied value among them alone too, and no level empty.
+    #[test]
+    fn a_mass_point_is_a_level_of_its_own() {
+        for sign in [1.0, -1.0] {
+            // 900 closed, 30 at one value, 9 others
+            let open = std::iter::repeat_n(0.1, 30).chain((2..=10).map(|v| f64::from(v) / 10.0));
+            let train: Vec<f64> = std::iter::repeat_n(0.0, 900)
+                .chain(open.map(|v| sign * v))
+                .collect();
+            let f = FactorCoding::learn(train.iter().copied(), 8);
+            let sizes = level_sizes(&f, &train);
+            assert!(
+                sizes.len() <= 8 && sizes.iter().all(|&c| c > 0),
+                "{sizes:?}"
+            );
+            assert!(sizes.contains(&900) && sizes.contains(&30), "{sizes:?}");
+            assert_ne!(f.level(sign * 0.2), f.level(sign * 1.0));
+        }
+        // a peak open in most cells: the closed cells still stand alone
+        let train: Vec<f64> = std::iter::repeat_n(1.0, 600)
+            .chain(std::iter::repeat_n(0.0, 300))
+            .chain((0..100).map(|i| 0.205 + f64::from(i) / 100.0))
+            .collect();
+        let f = FactorCoding::learn(train.iter().copied(), 8);
+        let sizes = level_sizes(&f, &train);
+        assert!(sizes.contains(&600) && sizes.contains(&300), "{sizes:?}");
+        // never more levels than asked for
+        let train: Vec<f64> = std::iter::repeat_n(0.0, 900)
+            .chain((1..=20).map(f64::from))
+            .chain((1..=20).map(|v| -f64::from(v)))
+            .collect();
+        for k in [2, 3, 8] {
+            let sizes = level_sizes(&FactorCoding::learn(train.iter().copied(), k), &train);
+            assert!(
+                sizes.len() <= k && sizes.iter().all(|&c| c > 0),
+                "{k}: {sizes:?}"
+            );
+        }
     }
 
     #[test]
