@@ -12,6 +12,7 @@
 //! not survive the fit; the planted links ([`planted_links`]) are the only
 //! ones, each with one effect in every cell type.
 
+pub mod covariate_confounders;
 pub mod joint_sampler;
 pub mod planted_links;
 pub mod reference_fit;

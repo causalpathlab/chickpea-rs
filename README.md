@@ -239,6 +239,21 @@ chickpea simulate --reference pbmc_3k_multiome.zarr.zip \
   disequilibrium does. Adjusting for the gene-only factors gains a little.
   A gene's link share is less than `--link-pve` where its other shares
   leave no room, and `--link-pve 0` plants no links.
+- **Covariate confounders.** With `--covariate-pve` (default 0: none, and
+  every other draw as without it), each gene set of
+  `--covariate-confounders` (default cycle, mito, ribo, stress: the
+  built-in sets `peak-to-gene natto --covariate` scores, one factor per
+  set, so cycle S and G2/M apart) gets a per-cell factor carrying that
+  share of the latent variance of its genes and of every peak within
+  `--covariate-peak-window` (100 kb) of one's TSS. It confounds those
+  genes' cis pairs as a cell-cycle or stress programme would: a run that
+  bins the covariates recovers it as well as the set's scores measure it.
+  In a five-chromosome simulation at `--covariate-pve 0.3`, the covariate
+  axis halved natto's false calls among those pairs (41 to 20 at BH 0.1),
+  which the expression PCs and LSI alone left; what remains is the scores'
+  noise (sets of 14 to 48 genes there, a score correlating 0.4 to 0.85 with
+  its factor). Sets with no gene among the simulated chromosomes (mito
+  without chrM) are left out; `simulation.json` lists the factors.
 - **Links.** A share of the genes with cis peaks (`--linked-fraction`) get
   `--causal-per-gene` causal peaks, at distances drawn from ENCODE-rE2G's
   enhancer–gene links, each raising expression or (`--positive-share`)
@@ -249,8 +264,9 @@ chickpea simulate --reference pbmc_3k_multiome.zarr.zip \
   `{out}.planted_links.parquet` (the truth: `beta` is the link's
   coefficient on the peak's depth-free latent), `{out}.true_confounders.parquet`
   (each cell's group, depth coordinates, confounders `conf_*`, and the
-  one-modality factors `atac_only_*` and `rna_only_*`: given the group,
-  depths and confounders, a null gene is independent of every peak) and `{out}.simulation.json` (with each kind of feature's
+  one-modality factors `atac_only_*` and `rna_only_*`, and the covariate
+  factors `covariate_<set>`: given the group, depths, confounders and
+  covariate factors, a null gene is independent of every peak) and `{out}.simulation.json` (with each kind of feature's
   mean variance shares). Simulate at least two chromosomes for
   `peak-to-gene natto`: its confounders come from the other chromosomes.
 

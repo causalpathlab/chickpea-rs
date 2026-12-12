@@ -77,6 +77,41 @@ fn confounders_tie_a_peak_and_a_gene() {
     assert!(count_corr(0.0).abs() < 0.05, "none {}", count_corr(0.0));
 }
 
+/// A covariate factor moves the features on it, peaks and genes alike, and
+/// is recorded per cell; with none, the cells are drawn as without it.
+#[test]
+fn a_covariate_factor_ties_its_features_and_is_recorded() {
+    // features: 0 and 1 peaks, 2 and 3 genes; the factor on peak 0, gene 2
+    let n = 4000;
+    let model = one_group(4);
+    let design = LatentDesign {
+        covariates: one_factor(4, 0.5, &[0, 2]),
+        ..LatentDesign::default()
+    };
+    let plan = LatentPlan::new(&model, &design, &[2, 3], &[0, 1], &[]);
+    let s = sample_cells(&plan, n, 4);
+    assert!(s.confounders.iter().all(|c| c.covariates.len() == 1));
+    let (rna, atac) = (dense(&s.rna, 2, n), dense(&s.atac, 2, n));
+    let truth: Vec<f64> = s.confounders.iter().map(|c| c.covariates[0]).collect();
+    let r = corr(&rna[0], &atac[0]);
+    assert!(r > 0.2, "on the factor {r}");
+    assert!(corr(&rna[0], &truth) > 0.4);
+    for (g, p) in [(0, 1), (1, 0), (1, 1)] {
+        let r = corr(&rna[g], &atac[p]);
+        assert!(r.abs() < 0.05, "gene {g} peak {p}: {r}");
+    }
+    let without = LatentDesign::default();
+    let none = LatentPlan::new(&model, &without, &[2, 3], &[0, 1], &[]);
+    let plain = sample_cells(&none, n, 4);
+    // the factor's own stream leaves every other draw as it was: the
+    // features off it keep their counts, cell by cell
+    assert_eq!(dense(&s.rna, 2, n)[1], dense(&plain.rna, 2, n)[1]);
+    assert_eq!(dense(&s.atac, 2, n)[1], dense(&plain.atac, 2, n)[1]);
+    for (a, b) in s.confounders.iter().zip(&plain.confounders) {
+        assert_eq!((a.group, a.depth), (b.group, b.depth));
+    }
+}
+
 #[test]
 fn modality_only_factors_stay_in_their_modality() {
     // features: 0 and 1 peaks, 2 and 3 genes
@@ -194,6 +229,31 @@ fn a_linked_genes_latent_has_unit_variance_and_the_links_their_share() {
     let s = plan.mean_shares().linked_genes;
     assert!(
         (s.total() - 1.0).abs() < 1e-12 && (s.link - 0.2).abs() < 1e-12,
+        "{s:?}"
+    );
+}
+
+/// The same with a covariate factor on the gene and one of its causal
+/// peaks: its overlap with the links counts, so the gene's latent keeps
+/// unit variance and its shares sum to 1.
+#[test]
+fn a_covariate_overlap_counts_in_the_link_cap() {
+    // features: 0 and 1 peaks, 2 their gene; a covariate on 0 and 2
+    let model = one_group(3);
+    let design = LatentDesign {
+        confounders: one_factor(3, 0.2, &[0, 1, 2]),
+        covariates: one_factor(3, 0.3, &[0, 2]),
+        link_pve: 0.4,
+        ..LatentDesign::default()
+    };
+    let planted = links(&[(0, 0, true), (0, 1, true)]);
+    let plan = LatentPlan::new(&model, &design, &[2], &[0, 1], &planted);
+    let draws: Vec<CellDraw> = (0..20_000).map(|j| draw_cell(&plan, 11, j)).collect();
+    let gene: Vec<f64> = draws.iter().map(|d| d.latent[0]).collect();
+    assert!((var(&gene) - 1.0).abs() < 0.04, "gene var {}", var(&gene));
+    let s = plan.mean_shares().linked_genes;
+    assert!(
+        (s.total() - 1.0).abs() < 1e-12 && s.covariates > 0.0 && s.own >= 0.0,
         "{s:?}"
     );
 }
