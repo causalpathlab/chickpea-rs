@@ -8,7 +8,7 @@ ways: `chickpea embed-peak-to-gene` learns a joint gene, peak and cell
 embedding and reads links off it (which cis peaks co-vary with a gene);
 `chickpea peak-to-gene <method>` links them by one of its methods: `natto`
 fine-maps each gene's cis peaks causally, on cells (which cis peaks drive
-it), and `scarlink`, `snapatac`, `snapatac2`, `archr`, `ols`, `corr`, `corr-bg` and `abc` score every cis pair
+it), and `scarlink`, `snapatac`, `snapatac2`, `ols`, `corr`, `corr-bg` and `abc` score every cis pair
 (see [Peak-to-gene](#peak-to-gene-links-by-method)). `chickpea link` runs
 `peak-to-gene natto`, then the embedding over its causal links.
 
@@ -188,8 +188,8 @@ Protocol on stdio:
 | `embed_p2g_run` | runs embed-peak-to-gene as a child `chickpea`, checked first, as a background job by default (follow it with `job_status` / `job_wait`); never writes over a run |
 | `embed_p2g_links` | a run's links, highest `score` first, for all genes or the ones named |
 | `embed_p2g_regroup` | a finished run's per-group tables for other cell groups, as `chickpea regroup` |
-| `p2g_{method}_flags`, `p2g_{method}_run` | the same for each peak-to-gene method (`natto`, `scarlink`, `snapatac`, `snapatac2`, `archr`, `ols`, `corr`, `corr_bg`, `abc`) |
-| `p2g_links` | a peak-to-gene run's links, the best first: natto's by `pip`, the others' by `\|z\|` (`snapatac`: positive `z`; `archr`: positive `score`; `abc`, `scarlink`, `snapatac2`: `\|score\|`); the method from the file given, or `method` |
+| `p2g_{method}_flags`, `p2g_{method}_run` | the same for each peak-to-gene method (`natto`, `scarlink`, `snapatac`, `snapatac2`, `ols`, `corr`, `corr_bg`, `abc`) |
+| `p2g_links` | a peak-to-gene run's links, the best first: natto's by `pip`, the others' by `\|z\|` (`snapatac`: positive `z`; `abc`, `scarlink`, `snapatac2`: `\|score\|`); the method from the file given, or `method` |
 | `link_flags`, `link_run` | the same for `chickpea link` (read its links with `p2g_links` and `embed_p2g_links`) |
 | `view_open` | opens a run to look at: its genes, peaks and cell groups |
 | `view_genome` | the genes ranked genome-wide, as a figure (PNG or text) and a table; `summary: effect` for natto's or ols's effect sizes, `width` and `height` for the figure's size |
@@ -268,7 +268,6 @@ estimator's alone:
 | `scarlink` | SCARlink's gene model (Mitra et al., *Nat Genet* 2024) | `{out}.scarlink_links.parquet` |
 | `snapatac` | SnapATAC's logistic regression of each binarized peak on expression (Fang et al., *Nat Commun* 2021) | `{out}.snapatac_links.parquet` |
 | `snapatac2` | SnapATAC2's elastic net of expression on every cis peak at once (Zhang et al., *Nat Methods* 2024) | `{out}.snapatac2_links.parquet` |
-| `archr` | ArchR's correlation over kNN groups of cells in its IterativeLSI (Granja et al., *Nat Genet* 2021) | `{out}.archr_links.parquet` |
 | `ols` | least squares on each peak (`--adjust`: and natto's confounders) | `{out}.ols_links.parquet` |
 | `corr` | Pearson correlation over cells | `{out}.corr_links.parquet` |
 | `corr-bg` | that against matched background peaks, as Signac's `LinkPeaks` | `{out}.corr_bg_links.parquet` |
@@ -382,12 +381,12 @@ all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`:
 | `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds`, `cutoff`, and why it was `skipped` |
 | `causal_rounds` | with `--write-rounds`: every round's estimates |
 
-### Scored links: scarlink, snapatac, snapatac2, archr, ols, corr, corr-bg, abc
+### Scored links: scarlink, snapatac, snapatac2, ols, corr, corr-bg, abc
 
 The other methods score every cis pair whose peak is open in some cell.
 Their table, `{out}.{method}_links.parquet`, has per pair `gene`, `peak`,
-`distance`, `score` and `z`, for `scarlink` and `snapatac2` the gene's
-`fit`, and for `archr` its `fdr`, `var_q_atac`, `var_q_rna` and `called`:
+`distance`, `score` and `z`, and for `scarlink` and `snapatac2` the gene's
+`fit`:
 
 | Method | `score` | `z` |
 |--------|---------|-----|
@@ -398,7 +397,6 @@ Their table, `{out}.{method}_links.parquet`, has per pair `gene`, `peak`,
 | `scarlink` | SCARlink's model (Mitra et al., *Nat Genet* 2024): mean absolute Shapley value of the peak | standardized over the gene's peaks |
 | `snapatac` | SnapATAC's model (Fang et al., *Nat Commun* 2021): logistic coefficient of expression (`log1p` per 10⁴) on the peak binarized | its Wald z |
 | `snapatac2` | SnapATAC2's model (Zhang et al., *Nat Methods* 2024): the peak's elastic-net coefficient, the gene's expression on all its cis peaks' counts | — |
-| `archr` | ArchR's model (Granja et al., *Nat Genet* 2021): Pearson correlation of the gene's and the peak's normalized counts over kNN groups of cells | its t test's, as a signed normal score |
 
 `scarlink` follows SCARlink's gene model over the gene's cis peaks in place
 of its 500 bp tiles. A quarter of the cells is held out, and a gene zero in
@@ -462,44 +460,6 @@ scikit-learn gives it. The fit runs to convergence, where scikit-learn's
 default tolerance can stop short (by up to 0.003 in a coefficient). Its
 `add_cor_scores` (Spearman correlation) is close to `corr` and is not a
 separate method.
-
-`archr` follows ArchR's `addPeak2GeneLinks` and `getPeak2GeneLinks` with
-their defaults (ArchR master, 6feec35). The cells are first reduced as
-`addIterativeLSI` reduces them, in two rounds. Round 1 takes the 25,000
-peaks with the most counts, after the 2,500 with the most when more than
-56,250 peaks have a count. Their LSI binarizes the counts, scales each cell
-to its open peaks and each peak by the inverse of its share of cells open,
-takes `log(10^4 x + 1)`, and keeps 30 singular vectors (legume-numeric's
-randomized SVD, where ArchR runs `irlba`). Cells at the 2% and 98%
-quantiles of open peaks or past them are projected onto the fit, not
-fitted. Each cell is z-scored across its 30 coordinates, and the dimensions
-correlated with `log10(depth + 1)` past 0.75 are left out. The cells are
-clustered as Seurat clusters them: a shared-nearest-neighbour graph of 20
-neighbours, pruned below 1/15, and Louvain at resolution 2, best of 10
-starts. Then clusters of cells with depth bias are reassigned, clusters
-under 5 cells are reassigned, and clusters over 6 are merged by complete
-linkage. Round 2 takes the 25,000 peaks most variable across the clusters'
-normalized summed counts, of the 500,000 with the most counts, and its LSI
-gives every cell's dimensions. Over 10,000 cells, round 1 runs on 10,000
-drawn across the samples in proportion; under 500, no cell is drawn, left
-out as an outlier, or tested for bias, as ArchR.
-
-Then, as `addPeak2GeneLinks`: 500 cells are drawn as seeds, each with its
-100 nearest cells (itself first), and a group sharing more than 80 cells
-with an earlier kept group is dropped. Each group's summed counts of every
-gene and every peak are scaled to 10⁴ of the group's total, and
-`log2(x + 1)`. A pair's `score` is the Pearson correlation of its gene and
-its peak over the groups, and `z` its two-sided t test's p on `groups − 2`
-degrees of freedom, as a signed normal score. Over every pair, `fdr` is
-the Benjamini–Hochberg FDR. `var_q_atac` and `var_q_rna` are the quantiles
-of the peak's and the gene's variance over the groups among every peak's
-and every gene's. `called` is 1 for ArchR's default link: correlation at
-least 0.45, `fdr` at most 10⁻⁴, and both quantiles over 0.25. Its links
-rank by the correlation where positive, as ArchR calls only those. ArchR links peaks within
-250 kb of the gene's start; here, the shared cis pairs. Depth here is the
-cell's counts in peaks, where ArchR counts fragments. ArchR's groups need
-cells: with 100-cell groups overlapping in at most 80 cells, a few hundred
-cells leave too few groups to correlate over, and the run stops.
 
 ```bash
 chickpea p2g scarlink --rna sim.rna.zarr.zip --atac sim.atac.zarr.zip \

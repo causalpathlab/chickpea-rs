@@ -12,8 +12,8 @@ use crate::peak_to_gene::pair_scores::{self, method_of};
 use crate::peak_to_gene::{NattoArgs, ScoredMethod};
 use crate::run_record::tidy;
 use crate::steps::{
-    self, not_over, takes_path, Step, EMBED_P2G, LINK, P2G_ABC, P2G_ARCHR, P2G_CORR, P2G_CORR_BG,
-    P2G_NATTO, P2G_OLS, P2G_SCARLINK, P2G_SNAPATAC, P2G_SNAPATAC2, REGROUP,
+    self, not_over, takes_path, Step, EMBED_P2G, LINK, P2G_ABC, P2G_CORR, P2G_CORR_BG, P2G_NATTO,
+    P2G_OLS, P2G_SCARLINK, P2G_SNAPATAC, P2G_SNAPATAC2, REGROUP,
 };
 use anyhow::Context;
 use legume_mcp::cli::{check, describe, find, settable, to_argv};
@@ -84,10 +84,9 @@ either as PDF or PNG.\n\
 Peak-to-gene links by one method each, on the same inputs: `p2g_natto_run` \
 fine-maps each gene's cis peaks on cells (causal links: theta, se, z, pip, \
 effect), and `p2g_scarlink_run`, `p2g_snapatac_run`, `p2g_snapatac2_run`, \
-`p2g_archr_run`, `p2g_ols_run`, `p2g_corr_run`, `p2g_corr_bg_run` and `p2g_abc_run` \
-score every cis pair by SCARlink's gene model, SnapATAC's logistic regression of the \
-binarized peak on expression, SnapATAC2's elastic net, ArchR's correlation over kNN \
-groups of cells, least squares (on the confounders with `adjust`), correlation, \
+`p2g_ols_run`, `p2g_corr_run`, `p2g_corr_bg_run` and `p2g_abc_run` score every \
+cis pair by SCARlink's gene model, SnapATAC's logistic regression of the \
+binarized peak on expression, SnapATAC2's elastic net, least squares (on the confounders with `adjust`), correlation, \
 correlation against matched background peaks, and the ABC contact share (score, z); each step's \
 flags from its `_flags` tool. `p2g_links` reads any of their links, the best \
 first. `link_run` runs peak-to-gene natto, then embed-peak-to-gene with its \
@@ -194,16 +193,6 @@ const P2G_SNAPATAC2_RUN: Runnable = scored_runnable!(
      over the cells of paired RNA and ATAC counts; each pair's coefficient, the gene's R² \
      as its fit, no z"
 );
-const P2G_ARCHR_RUN: Runnable = scored_runnable!(
-    P2G_ARCHR,
-    "archr",
-    ScoredMethod::Archr,
-    "Cis links by ArchR's model: chickpea peak-to-gene archr, ArchR's addPeak2GeneLinks: \
-     cells grouped into up to 500 overlapping kNN groups of 100 in ArchR's IterativeLSI, \
-     and each pair's Pearson correlation of the groups' normalized counts (score), its t \
-     test as a signed z, fdr over every pair, var_q_atac, var_q_rna, and called \
-     (ArchR's default link: correlation >= 0.45, fdr <= 1e-4, variance quantiles > 0.25)"
-);
 const P2G_OLS_RUN: Runnable = scored_runnable!(
     P2G_OLS,
     "ols",
@@ -252,13 +241,12 @@ const LINK_RUN: Runnable = Runnable {
 };
 
 /// The steps an agent runs.
-const RUNNABLE: [&Runnable; 11] = [
+const RUNNABLE: [&Runnable; 10] = [
     &EMBED_RUN,
     &P2G_NATTO_RUN,
     &P2G_SCARLINK_RUN,
     &P2G_SNAPATAC_RUN,
     &P2G_SNAPATAC2_RUN,
-    &P2G_ARCHR_RUN,
     &P2G_OLS_RUN,
     &P2G_CORR_RUN,
     &P2G_CORR_BG_RUN,
@@ -902,7 +890,6 @@ mod tests {
             (&P2G_SCARLINK_RUN, ScoredMethod::Scarlink),
             (&P2G_SNAPATAC_RUN, ScoredMethod::SnapAtac),
             (&P2G_SNAPATAC2_RUN, ScoredMethod::SnapAtac2),
-            (&P2G_ARCHR_RUN, ScoredMethod::Archr),
             (&P2G_OLS_RUN, ScoredMethod::Ols),
             (&P2G_CORR_RUN, ScoredMethod::Corr),
             (&P2G_CORR_BG_RUN, ScoredMethod::CorrBg),

@@ -52,7 +52,6 @@ fn gene_data<'a>(
     GeneData {
         gene: 0,
         y_log: y,
-        expression: None,
         peaks,
         abc,
         features,
@@ -208,10 +207,6 @@ fn snapatac_calls_only_a_positive_z_a_link() {
     assert_eq!(value(ScoredMethod::SnapAtac, -4.0), 0.0);
     assert_eq!(value(ScoredMethod::SnapAtac, 4.0), 4.0);
     assert!(value(ScoredMethod::SnapAtac, f64::NAN).is_nan());
-    // ArchR calls only a positive correlation a link
-    let archr = ScoredMethod::Archr.links_called_by();
-    assert_eq!(archr.link_value(-0.9, -4.0), 0.0);
-    assert_eq!(archr.link_value(0.5, 4.0), 0.5);
     assert!(ScoredMethod::Ols.score_has_standard_error());
     assert!(ScoredMethod::SnapAtac.score_has_standard_error());
     assert!(!ScoredMethod::Corr.score_has_standard_error());

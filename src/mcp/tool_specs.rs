@@ -128,7 +128,7 @@ pub(super) fn specs() -> Vec<ToolSpec> {
              (joint Wald), pip, and effect (the credible set holding the peak, -1 for none). \
              The other methods': gene, peak, distance, score and z (scarlink's and \
              snapatac2's fit too), highest |z| first (snapatac: highest positive z, its test \
-             one-sided; archr: highest positive score; abc, scarlink and snapatac2: highest |score|). With genes, only theirs. \
+             one-sided; abc, scarlink and snapatac2: highest |score|). With genes, only theirs. \
              Also the number of pairs in the run and of those matched.",
             json!({
                 "type": "object",

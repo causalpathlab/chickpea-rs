@@ -14,8 +14,6 @@ use rayon::prelude::*;
 
 /// Columns read at a time.
 const BLOCK: usize = 1024;
-/// About this many nonzeros read at a time by each thread of `map_rows`.
-const NONZEROS_PER_CHUNK: f64 = 2_097_152.0;
 /// Expression is counts per this many of a cell's RNA counts (and TF-IDF
 /// scaled alike).
 const SCALE: f64 = 1e4;
@@ -217,30 +215,6 @@ impl<'a> CellCounts<'a> {
             .collect()
     }
 
-    /// Each of `rows`' counts in the kept cells, as `f` maps them, in order:
-    /// read in parallel, in chunks of about 2^21 nonzeros.
-    pub fn map_rows<T: Send>(
-        &self,
-        rows: &[usize],
-        f: impl Fn(&SparseCounts) -> T + Sync,
-    ) -> anyhow::Result<Vec<T>> {
-        let mut chunks = Vec::new();
-        let (mut start, mut nonzeros) = (0, 0.0);
-        for (k, &r) in rows.iter().enumerate() {
-            nonzeros += self.row_open[r];
-            if nonzeros >= NONZEROS_PER_CHUNK {
-                chunks.push(&rows[start..=k]);
-                (start, nonzeros) = (k + 1, 0.0);
-            }
-        }
-        chunks.push(&rows[start..]);
-        let parts = chunks
-            .into_par_iter()
-            .map(|chunk| Ok(self.rows(chunk)?.iter().map(&f).collect::<Vec<T>>()))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(parts.into_iter().flatten().collect())
-    }
-
     /// A gene's expression in every kept cell, from its counts.
     #[must_use]
     pub fn expression(&self, gene: &SparseCounts) -> Vec<f64> {
@@ -249,12 +223,6 @@ impl<'a> CellCounts<'a> {
             y[i] = self.normalized(i, v);
         }
         y
-    }
-
-    /// Each kept cell's RNA counts.
-    #[must_use]
-    pub fn rna_depths(&self) -> &[f64] {
-        &self.rna_depth
     }
 
     /// Each kept cell's ATAC counts.
