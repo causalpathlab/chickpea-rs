@@ -150,15 +150,30 @@ fn break_points_of_counts_find_the_peak() {
 #[test]
 fn backfitting_keeps_a_correct_selection() {
     let sim = simulate(3000, 20, 10, &[(2, 0.5), (15, -0.5)], false, 16);
-    let params = FineMapParams {
-        backfit_sweeps: 2,
-        ..FineMapParams::default()
-    };
-    let fm = fine_map(&sim, &params);
-    assert!(fm.backfit_sweeps_run >= 1);
+    let fm = fine_map(&sim, &FineMapParams::default());
+    assert!(fm.backfit_sweeps_run >= 1 && fm.backfit_settled);
     let mut lead: Vec<usize> = fm.credible_sets.iter().map(|cs| cs[0]).collect();
     lead.sort_unstable();
     assert_eq!(lead, vec![2, 15]);
+}
+
+/// A lone effect has nothing to backfit: its round without it is round 1,
+/// which selected it. The fine-mapping is the forward rounds', unchanged.
+#[test]
+fn a_lone_effect_skips_backfitting() {
+    let sim = simulate(3000, 20, 10, &[(4, 0.5)], false, 17);
+    let fm = fine_map(&sim, &FineMapParams::default());
+    assert_eq!(fm.credible_sets.len(), 1);
+    assert_eq!((fm.backfit_sweeps_run, fm.backfit_settled), (0, true));
+    // round 1, then the round adjusted for the one effect
+    assert_eq!(fm.history.len(), 2);
+    let once = FineMapParams {
+        backfit_sweeps: 1,
+        ..FineMapParams::default()
+    };
+    let again = fine_map(&sim, &once);
+    assert_eq!(again.pip, fm.pip);
+    assert_eq!(again.last().theta, fm.last().theta);
 }
 
 /// A round's statistics with these `(theta, weight)` per break point of
@@ -325,6 +340,11 @@ fn bad_inputs_are_errors() {
         ..FineMapParams::default()
     };
     assert!(err(run(&y, &d, &w, &bp, &arm0)).contains("min_arm"));
+    let no_backfit = FineMapParams {
+        backfit_sweeps: 0,
+        ..FineMapParams::default()
+    };
+    assert!(err(run(&y, &d, &w, &bp, &no_backfit)).contains("backfitting"));
     let nan = DMatrix::from_element(20, 1, f64::NAN);
     assert!(err(run(&y, &nan, &w, &bp, &default)).contains("non-finite"));
 }

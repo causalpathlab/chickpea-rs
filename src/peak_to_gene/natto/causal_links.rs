@@ -121,7 +121,7 @@ pub struct GeneFit {
     pub distance: Vec<i64>,
     /// Each peak's break points.
     pub break_points: Vec<Vec<f64>>,
-    /// Rounds run.
+    /// Rounds run, backfitting's included.
     pub n_rounds: usize,
     /// The fine-mapping (its history only the reported round, unless rounds
     /// are kept), or why the gene was skipped.
@@ -296,6 +296,22 @@ fn write_genes(
     let gene_idx: Vec<i32> = fits.iter().map(|f| f.gene as i32).collect();
     let n_peaks: Vec<i32> = fits.iter().map(|f| f.peaks.len() as i32).collect();
     let n_rounds: Vec<i32> = fits.iter().map(|f| f.n_rounds as i32).collect();
+    let backfit_sweeps: Vec<i32> = fits
+        .iter()
+        .map(|f| {
+            f.outcome
+                .as_ref()
+                .map_or(0, |fm| fm.backfit_sweeps_run as i32)
+        })
+        .collect();
+    let backfit_settled: Vec<i32> = fits
+        .iter()
+        .map(|f| {
+            f.outcome
+                .as_ref()
+                .map_or(0, |fm| i32::from(fm.backfit_settled))
+        })
+        .collect();
     let n_effects: Vec<i32> = fits
         .iter()
         .map(|f| {
@@ -321,6 +337,8 @@ fn write_genes(
             ("n_peaks".into(), Column::I32(&n_peaks)),
             ("n_effects".into(), Column::I32(&n_effects)),
             ("n_rounds".into(), Column::I32(&n_rounds)),
+            ("backfit_sweeps".into(), Column::I32(&backfit_sweeps)),
+            ("backfit_settled".into(), Column::I32(&backfit_settled)),
             ("cutoff".into(), Column::F32(&cutoff)),
             ("skipped".into(), Column::Str(&skipped)),
         ],

@@ -21,8 +21,11 @@
 //! effect's predicted effect on expression (a factor of at most
 //! `max_eta_levels` levels). Expression is never residualized. Peaks
 //! in a credible set are not selected again; rounds stop
-//! when no selectable peak's |z| reaches the cutoff, and the last round's
-//! estimates, adjusted for every selected effect, are the ones reported.
+//! when no selectable peak's |z| reaches the cutoff. Backfitting then
+//! redoes each effect in turn from a round adjusted for the others only
+//! (dropped when no peak passes the cutoff), sweep by sweep until no
+//! credible set changes, and a last round's estimates, adjusted for every
+//! effect, are the ones reported.
 //!
 //! Round 1 refits nothing: each peak's propensities on `[1, W]` are fitted
 //! once per [`PeakExposures`] ([`Confounders::peak`]) and shared by every
@@ -75,7 +78,9 @@ pub struct FineMapParams {
     /// little weight.
     pub arm_min_pip: f64,
     pub logit: LogitParams,
-    /// Backfitting sweeps after the forward rounds (0 = off).
+    /// At most this many backfitting sweeps after the forward rounds (at
+    /// least 1; they stop early when no credible set changes), as fqtl-rs
+    /// NATTO's.
     pub backfit_sweeps: usize,
 }
 
@@ -92,7 +97,7 @@ impl Default for FineMapParams {
             max_eta_levels: 8,
             arm_min_pip: 0.1,
             logit: LogitParams::default(),
-            backfit_sweeps: 0,
+            backfit_sweeps: 5,
         }
     }
 }
@@ -169,7 +174,12 @@ pub struct FineMap {
     pub arm_theta: Vec<f64>,
     pub arm_se: Vec<f64>,
     pub cutoff: f64,
+    /// Backfitting sweeps run (0 with fewer than two effects: nothing to
+    /// redo).
     pub backfit_sweeps_run: usize,
+    /// The last sweep changed no credible set (true with fewer than two
+    /// effects); false when the sweeps ran out first.
+    pub backfit_settled: bool,
 }
 
 impl FineMap {
@@ -661,9 +671,17 @@ impl<'a> Ctx<'a> {
             starts = next;
         }
 
-        // backfitting: each effect redone with the others held fixed
+        // backfitting: each effect redone with the others held fixed (a
+        // lone effect's others are none: its round is round 1, which selected
+        // it, so there is nothing to redo)
         let mut sweeps_run = 0;
-        if self.params.backfit_sweeps > 0 && !effects.is_empty() {
+        let mut settled = effects.len() < 2;
+        if !settled {
+            // the last backfitting round's designs are the reported round's
+            // without its last effect (or all of them, that effect dropped):
+            // its coefficients start the reported round, as the forward
+            // rounds start each other
+            let mut last_coefs = first_starts.clone();
             for sweep in 1..=self.params.backfit_sweeps {
                 sweeps_run = sweep;
                 let mut changed = false;
@@ -675,7 +693,8 @@ impl<'a> Ctx<'a> {
                         .filter(|&(l, _)| l != r)
                         .map(|(_, e)| e)
                         .collect();
-                    let (stats, _) = self.round(&others, &first_starts);
+                    let (stats, coefs) = self.round(&others, &first_starts);
+                    last_coefs = coefs;
                     if max_selectable_z(&stats) < self.cutoff {
                         effects.remove(r);
                         history.push(stats);
@@ -689,12 +708,13 @@ impl<'a> Ctx<'a> {
                     r += 1;
                 }
                 if !changed {
+                    settled = true;
                     break;
                 }
             }
             // the reported round: every peak adjusted for every effect
             let refs: Vec<&Effect> = effects.iter().collect();
-            let (stats, coefs) = self.round(&refs, &first_starts);
+            let (stats, coefs) = self.round(&refs, &last_coefs);
             history.push(stats);
             starts = coefs;
         }
@@ -729,6 +749,7 @@ impl<'a> Ctx<'a> {
             credible_sets,
             cutoff: self.cutoff,
             backfit_sweeps_run: sweeps_run,
+            backfit_settled: settled,
         }
     }
 }
@@ -835,6 +856,10 @@ fn validate(input: &GeneInput, confounders: &Confounders, params: &FineMapParams
     );
     ensure!(input.y.population_std_dev() > 0.0, "expression is constant");
     params.overlap.validate()?;
+    ensure!(
+        params.backfit_sweeps >= 1,
+        "backfitting is part of the fine-mapping: at least 1 sweep"
+    );
     ensure!(
         params.coverage > 0.0 && params.coverage < 1.0,
         "coverage must be in (0, 1)"
