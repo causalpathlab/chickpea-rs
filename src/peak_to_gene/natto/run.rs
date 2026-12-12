@@ -59,10 +59,14 @@ pub struct FineMapArgs {
     #[arg(
         long,
         default_value_t = 0.5,
-        help = "Prior weight that a round's effect is on none of the peaks (pi0, in [0, 1))",
-        long_help = "Prior weight pi0 that a round's effect is on none of the gene's peaks, in [0, 1).\n\
+        help = "Null prior pi0: a round's effect is on none of the peaks, in [0, 1); larger is sparser (0.5: even odds)",
+        long_help = "Null prior pi0: the prior probability that a round's effect is on none of the gene's peaks, in [0, 1).\n\
                      Each round weighs the peaks by Wakefield's ABF with prior (1 - pi0) / p each, beside pi0 for none,\n\
                      so the PIPs shrink by the evidence a round leaves for no effect.\n\
+                     A larger pi0 is a sparser prior: fewer calls, each surer.\n\
+                     A smaller one calls more, and PIPs near 0.5 then promise more than they hold.\n\
+                     A sparser prior does not remove a confounded pair with overwhelming evidence:\n\
+                     that is the confounders' work (--covariate), not the prior's.\n\
                      Credible sets are where the effect is, given that there is one."
     )]
     pub null_weight: f64,

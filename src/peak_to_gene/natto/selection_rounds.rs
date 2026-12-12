@@ -9,7 +9,7 @@
 //! when a break point is set aside). The rounds use one expected outcome for both arms, `m = E[Y | W, eta]`: under no effect it
 //! is each arm's, so a poor propensity does not inflate the null z. The
 //! contrast's variance is the one under no effect, from expression's
-//! cross-fitted variance about `m` on `[1, W]`. A peak's exposures are
+//! cross-fitted variance about each round's own `m`. A peak's exposures are
 //! merged by ABF weights and tested jointly by a Wald z. The peaks in a
 //! credible set with a PIP of at least `arm_min_pip` also get, as a check
 //! on the propensity, the same overlap-weighted effect from an expected
@@ -406,13 +406,9 @@ struct Ctx<'a> {
     /// The expected outcome on `[1, W]`: every peak's in round 1.
     m_base: Vec<f64>,
     /// Expression's variance about `m_base` at each cell's confounders,
-    /// cross-fitted: the overlap contrast's variance under no effect, in
-    /// every round. A later round's residuals are no larger, so this errs
-    /// conservative; the variance about each round's own `m` let a null
-    /// peak confounded with a selected one through a nonlinear propensity
-    /// pass the cutoff in 6% of genes, not 3.5% (the acceptance grid's
-    /// `null_peaks_stay_out_under_strong_confounding`), and gained no
-    /// recall on the simulated multiome.
+    /// cross-fitted: the overlap contrast's variance under no effect in
+    /// round 1. A later round fits its own, about its own `m` on its own
+    /// covariates ([`Ctx::outcome_on`]).
     v_base: Vec<f64>,
     cutoff: f64,
     /// ABF prior variance.
@@ -482,21 +478,40 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    /// The shared expected outcome of expression on `designs`.
-    fn outcome_on(&self, designs: &FoldDesigns) -> Vec<f64> {
-        self.outcome.shared_fits(designs).predict(&self.response)
+    /// The shared expected outcome of expression on `designs`, and
+    /// expression's variance about it there: the round's own variance under
+    /// no effect. Under strong nonlinear confounding (the acceptance grid's
+    /// `null_peaks_stay_out_under_strong_confounding`) a null peak passed
+    /// PIP 0.5 in 5 to 13 of 400 seeds with it (1.3-3.3%), against 4 to 11
+    /// with the variance on `W` alone; an earlier 6%, measured before the
+    /// ABF null weight, no longer holds. Three others were tried and must
+    /// not be again:
+    /// - on `W` alone, about round 1's `m`, in every round (before 0.8.31):
+    ///   it misses where `eta` puts the overlap. A null peak open only where
+    ///   a selected peak is open is tested on those cells, which can vary
+    ///   tenfold more than the average; its mean z² was 3.7.
+    /// - about round 1's `m`, on the round's covariates: it counts the
+    ///   selected effects' shift as noise, and found a second causal peak
+    ///   inside a selected one's open cells in 54 of 100 genes, not 94.
+    /// - each cell's own squared residual (the plain IJ): with few exposed
+    ///   cells expressing a mostly-zero gene, the estimate and its variance
+    ///   move together and the null z skews negative; the BH FDP on the
+    ///   simulated multiome rose to 0.45-0.67, from 0.10-0.15.
+    fn outcome_on(&self, designs: &FoldDesigns) -> (Vec<f64>, Vec<f64>) {
+        outcome_and_variance(self.outcome, designs, self.input.y, &self.response)
     }
 
     /// Peak `j`'s break points: their contrasts merged, and their propensity
-    /// coefficients. On `designs`, with expected outcome `m` on them, each
-    /// fit started from `starts`; with no designs (round 1), the
+    /// coefficients. On `designs`, with expected outcome `m` on them and
+    /// expression's variance `v` about it, each fit started from `starts`;
+    /// with no designs (round 1), the
     /// propensities the peak was made with.
     fn fit_peak(
         &self,
         j: usize,
         designs: Option<&FoldDesigns>,
         starts: Option<&Starts>,
-        m: &[f64],
+        (m, v): (&[f64], &[f64]),
     ) -> (PeakFit, Starts) {
         let peak = self.input.peaks[j];
         let fitted: Vec<BreakPointFit> = (0..peak.break_points.len())
@@ -517,9 +532,8 @@ impl<'a> Ctx<'a> {
                     };
                 };
                 let o = &x.overlap;
-                let contrast = (!o.set_aside()).then(|| {
-                    overlap_contrast(self.input.y, &x.a, &x.e, (m, &self.v_base), &o.in_overlap)
-                });
+                let contrast = (!o.set_aside())
+                    .then(|| overlap_contrast(self.input.y, &x.a, &x.e, (m, v), &o.in_overlap));
                 BreakPointFit {
                     contrast,
                     smd: self.confounders.imbalance(&x.a, &o.w),
@@ -582,25 +596,25 @@ impl<'a> Ctx<'a> {
         let vanishes = |j: usize| own_term_vanishes(effects, j);
         let full = (!effects.is_empty() && (0..p).any(vanishes)).then(|| {
             let designs = self.full_designs(effects);
-            let m = self.outcome_on(&designs);
-            (designs, m)
+            let outcome = self.outcome_on(&designs);
+            (designs, outcome)
         });
         let (fits, coefs): (Vec<PeakFit>, Vec<Starts>) = (0..p)
             .into_par_iter()
             .map(|j| {
                 if effects.is_empty() {
-                    return self.fit_peak(j, None, None, &self.m_base);
+                    return self.fit_peak(j, None, None, (&self.m_base, &self.v_base));
                 }
                 let own;
-                let (designs, m) = if vanishes(j) {
+                let (designs, (m, v)) = if vanishes(j) {
                     full.as_ref().expect("built when a term vanishes")
                 } else {
                     let d = self.own_designs(j, effects);
-                    let m = self.outcome_on(&d);
-                    own = (d, m);
+                    let outcome = self.outcome_on(&d);
+                    own = (d, outcome);
                     &own
                 };
-                self.fit_peak(j, Some(designs), Some(&starts[j]), m)
+                self.fit_peak(j, Some(designs), Some(&starts[j]), (m, v))
             })
             .unzip();
         let mut selectable = vec![true; p];

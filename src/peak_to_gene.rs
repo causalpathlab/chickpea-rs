@@ -74,6 +74,19 @@ pub(crate) mod test_data {
         (cells, values)
     }
 
+    /// A Poisson draw with mean `mu`, by inversion (small means).
+    pub fn poisson(r: &mut StdRng, mu: f64) -> f64 {
+        let (mut k, mut p) = (0.0, (-mu).exp());
+        let mut cdf = p;
+        let u: f64 = r.random();
+        while u > cdf && k < 1000.0 {
+            k += 1.0;
+            p *= mu / k;
+            cdf += p;
+        }
+        k
+    }
+
     /// A standard normal draw (Box–Muller).
     pub fn normal(r: &mut StdRng) -> f64 {
         let u1: f64 = r.random::<f64>().max(f64::MIN_POSITIVE);

@@ -318,8 +318,10 @@ peak from its neighbours (pseudobulks would average it away).
   `e (1 − e)`, so it never divides by a propensity, and estimates the
   effect averaged with those weights. Under no effect `m` is each arm's
   expected outcome, so a poor propensity does not inflate the null z. Its
-  variance is the one under no effect, from expression's cross-fitted
-  variance about `m`: a variance from each cell's own residual (the
+  variance is the one under no effect,
+  from expression's cross-fitted variance about each round's own `m`,
+  so it follows where the overlap puts the weight.
+  A variance from each cell's own residual (the
   sandwich) ties the error to the estimate when a peak is open in few
   cells and expression is mostly zero, and the null z then skews negative.
   The variance under no effect leans it positive there instead: zeros hurt
@@ -363,7 +365,11 @@ peak from its neighbours (pseudobulks would average it away).
   of an effect 0.2 of the gene's sd: past the cutoff, a noisy peak counts
   for less than a precise one with the same z), each with prior weight
   `(1 − π₀)/p`, beside
-  `π₀` for no effect on any peak (`--null-weight`, 0.5: even odds). The
+  `π₀` for no effect on any peak (`--null-weight`, 0.5: even odds).
+  `π₀` is the null prior: a larger one is sparser,
+  with fewer calls, each surer.
+  A sparser prior does not remove a confounded pair with overwhelming
+  evidence; the confounders do that, not the prior. The
   PIPs then shrink by the evidence a round leaves for none, and the
   credible set (`--coverage`) is where the effect is given that there is
   one. A round whose credible set holds no peak past the cutoff adds no
