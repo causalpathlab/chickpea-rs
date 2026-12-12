@@ -25,7 +25,7 @@ pub enum Value {
     /// A test's z (ols, corr, corr-bg, snapatac: its positive part alone):
     /// drawn from the gene's Bonferroni cutoff.
     Z,
-    /// A score ranked within the gene (abc, scarlink, snapatac2): drawn by the
+    /// A score ranked within the gene (abc, scarlink): drawn by the
     /// locus's cutoff alone.
     Score,
 }

@@ -1,7 +1,4 @@
-//! Cells × columns, sparse by columns: the peaks the gene-level models
-//! (`poisson_regression`, `snapatac2_elastic_net`) regress on.
-
-use super::super::peak_exposures::SparseCounts;
+//! The peaks SCARlink's gene model (`poisson_regression`) regresses on.
 
 /// Cells × columns, sparse by columns: each column's nonzero cells and
 /// values.
@@ -12,18 +9,6 @@ pub struct SparseColumns {
 }
 
 impl SparseColumns {
-    /// The `peaks`' counts over `n` cells, one column each.
-    #[must_use]
-    pub fn from_counts(peaks: &[&SparseCounts], n: usize) -> Self {
-        Self {
-            n,
-            cols: peaks
-                .iter()
-                .map(|p| p.nonzeros().map(|(i, v)| (i as u32, v)).unzip())
-                .collect(),
-        }
-    }
-
     /// Number of columns.
     #[must_use]
     pub fn ncols(&self) -> usize {
