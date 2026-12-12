@@ -63,21 +63,21 @@ fn assert_cells(n: usize, lens: &[usize]) {
     );
 }
 
-/// `psi` over all `n` cells: `scale * f(i)` on a kept cell, 0 elsewhere,
-/// so contrasts over different kept cells share [`ij_cov`].
-fn kept_psi(keep: &[bool], scale: f64, f: impl Fn(usize) -> f64) -> Vec<f64> {
-    (0..keep.len())
-        .map(|i| if keep[i] { scale * f(i) } else { 0.0 })
+/// `psi` over all `n` cells: `scale * f(i)` on a cell in the overlap, 0
+/// elsewhere, so contrasts over different overlaps share [`ij_cov`].
+fn overlap_psi(in_overlap: &[bool], scale: f64, f: impl Fn(usize) -> f64) -> Vec<f64> {
+    (0..in_overlap.len())
+        .map(|i| if in_overlap[i] { scale * f(i) } else { 0.0 })
         .collect()
 }
 
-/// Each cell's weight in the overlap contrast's arm means: on a kept cell
+/// Each cell's weight in the overlap contrast's arm means: on a cell in the overlap
 /// `1 - e` if exposed, `e` if not (each arm reweighted to the cells where
 /// both arms are likely), 0 elsewhere.
 #[must_use]
-pub fn overlap_weights(a: &[bool], e: &[f64], keep: &[bool]) -> Vec<f64> {
+pub fn overlap_weights(a: &[bool], e: &[f64], in_overlap: &[bool]) -> Vec<f64> {
     (0..a.len())
-        .map(|i| match (keep[i], a[i]) {
+        .map(|i| match (in_overlap[i], a[i]) {
             (false, _) => 0.0,
             (true, true) => 1.0 - e[i],
             (true, false) => e[i],
@@ -86,36 +86,36 @@ pub fn overlap_weights(a: &[bool], e: &[f64], keep: &[bool]) -> Vec<f64> {
 }
 
 /// Overlap-weighted contrast of outcome `y` between the exposed (`a`) and
-/// unexposed cells over the cells `keep`, with propensities `e`, one
+/// unexposed cells over the cells `in_overlap`, with propensities `e`, one
 /// expected outcome `m` for both arms, and the outcome's variance `v` about
 /// `m` at each cell's covariates: the partialling-out estimate
 /// `theta = sum (A - e)(y - m) / sum (A - e)^2`, which weights each cell's
 /// contrast by `e (1 - e)` and never divides by a propensity.
 ///
 /// Its variance is the one under no effect, where `y` varies about `m` as
-/// `v` says in either arm: `psi_i = (A - e) sqrt(v) / J`, `J = sum_kept
+/// `v` says in either arm: `psi_i = (A - e) sqrt(v) / J`, `J = sum_overlap
 /// (A - e)^2 / n`. A variance from each cell's own residual (the sandwich)
 /// ties the error to the estimate when the exposed cells are few and the
 /// outcome mostly zero, and the null z skews negative.
 ///
-/// `theta` and `psi` are NaN when no kept cell varies in `A - e`.
+/// `theta` and `psi` are NaN when no cell in the overlap varies in `A - e`.
 #[must_use]
 pub fn overlap_contrast(
     y: &[f64],
     a: &[bool],
     e: &[f64],
     (m, v): (&[f64], &[f64]),
-    keep: &[bool],
+    in_overlap: &[bool],
 ) -> Contrast {
     let n = y.len();
-    assert_cells(n, &[a.len(), e.len(), m.len(), v.len(), keep.len()]);
+    assert_cells(n, &[a.len(), e.len(), m.len(), v.len(), in_overlap.len()]);
     let ra = |i: usize| f64::from(a[i]) - e[i];
     let (mut num, mut den) = (0.0, 0.0);
-    for i in (0..n).filter(|&i| keep[i]) {
+    for i in (0..n).filter(|&i| in_overlap[i]) {
         num += ra(i) * (y[i] - m[i]);
         den += ra(i) * ra(i);
     }
-    let psi = kept_psi(keep, n as f64 / den, |i| ra(i) * v[i].sqrt());
+    let psi = overlap_psi(in_overlap, n as f64 / den, |i| ra(i) * v[i].sqrt());
     Contrast {
         theta: num / den,
         psi,
@@ -123,35 +123,44 @@ pub fn overlap_contrast(
 }
 
 /// Overlap-weighted contrast of outcome `y` between the exposed (`a`) and
-/// unexposed cells over the cells `keep`, with propensities `e` and an
+/// unexposed cells over the cells `in_overlap`, with propensities `e` and an
 /// expected outcome per arm, `mu1` and `mu0`: the augmented estimate of the
 /// effect averaged with weights `h = e (1 - e)`, the estimand of
 /// [`overlap_contrast`] also when the effect differs from cell to cell
 /// (Li, Morgan & Zaslavsky 2018).
 ///
-/// Per kept cell, `phi = h (mu1 - mu0) + A (1 - e)(y - mu1) - (1 - A) e (y -
+/// Per cell in the overlap, `phi = h (mu1 - mu0) + A (1 - e)(y - mu1) - (1 - A) e (y -
 /// mu0)`, the AIPW score weighted by `h`, and `theta = sum phi / sum h`:
 /// right when either `e` or the `mu_a` is (the weights, so the estimand
 /// when the effect varies, coming from `e`). Influence function (`e` and
 /// `mu` held fixed, as under cross-fitting), the sandwich: `psi_i = (n /
-/// sum h)(phi_i - h_i theta)` on a kept cell, 0 elsewhere.
+/// sum h)(phi_i - h_i theta)` on a cell in the overlap, 0 elsewhere.
 ///
-/// `theta` and `psi` are NaN when no kept cell has a weight.
+/// `theta` and `psi` are NaN when no cell in the overlap has a weight.
 #[must_use]
 pub fn augmented_overlap_contrast(
     y: &[f64],
     a: &[bool],
     e: &[f64],
     (mu1, mu0): (&[f64], &[f64]),
-    keep: &[bool],
+    in_overlap: &[bool],
 ) -> Contrast {
     let n = y.len();
-    assert_cells(n, &[a.len(), e.len(), mu1.len(), mu0.len(), keep.len()]);
+    assert_cells(
+        n,
+        &[a.len(), e.len(), mu1.len(), mu0.len(), in_overlap.len()],
+    );
     let h: Vec<f64> = (0..n)
-        .map(|i| if keep[i] { e[i] * (1.0 - e[i]) } else { 0.0 })
+        .map(|i| {
+            if in_overlap[i] {
+                e[i] * (1.0 - e[i])
+            } else {
+                0.0
+            }
+        })
         .collect();
-    // the weights are 0 off the kept cells, and so then is every term
-    let w = overlap_weights(a, e, keep);
+    // the weights are 0 outside the overlap, and so then is every term
+    let w = overlap_weights(a, e, in_overlap);
     let phi: Vec<f64> = (0..n)
         .map(|i| {
             let (mu, sign) = if a[i] { (mu1[i], 1.0) } else { (mu0[i], -1.0) };
@@ -215,19 +224,19 @@ mod tests {
     }
 
     #[test]
-    fn trimmed_cells_are_left_out_and_the_variance_is_theirs() {
+    fn cells_outside_the_overlap_are_left_out_and_the_variance_is_theirs() {
         let e = [0.005, 0.3, 0.5, 0.999, 0.7, 0.4];
-        let (keep, out) = OverlapRule::default().kept_cells(&e);
-        assert_eq!(keep, [false, true, true, false, true, true]);
+        let (in_overlap, out) = OverlapRule::default().cells_in_overlap(&e);
+        assert_eq!(in_overlap, [false, true, true, false, true, true]);
         assert!((out - 2.0 / 6.0).abs() < 1e-12);
         let y = [100.0, 1.0, 2.0, -100.0, 3.0, 4.0];
         let a = [true, false, true, false, true, false];
         let (m, v) = ([0.0; 6], [1.0; 6]);
-        let k = overlap_contrast(&y, &a, &e, (&m, &v), &keep);
-        let kept: Vec<usize> = vec![1, 2, 4, 5];
-        let ys: Vec<f64> = kept.iter().map(|&i| y[i]).collect();
-        let as_: Vec<bool> = kept.iter().map(|&i| a[i]).collect();
-        let es: Vec<f64> = kept.iter().map(|&i| e[i]).collect();
+        let k = overlap_contrast(&y, &a, &e, (&m, &v), &in_overlap);
+        let overlap: Vec<usize> = vec![1, 2, 4, 5];
+        let ys: Vec<f64> = overlap.iter().map(|&i| y[i]).collect();
+        let as_: Vec<bool> = overlap.iter().map(|&i| a[i]).collect();
+        let es: Vec<f64> = overlap.iter().map(|&i| e[i]).collect();
         let sub = overlap_contrast(&ys, &as_, &es, (&[0.0; 4], &[1.0; 4]), &[true; 4]);
         assert!((k.theta - sub.theta).abs() < 1e-12);
         assert!((k.ij_var() - sub.ij_var()).abs() < 1e-12);

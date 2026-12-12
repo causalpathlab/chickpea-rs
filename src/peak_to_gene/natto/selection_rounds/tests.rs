@@ -225,11 +225,11 @@ fn bad_inputs_are_errors() {
         ..OverlapRule::default()
     });
     assert!(err(run(&y, &d, &w, &bp, &trim0)).contains("trim"));
-    let kept0 = with_rule(OverlapRule {
-        min_kept: 0,
+    let in_overlap0 = with_rule(OverlapRule {
+        min_in_overlap: 0,
         ..OverlapRule::default()
     });
-    assert!(err(run(&y, &d, &w, &bp, &kept0)).contains("min_kept"));
+    assert!(err(run(&y, &d, &w, &bp, &in_overlap0)).contains("min_in_overlap"));
     let arm0 = FineMapParams {
         min_arm: 0,
         ..FineMapParams::default()
@@ -259,7 +259,7 @@ fn a_peak_made_under_other_confounders_is_refused() {
 }
 
 #[test]
-fn a_break_point_with_too_few_kept_cells_in_an_arm_is_set_aside() {
+fn a_break_point_with_too_few_cells_in_the_overlap_in_an_arm_is_set_aside() {
     let sim = simulate(2000, 6, 3, &[(0, 0.5)], false, 21);
     let params = FineMapParams::default();
     let fm = fine_map(&sim, &params);
@@ -267,20 +267,21 @@ fn a_break_point_with_too_few_kept_cells_in_an_arm_is_set_aside() {
     assert!(stats.iter().any(|s| s.theta.is_finite()));
     let rule = &params.overlap;
     for s in &stats {
-        let estimated = s.kept >= rule.min_kept as f64 && s.ess >= rule.min_ess;
+        let estimated = s.fewest_in_overlap >= rule.min_in_overlap as f64
+            && s.fewest_effective >= rule.min_effective;
         assert_eq!(
             s.theta.is_finite(),
             estimated,
-            "kept {} ess {}",
-            s.kept,
-            s.ess
+            "in overlap {} effective {}",
+            s.fewest_in_overlap,
+            s.fewest_effective
         );
         assert_eq!(s.set_aside.is_none(), estimated, "{s:?}");
     }
-    // more kept cells asked than any arm has: every break point set aside
+    // more cells in the overlap asked than any arm has: every break point set aside
     let strict = FineMapParams {
         overlap: OverlapRule {
-            min_kept: 100_000,
+            min_in_overlap: 100_000,
             ..OverlapRule::default()
         },
         ..FineMapParams::default()
@@ -291,18 +292,18 @@ fn a_break_point_with_too_few_kept_cells_in_an_arm_is_set_aside() {
         .break_points
         .iter()
         .flatten()
-        .all(|s| s.theta.is_nan() && s.kept < 100_000.0));
+        .all(|s| s.theta.is_nan() && s.fewest_in_overlap < 100_000.0));
     assert!(fm.credible_sets.is_empty());
 }
 
 /// fqtl-rs NATTO's `max_trimmed`: peak 1 is open wherever the causal peak
 /// 0 is, and elsewhere with `W0`. Once peak 0 is selected, peak 1's
-/// propensity on `eta` is near 1 where peak 0 is open, and trims those
-/// cells, which round 1 kept; enough cells stay to estimate it, but they no
-/// longer stand for the cells, so it is set aside. Round 1 never sets one
-/// aside.
+/// propensity on `eta` is near 1 where peak 0 is open, so those cells,
+/// in round 1's overlap, leave it; enough cells stay to estimate it, but
+/// they no longer stand for the cells, so it is set aside. Round 1 never
+/// sets one aside.
 #[test]
-fn a_proxy_trimmed_anew_by_eta_is_set_aside() {
+fn a_proxy_whose_cells_leave_the_overlap_with_eta_is_set_aside() {
     let n = 4000;
     let mut r = rng(21);
     let w = DMatrix::from_fn(n, 2, |_, _| normal(&mut r));
@@ -318,10 +319,10 @@ fn a_proxy_trimmed_anew_by_eta_is_set_aside() {
         .map(|i| 1.0 * d[(i, 0)] + 0.8 * w[(i, 0)] + 0.4 * w[(i, 1)] + normal(&mut r))
         .collect();
     let bp = vec![vec![1.0]; 3];
-    let fit = |max_newly_trimmed| {
+    let fit = |max_left_overlap| {
         let params = FineMapParams {
             overlap: OverlapRule {
-                max_newly_trimmed,
+                max_left_overlap,
                 ..OverlapRule::default()
             },
             ..FineMapParams::default()
@@ -331,13 +332,17 @@ fn a_proxy_trimmed_anew_by_eta_is_set_aside() {
     let fm = fit(0.05);
     assert!(fm.pip[0] > 0.9, "the causal peak: PIP {}", fm.pip[0]);
     for s in fm.history[0].break_points.iter().flatten() {
-        assert_eq!(s.newly_trimmed, 0.0, "round 1 has no baseline");
+        assert_eq!(s.left_overlap, 0.0, "round 1 is its own overlap");
     }
     let proxy = fm.last().break_points[1][0];
-    assert!(proxy.newly_trimmed > 0.05, "{proxy:?}");
-    assert!(proxy.kept >= 50.0, "kept {}", proxy.kept);
+    assert!(proxy.left_overlap > 0.05, "{proxy:?}");
+    assert!(
+        proxy.fewest_in_overlap >= 50.0,
+        "in overlap {}",
+        proxy.fewest_in_overlap
+    );
     assert!(proxy.theta.is_nan(), "set aside");
-    assert_eq!(proxy.set_aside, Some(SetAside::NewlyTrimmed));
+    assert_eq!(proxy.set_aside, Some(SetAside::LeftOverlap));
     // without the rule, the same break point is estimated
     let off = fit(1.0).last().break_points[1][0];
     assert!(off.theta.is_finite(), "{off:?}");

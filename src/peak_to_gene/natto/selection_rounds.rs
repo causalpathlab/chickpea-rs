@@ -4,10 +4,9 @@
 //! points (`A_jc = 1[D_j >= tau_jc]`). Each exposure's effect on expression is
 //! an overlap-weighted contrast (`overlap_contrast`) with its own
 //! cross-fitted logistic propensity on the confounders `W` and the expected
-//! outcome on the same covariates, over the cells its overlap keeps (the
-//! overlap rule, [`super::overlap_rule`]: the cells kept, and when a break
-//! point is set aside). The rounds use one
-//! expected outcome for both arms, `m = E[Y | W, eta]`: under no effect it
+//! outcome on the same covariates, over the cells in its overlap (the
+//! overlap rule, [`super::overlap_rule`]: the cells in the overlap, and
+//! when a break point is set aside). The rounds use one expected outcome for both arms, `m = E[Y | W, eta]`: under no effect it
 //! is each arm's, so a poor propensity does not inflate the null z. The
 //! contrast's variance is the one under no effect, from expression's
 //! cross-fitted variance about `m` on `[1, W]`. A peak's exposures are
@@ -115,14 +114,14 @@ pub struct BreakPointStats {
     pub weight: f64,
     /// Effective cells of its thinner arm under the overlap weights,
     /// `(sum w)^2 / sum w^2` (NaN where no propensity was fitted).
-    pub ess: f64,
-    /// Fraction of cells left out for a propensity outside the overlap.
-    pub trimmed: f64,
-    /// Fraction of all cells left out that round 1 kept (0 in round 1; NaN
-    /// where no propensity was fitted).
-    pub newly_trimmed: f64,
-    /// The fewest kept cells in an arm of a training fold.
-    pub kept: f64,
+    pub fewest_effective: f64,
+    /// Share of cells outside the overlap, left out of the contrast.
+    pub outside_overlap: f64,
+    /// Share of all cells in round 1's overlap and outside this one (0 in
+    /// round 1; NaN where no propensity was fitted).
+    pub left_overlap: f64,
+    /// The fewest cells in the overlap in an arm of a training fold.
+    pub fewest_in_overlap: f64,
     /// Largest |standardized mean difference| of a confounder between the
     /// arms under the overlap weights: the balance they leave.
     pub smd: f64,
@@ -261,10 +260,10 @@ struct Effect {
 struct BreakPointFit {
     contrast: Option<Contrast>,
     coef: Option<Vec<DVector<f64>>>,
-    ess: f64,
-    trimmed: f64,
-    newly_trimmed: f64,
-    kept: f64,
+    fewest_effective: f64,
+    outside_overlap: f64,
+    left_overlap: f64,
+    fewest_in_overlap: f64,
     smd: f64,
     set_aside: Option<SetAside>,
 }
@@ -393,8 +392,8 @@ impl<'a> Ctx<'a> {
             }
             Propensity::Fitted(designs, coef) => (crossfit_predict(designs, coef), coef.to_vec()),
         };
-        // round 1's propensity, the one the peak was made with: the cells
-        // it keeps are what a later round's trimming is set against
+        // round 1's propensity, the one the peak was made with: its overlap
+        // is the one a later round's cells may leave
         let round_one = match propensity {
             Propensity::First => None,
             _ => Some(crossfit_predict(self.base, first)),
@@ -438,25 +437,25 @@ impl<'a> Ctx<'a> {
                     return BreakPointFit {
                         contrast: None,
                         coef: None,
-                        ess: f64::NAN,
-                        trimmed: f64::NAN,
-                        newly_trimmed: f64::NAN,
-                        kept: f64::NAN,
+                        fewest_effective: f64::NAN,
+                        outside_overlap: f64::NAN,
+                        left_overlap: f64::NAN,
+                        fewest_in_overlap: f64::NAN,
                         smd: f64::NAN,
                         set_aside: None,
                     };
                 };
                 let o = &x.overlap;
                 let contrast = o.set_aside.is_none().then(|| {
-                    overlap_contrast(self.input.y, &x.a, &x.e, (m, &self.v_base), &o.keep)
+                    overlap_contrast(self.input.y, &x.a, &x.e, (m, &self.v_base), &o.in_overlap)
                 });
                 BreakPointFit {
                     contrast,
                     smd: self.confounders.imbalance(&x.a, &o.w),
-                    ess: o.ess,
-                    trimmed: o.trimmed,
-                    newly_trimmed: o.newly_trimmed,
-                    kept: o.kept as f64,
+                    fewest_effective: o.fewest_effective,
+                    outside_overlap: o.outside_overlap,
+                    left_overlap: o.left_overlap,
+                    fewest_in_overlap: o.fewest_in_overlap as f64,
                     set_aside: o.set_aside,
                     coef: Some(x.coef),
                 }
@@ -485,10 +484,10 @@ impl<'a> Ctx<'a> {
                     se,
                     z,
                     weight,
-                    ess: f.ess,
-                    trimmed: f.trimmed,
-                    newly_trimmed: f.newly_trimmed,
-                    kept: f.kept,
+                    fewest_effective: f.fewest_effective,
+                    outside_overlap: f.outside_overlap,
+                    left_overlap: f.left_overlap,
+                    fewest_in_overlap: f.fewest_in_overlap,
                     smd: f.smd,
                     set_aside: f.set_aside,
                 }
@@ -591,7 +590,7 @@ impl<'a> Ctx<'a> {
                     &x.a,
                     &x.e,
                     (&mu1, &mu0),
-                    &x.overlap.keep,
+                    &x.overlap.in_overlap,
                 ))
             })
             .collect();
