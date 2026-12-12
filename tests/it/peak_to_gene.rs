@@ -131,6 +131,7 @@ fn peak_to_gene_needs_a_method() {
         "scarlink",
         "snapatac",
         "snapatac2",
+        "archr",
         "ols",
         "corr",
         "corr-bg",
@@ -214,6 +215,25 @@ fn ols_adjusts_for_the_confounders_only_when_asked() {
     let st = ols(&path("refused"), &["--num-pcs", "2"]);
     assert!(!st.status.success());
     assert!(String::from_utf8_lossy(&st.stderr).contains("--adjust"));
+}
+
+/// ArchR's groups are 100 cells overlapping in at most 80: the fixture's
+/// 120 cells leave too few to correlate over, and archr says so (its
+/// scoring is tested in `archr_knn_groups`).
+#[test]
+fn archr_needs_cells_for_its_knn_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rna, atac) = write_fixture(dir.path());
+    let genes = write_gene_coords(dir.path());
+    let out = dir.path().join("run").to_string_lossy().into_owned();
+    let st = chickpea()
+        .args(["peak-to-gene", "archr", "--rna", &rna, "--atac", &atac])
+        .args(["--gene-coords", &genes, "--cis-window", "10000", "-o", &out])
+        .output()
+        .unwrap();
+    assert!(!st.status.success());
+    let err = String::from_utf8_lossy(&st.stderr);
+    assert!(err.contains("kNN groups, fewer than 3"), "{err}");
 }
 
 #[test]

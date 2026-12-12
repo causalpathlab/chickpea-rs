@@ -25,7 +25,7 @@ pub enum Value {
     /// A test's z (ols, corr, corr-bg, snapatac: its positive part alone):
     /// drawn from the gene's Bonferroni cutoff.
     Z,
-    /// A score ranked within the gene (abc, scarlink, snapatac2): drawn by the
+    /// A score ranked within the gene (abc, archr, scarlink, snapatac2): drawn by the
     /// locus's cutoff alone.
     Score,
 }
@@ -148,7 +148,7 @@ fn scored(m: ScoredMethod, out: &str) -> anyhow::Result<Found> {
     let l = pair_scores::read_links(&links_table(m, out))?;
     let called_by = m.links_called_by();
     let value = match called_by {
-        LinkCalledBy::Score => Value::Score,
+        LinkCalledBy::Score | LinkCalledBy::PositiveScore => Value::Score,
         LinkCalledBy::TwoSidedZ | LinkCalledBy::PositiveZ => Value::Z,
     };
     let values = l

@@ -84,7 +84,7 @@ enum Commands {
     )]
     EmbedPeakToGene(Box<embed_peak_to_gene::EmbedPeakToGeneArgs>),
 
-    /// Peak-to-gene links by one of its methods: natto, scarlink, snapatac, snapatac2, ols, corr, corr-bg, abc
+    /// Peak-to-gene links by one of its methods: natto, scarlink, snapatac, snapatac2, archr, ols, corr, corr-bg, abc
     #[command(
         long_about = "Peak-to-gene links of each gene's cis peaks by one of its methods,\n\
                       each on the same cells (those that pass QC) and cis pairs:\n\
@@ -93,6 +93,7 @@ enum Commands {
                       \x20 scarlink  SCARlink's non-negative Poisson model of each gene\n\
                       \x20 snapatac  SnapATAC's logistic regression of each binarized peak on expression\n\
                       \x20 snapatac2 SnapATAC2's elastic net of expression on every cis peak at once\n\
+                      \x20 archr     ArchR's correlation over kNN groups of cells in its IterativeLSI\n\
                       \x20 ols       least squares on each peak (--adjust: and the confounders)\n\
                       \x20 corr      Pearson correlation of expression and accessibility\n\
                       \x20 corr-bg   that against matched background peaks (as Signac)\n\

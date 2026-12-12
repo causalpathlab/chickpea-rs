@@ -20,6 +20,7 @@ use crate::paired_counts::{load_paired_counts, FeatureRows};
 use crate::paired_inputs::{CisWindowArgs, PairedInputArgs};
 use crate::paired_samples::{same_rows, Sample, Side};
 use crate::prelude::*;
+use data_beans::sparse_io::COLUMN_SEP;
 use genomic_data::coordinates::{
     chr_stripped, parse_peak_coordinates, parse_region, GeneTss, PeakCoord,
 };
@@ -92,6 +93,21 @@ pub enum PeakToGeneMethod {
         Writes {out}.snapatac2_links.parquet."
     )]
     Snapatac2(Box<PeakToGeneArgs>),
+    /// ArchR's correlation over kNN groups of cells in its IterativeLSI
+    #[command(
+        long_about = "ArchR's peak-to-gene links (Granja et al., Nat Genet 2021; addPeak2GeneLinks, getPeak2GeneLinks):\n\
+        cells are grouped by their IterativeLSI of the peaks, as ArchR's addIterativeLSI makes it\n\
+        (two rounds, 30 dimensions, those correlated with depth past 0.75 left out),\n\
+        into up to 500 groups of 100 nearest cells, a group sharing more than 80 cells with an earlier one dropped.\n\
+        Each group's summed counts are scaled to 10^4 of its total and log2(x + 1).\n\
+        Each pair's score is the Pearson correlation of the gene's and the peak's values over the groups,\n\
+        and z the signed normal score of its two-sided t test on groups - 2 degrees of freedom.\n\
+        Also written: fdr (Benjamini-Hochberg over every pair),\n\
+        var_q_atac and var_q_rna (the peak's and the gene's variance over the groups as a quantile among all peaks' and genes'),\n\
+        and called, ArchR's default link: correlation at least 0.45, fdr at most 1e-4, and both variance quantiles over 0.25.\n\
+        Writes {out}.archr_links.parquet."
+    )]
+    Archr(Box<PeakToGeneArgs>),
     /// Least squares of expression on each peak (--adjust: and the confounders)
     #[command(
         long_about = "Least squares of each gene's expression on each cis peak open or not, with an intercept;\n\
@@ -133,6 +149,7 @@ pub fn run_peak_to_gene(method: &PeakToGeneMethod) -> anyhow::Result<()> {
         PeakToGeneMethod::Scarlink(a) => run_scored(M::Scarlink, &**a),
         PeakToGeneMethod::Snapatac(a) => run_scored(M::SnapAtac, &**a),
         PeakToGeneMethod::Snapatac2(a) => run_scored(M::SnapAtac2, &**a),
+        PeakToGeneMethod::Archr(a) => run_scored(M::Archr, &**a),
         PeakToGeneMethod::Ols(a) => run_scored(M::Ols, &**a),
         PeakToGeneMethod::Corr(a) => run_scored(M::Corr, &**a),
         PeakToGeneMethod::CorrBg(a) => run_scored(M::CorrBg, &**a),
@@ -265,6 +282,8 @@ pub(super) struct Prepared<'a> {
     pub gene_rows: &'a [Option<usize>],
     pub peak_rows: &'a [Option<usize>],
     pub pairs: &'a CisPairs,
+    /// Each kept cell's sample, in the order of `samples`.
+    pub cell_samples: Vec<u32>,
     /// The genes to take, by chromosome (`chr` dropped), in TSS order.
     pub by_chr: BTreeMap<&'a str, Vec<usize>>,
     data: &'a SparseIoVec,
@@ -381,6 +400,7 @@ pub(super) fn with_prepared<T>(
         .into_iter()
         .for_each(|r| is_rna[r] = true);
     let counts = CellCounts::new(data, &keep, &is_rna)?;
+    let cell_samples = kept_cell_samples(&cells.barcodes, &keep, &samples);
     let gene_rows = rows.of(Side::Rna, &genes);
     let peak_rows = rows.of(Side::Atac, &peaks);
     let coords = parse_peak_coordinates(&peaks);
@@ -435,10 +455,29 @@ pub(super) fn with_prepared<T>(
         gene_rows: &gene_rows,
         peak_rows: &peak_rows,
         pairs: &pairs,
+        cell_samples,
         by_chr,
         data,
         confounders,
     })
+}
+
+/// Each kept cell's sample: with several samples, the one its barcode's
+/// `{COLUMN_SEP}{sample}` names ([`crate::paired_counts`]); else the one.
+fn kept_cell_samples(barcodes: &[Box<str>], keep: &[bool], samples: &[Sample]) -> Vec<u32> {
+    if samples.len() < 2 {
+        return vec![0; keep.iter().filter(|&&k| k).count()];
+    }
+    barcodes
+        .iter()
+        .zip(keep)
+        .filter(|(_, &k)| k)
+        .map(|(b, _)| {
+            b.rsplit_once(COLUMN_SEP)
+                .and_then(|(_, tag)| samples.iter().position(|s| s.name.as_deref() == Some(tag)))
+                .map_or(0, |s| s as u32)
+        })
+        .collect()
 }
 
 /// The covariates each chromosome scores again without its own genes, for

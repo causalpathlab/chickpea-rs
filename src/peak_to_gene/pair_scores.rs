@@ -1,6 +1,10 @@
 //! The methods of `peak-to-gene` other than natto, each scoring every cis
 //! pair of a gene from the same cells:
 //!
+//! - `archr`: ArchR's `addPeak2GeneLinks`: Pearson correlation of the
+//!   gene's and the peak's normalized counts over kNN groups of cells in
+//!   ArchR's IterativeLSI (`archr_iterative_lsi`, `archr_lsi_clusters`,
+//!   `archr_knn_groups`), its t test and, over every pair, its FDR;
 //! - `abc`: the pair's ABC contact share among the gene's cis candidates
 //!   (distance alone, ABC's `(max(d, 5 kb) + 1)^-1.024`), no data;
 //! - `corr`: Pearson correlation over the cells of the gene's expression
@@ -29,6 +33,10 @@
 //! with what it reads for that chromosome's genes.
 
 mod accelerated_proximal_gradient;
+mod archr_iterative_lsi;
+mod archr_knn_groups;
+mod archr_lsi_clusters;
+mod archr_statistics;
 mod poisson_regression;
 mod run;
 mod scarlink;
@@ -41,7 +49,10 @@ pub(crate) use scarlink::pearson_dense;
 
 use super::cell_counts::CellCounts;
 use super::peak_exposures::SparseCounts;
-use genomic_data::coordinates::{chr_stripped, PeakCoord};
+use super::run::Prepared;
+use archr_iterative_lsi::archr_iterative_lsi;
+use archr_knn_groups::{ArchrGroups, PairColumns};
+use genomic_data::coordinates::chr_stripped;
 use legume_numeric::matrix::rand_util::mix_seed;
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
@@ -63,6 +74,7 @@ use statrs::statistics::Statistics;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScoredMethod {
     Abc,
+    Archr,
     Corr,
     CorrBg,
     Ols,
@@ -73,10 +85,11 @@ pub enum ScoredMethod {
 
 impl ScoredMethod {
     /// Every one, in the order `peak-to-gene` lists them.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Scarlink,
         Self::SnapAtac,
         Self::SnapAtac2,
+        Self::Archr,
         Self::Ols,
         Self::Corr,
         Self::CorrBg,
@@ -94,6 +107,7 @@ impl ScoredMethod {
     pub fn name(self) -> &'static str {
         match self {
             Self::Abc => "abc",
+            Self::Archr => "archr",
             Self::Corr => "corr",
             Self::CorrBg => "corr-bg",
             Self::Ols => "ols",
@@ -115,13 +129,16 @@ impl ScoredMethod {
 
     /// What its links are called by: `abc`'s, `scarlink`'s and
     /// `snapatac2`'s by score (`abc` and `snapatac2` have no `z`, and
-    /// `scarlink`'s is its score standardized per gene), the two-sided
+    /// `scarlink`'s `z` is its score standardized per gene), `archr`'s by
+    /// its positive correlation (ArchR calls a link only past a positive
+    /// cut-off), the two-sided
     /// tests' by `z`, and `snapatac`'s one-sided test
     /// by its positive `z` (SnapATAC sets p to 1 where z < 0).
     #[must_use]
     pub fn links_called_by(self) -> LinkCalledBy {
         match self {
             Self::Abc | Self::Scarlink | Self::SnapAtac2 => LinkCalledBy::Score,
+            Self::Archr => LinkCalledBy::PositiveScore,
             Self::Corr | Self::CorrBg | Self::Ols => LinkCalledBy::TwoSidedZ,
             Self::SnapAtac => LinkCalledBy::PositiveZ,
         }
@@ -133,7 +150,12 @@ impl ScoredMethod {
     pub fn score_has_standard_error(self) -> bool {
         match self {
             Self::Ols | Self::SnapAtac => true,
-            Self::Abc | Self::Corr | Self::CorrBg | Self::Scarlink | Self::SnapAtac2 => false,
+            Self::Abc
+            | Self::Archr
+            | Self::Corr
+            | Self::CorrBg
+            | Self::Scarlink
+            | Self::SnapAtac2 => false,
         }
     }
 
@@ -143,7 +165,9 @@ impl ScoredMethod {
     pub fn has_gene_fit(self) -> bool {
         match self {
             Self::Scarlink | Self::SnapAtac2 => true,
-            Self::Abc | Self::Corr | Self::CorrBg | Self::Ols | Self::SnapAtac => false,
+            Self::Abc | Self::Archr | Self::Corr | Self::CorrBg | Self::Ols | Self::SnapAtac => {
+                false
+            }
         }
     }
 }
@@ -153,6 +177,8 @@ impl ScoredMethod {
 pub enum LinkCalledBy {
     /// The pair's score, ranked within its gene.
     Score,
+    /// The pair's score where positive, else 0: `archr`'s correlation.
+    PositiveScore,
     /// The pair's `z`, either sign.
     TwoSidedZ,
     /// The pair's `z` where positive, else 0: a one-sided test.
@@ -165,6 +191,8 @@ impl LinkCalledBy {
     pub fn link_value(self, score: f64, z: f64) -> f64 {
         match self {
             Self::Score => score,
+            Self::PositiveScore if score < 0.0 => 0.0,
+            Self::PositiveScore => score,
             Self::TwoSidedZ => z,
             Self::PositiveZ if z < 0.0 => 0.0,
             Self::PositiveZ => z,
@@ -175,7 +203,8 @@ impl LinkCalledBy {
 /// A method's scores of a gene's pairs.
 #[derive(Debug, Clone)]
 pub struct PairScores {
-    /// Per pair: the method's score (`abc` share, `r`, OLS effect, mean
+    /// Per pair: the method's score (`abc` share, `r` over cells or, for
+    /// `archr`, over kNN groups, OLS effect, mean
     /// absolute Shapley value, logistic coefficient, elastic-net
     /// coefficient) and its `z` (NaN for `abc` and `snapatac2`).
     pub score: Vec<f64>,
@@ -217,6 +246,8 @@ pub struct MethodSetup {
     make_binary_cutoff: Option<f64>,
     /// For `corr-bg`.
     signac: Option<SignacParams>,
+    /// For `archr`: its kNN groups.
+    archr: Option<ArchrGroups>,
     seed: u64,
     /// `corr-bg`'s tested peaks over the genome, read once: each
     /// chromosome's background is drawn from those on the others.
@@ -226,20 +257,20 @@ pub struct MethodSetup {
 }
 
 impl MethodSetup {
-    /// For `method` on the kept cells of `counts`, the run's peaks at
-    /// `peak_rows` and `coords`; for `corr-bg`, an error unless each of
-    /// `chrs` has 2 tested peaks on the other chromosomes.
-    pub fn new<'c>(
+    /// For `method` on the run `p` prepared; for `corr-bg`, an error unless
+    /// each of its chromosomes has 2 tested peaks on the others; for
+    /// `archr`, its groups.
+    pub(in crate::peak_to_gene) fn new(
         method: ScoredMethod,
-        counts: &CellCounts,
-        (peak_rows, coords): (&[Option<usize>], &[Option<PeakCoord>]),
-        chrs: impl Iterator<Item = &'c str>,
+        p: &Prepared,
         signac: Option<SignacParams>,
         seed: u64,
     ) -> anyhow::Result<Self> {
+        let (counts, peak_rows) = (p.counts, p.peak_rows);
+        let chrs = p.by_chr.keys().copied();
         let sites: Vec<Option<Site>> = peak_rows
             .iter()
-            .zip(coords)
+            .zip(p.coords)
             .map(|(r, c)| {
                 let (row, c) = ((*r)?, c.as_ref()?);
                 let open = counts.open_cells(row);
@@ -302,12 +333,25 @@ impl MethodSetup {
                 make_binary_outlier_cutoff(counts, &rows)
             })
             .transpose()?;
+        let archr = if method == ScoredMethod::Archr {
+            let rows: Vec<usize> = peak_rows.iter().flatten().copied().collect();
+            let reduced = archr_iterative_lsi(counts, &rows, &p.cell_samples, seed)?;
+            Some(ArchrGroups::new(
+                counts,
+                &reduced,
+                (p.gene_rows, peak_rows),
+                seed,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             method,
             sites,
             split,
             make_binary_cutoff,
             signac,
+            archr,
             seed,
             pool,
             pool_of,
@@ -319,6 +363,18 @@ impl MethodSetup {
     #[must_use]
     pub fn is_open(&self, p: usize) -> bool {
         self.sites[p].is_some()
+    }
+
+    /// For `archr`, over every scored pair (run gene, run peak,
+    /// correlation): the FDR, the variance quantiles and ArchR's call.
+    #[must_use]
+    pub fn archr_columns(
+        &self,
+        pairs: impl Iterator<Item = (usize, usize, f64)>,
+    ) -> Option<PairColumns> {
+        self.archr
+            .as_ref()
+            .map(|a| a.pair_columns(&pairs.collect::<Vec<_>>()))
     }
 
     /// Run peak `p`'s features when `corr-bg` tests it.
@@ -337,6 +393,7 @@ impl MethodSetup {
     ) -> anyhow::Result<Scorer<'a>> {
         Ok(match self.method {
             ScoredMethod::Abc => Scorer::Abc,
+            ScoredMethod::Archr => Scorer::Archr(self.archr.as_ref().expect("made for archr")),
             ScoredMethod::Corr => Scorer::Corr,
             ScoredMethod::CorrBg => {
                 let signac = self.signac.expect("made for corr-bg");
@@ -369,6 +426,7 @@ impl MethodSetup {
 /// A method, with what it reads for the genes of one chromosome.
 pub enum Scorer<'a> {
     Abc,
+    Archr(&'a ArchrGroups),
     Corr,
     CorrBg {
         background: Box<SignacBackground<'a>>,
@@ -395,6 +453,8 @@ pub struct GeneData<'a> {
     pub gene: usize,
     /// `log1p` expression per 10^4, per cell.
     pub y_log: &'a [f64],
+    /// Its counts (`None` for abc).
+    pub expression: Option<&'a SparseCounts>,
     /// Its peaks' counts, and per peak its ABC share and, when `corr-bg`
     /// tests it, its features.
     pub peaks: &'a [&'a SparseCounts],
@@ -417,6 +477,11 @@ impl Scorer<'_> {
         };
         let (score, z, fit) = match self {
             Scorer::Abc => (data.abc.to_vec(), nan(), f64::NAN),
+            Scorer::Archr(groups) => {
+                let gene = data.expression.expect("archr reads the gene's counts");
+                let (r, z) = groups.score_gene(gene, data.peaks);
+                (r, z, f64::NAN)
+            }
             Scorer::Corr => {
                 let r = corr(&Centered::new(data.y_log));
                 let z = r.iter().map(|&r| fisher_z(r, n)).collect();
