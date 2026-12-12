@@ -13,7 +13,7 @@ use super::selection_rounds::{fine_map_gene, FineMapParams, GeneInput};
 use crate::peak_to_gene::expected_outcome::OutcomeParams;
 use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures};
 use crate::peak_to_gene::run::{
-    record_flags, with_prepared, ConfounderArgs, PeakToGeneArgs, Prepared,
+    record_flags, with_prepared, ConfounderArgs, Expression, PeakToGeneArgs, Prepared,
 };
 use crate::prelude::*;
 use crate::run_record::{run_record, write_run_record};
@@ -46,17 +46,6 @@ pub struct FineMapArgs {
                      A break point with fewer than --min-arm-cells cells on a side is not tested."
     )]
     pub break_points: usize,
-
-    #[arg(
-        long,
-        value_enum,
-        default_value_t = Expression::LogCp10k,
-        help = "Scale of a gene's expression, the outcome: log-cp10k or counts",
-        long_help = "Scale of a gene's expression, the outcome of each contrast:\n\
-                     log-cp10k, log1p of its counts per 10^4 of the cell's RNA counts (default);\n\
-                     counts, its raw counts, with the cell's RNA depth left to the confounders (log RNA depth is always one)."
-    )]
-    pub expression: Expression,
 
     #[arg(long, default_value_t = 10, help = "Most effects selected per gene")]
     pub max_effects: usize,
@@ -104,16 +93,6 @@ pub struct FineMapArgs {
         help = "Also write {out}.causal_rounds.parquet: every round's estimates"
     )]
     pub write_rounds: bool,
-}
-
-/// The scale a gene's expression, the outcome, is taken on.
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Expression {
-    /// `log1p` of counts per 10^4 of the cell's RNA counts.
-    LogCp10k,
-    /// Raw counts.
-    Counts,
 }
 
 impl NattoArgs {
@@ -186,8 +165,8 @@ pub fn run_natto(args: &NattoArgs) -> anyhow::Result<()> {
             let ctx = BlockCtx {
                 p,
                 max_break_points: fm.break_points,
-                expression: fm.expression,
-                params: fm.fine_map_params(args.common.pairs.min_arm_cells),
+                expression: args.common.shared.expression,
+                params: fm.fine_map_params(args.common.shared.min_arm_cells),
                 keep_rounds: fm.write_rounds,
             };
             let mut fits = Vec::new();
@@ -286,10 +265,7 @@ impl BlockCtx<'_> {
             .par_iter()
             .zip(expr)
             .map(|(&g, c)| {
-                let y = match self.expression {
-                    Expression::LogCp10k => self.p.counts.expression(&c),
-                    Expression::Counts => c.dense(),
-                };
+                let y = self.expression.of(self.p.counts, &c);
                 self.fine_map_one(g, &y, &made, confounders)
             })
             .collect())

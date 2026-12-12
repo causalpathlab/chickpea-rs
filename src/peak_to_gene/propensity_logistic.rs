@@ -282,11 +282,32 @@ pub fn fit_logit(
     beta
 }
 
-/// `x` rounded to 1e-6: the precision at which `eta` values are told apart.
+/// The unit `eta` values are told apart at: 1e-6 of the largest finite
+/// |value| (1 when all are 0). Floating-point ties merge, and so do the
+/// negligible terms of peaks of little weight; the levels do not depend on
+/// the outcome's scale, as `eta` scales with it.
+#[must_use]
+pub fn eta_unit(values: impl Iterator<Item = f64>) -> f64 {
+    let largest = values
+        .filter(|v| v.is_finite())
+        .map(f64::abs)
+        .fold(0.0, f64::max);
+    // a positive unit, even when the largest is subnormal
+    let unit = largest * 1e-6;
+    if unit > 0.0 {
+        unit
+    } else {
+        1.0
+    }
+}
+
+/// `x` on the grid of `unit` (see [`eta_unit`]): the nearest whole number of
+/// units, an integer held exactly, so values on the grid compare exactly
+/// whatever their scale.
 #[inline]
 #[must_use]
-pub fn round6(x: f64) -> f64 {
-    (x * 1e6).round() / 1e6
+pub fn on_grid(x: f64, unit: f64) -> f64 {
+    (x / unit).round()
 }
 
 /// `runs` (distinct values, increasing, with their counts, `n` in all)
@@ -331,11 +352,17 @@ fn equal_cell_groups(runs: &[(f64, usize)], n: usize, k: usize) -> Vec<(f64, f64
 /// `#{cuts < value}`; level 0 is the reference and gets no column.
 #[derive(Debug, Clone)]
 pub struct FactorCoding {
+    /// On the grid of `unit`: half-integers or integers, held exactly.
     cuts: Vec<f64>,
+    /// The unit values are told apart at.
+    unit: f64,
 }
 
 impl FactorCoding {
-    /// Levels learned from the training values (rounded to 1e-6). With at
+    /// Levels learned from the training values, told apart at `unit` (an
+    /// effect's, [`eta_unit`] of its full prediction: a peak's `eta` without
+    /// its own term is a difference, and its rounding must not count as a
+    /// value). With at
     /// most `max_levels` distinct values, each value is its own level.
     /// Otherwise a value held by more than `1 / max_levels` of the cells (the
     /// cells where no selected peak is open, say) is a level of its own, and
@@ -345,9 +372,9 @@ impl FactorCoding {
     /// `max_levels`. The cut points are the midpoints between the groups, so
     /// no level is empty and an unseen test value maps to the nearest seen
     /// one.
-    pub fn learn(train: impl Iterator<Item = f64>, max_levels: usize) -> Self {
+    pub fn learn(train: impl Iterator<Item = f64>, max_levels: usize, unit: f64) -> Self {
         let k = max_levels.max(2);
-        let mut v: Vec<f64> = train.map(round6).collect();
+        let mut v: Vec<f64> = train.map(|x| on_grid(x, unit)).collect();
         v.sort_by(f64::total_cmp);
         // distinct values and their counts
         let runs: Vec<(f64, usize)> = v.chunk_by(|a, b| a == b).map(|c| (c[0], c.len())).collect();
@@ -357,7 +384,7 @@ impl FactorCoding {
             equal_cell_groups(&runs, v.len(), k)
         };
         let cuts = groups.windows(2).map(|g| 0.5 * (g[0].1 + g[1].0)).collect();
-        Self { cuts }
+        Self { cuts, unit }
     }
 
     /// Number of indicator columns (levels minus the reference).
@@ -369,7 +396,7 @@ impl FactorCoding {
     /// Level index of one value.
     #[must_use]
     pub fn level(&self, x: f64) -> usize {
-        let x = round6(x);
+        let x = on_grid(x, self.unit);
         self.cuts.partition_point(|&c| c < x)
     }
 }
@@ -477,7 +504,8 @@ impl FoldDesigns {
     /// These designs with each `eta` column added as a factor, coded on each
     /// fold's training rows. The dense blocks are shared, not copied.
     #[must_use]
-    pub fn with_etas(&self, etas: &[&[f64]], max_levels: usize) -> Self {
+    pub fn with_etas(&self, etas: &[&[f64]], units: &[f64], max_levels: usize) -> Self {
+        assert_eq!(etas.len(), units.len(), "one unit per eta");
         let designs = self
             .designs
             .iter()
@@ -486,7 +514,8 @@ impl FoldDesigns {
             .map(|(((xtr, xte), train), test)| {
                 let codings: Vec<FactorCoding> = etas
                     .iter()
-                    .map(|e| FactorCoding::learn(train.iter().map(|&i| e[i]), max_levels))
+                    .zip(units)
+                    .map(|(e, &u)| FactorCoding::learn(train.iter().map(|&i| e[i]), max_levels, u))
                     .collect();
                 (
                     Design::new(xtr.dense.clone(), &codings, etas, train),
@@ -588,12 +617,19 @@ mod tests {
     use crate::peak_to_gene::test_data::{normal, rng};
     use rand::RngExt;
 
+    /// `FactorCoding` learned from `train` at its own unit.
+    fn learned(train: impl Iterator<Item = f64>, k: usize) -> FactorCoding {
+        let v: Vec<f64> = train.collect();
+        let unit = eta_unit(v.iter().copied());
+        FactorCoding::learn(v.into_iter(), k, unit)
+    }
+
     /// One design on `rows`, its codings learned from the same rows.
     fn design(w: &DMatrix<f64>, etas: &[Vec<f64>], rows: &[usize]) -> Design {
         let dense = Arc::new(DenseCoding::learn(w, rows).build(w, rows));
         let codings: Vec<FactorCoding> = etas
             .iter()
-            .map(|e| FactorCoding::learn(rows.iter().map(|&i| e[i]), 8))
+            .map(|e| learned(rows.iter().map(|&i| e[i]), 8))
             .collect();
         let etas: Vec<&[f64]> = etas.iter().map(Vec::as_slice).collect();
         Design::new(dense, &codings, &etas, rows)
@@ -690,14 +726,32 @@ mod tests {
         assert_eq!(dense.ncols(), 2);
     }
 
+    /// `eta` scales with the outcome: its levels must not. Values 3e-7
+    /// apart (a small effect on counts) are as distinct as the same values
+    /// scaled up a millionfold, and floating-point ties still merge.
+    #[test]
+    fn eta_levels_do_not_depend_on_its_scale() {
+        let small: Vec<f64> = (0..40).map(|i| f64::from(i % 5) * 3e-7).collect();
+        for c in [1.0, 1e6, 1e-3] {
+            let v: Vec<f64> = small.iter().map(|x| x * c).collect();
+            let f = learned(v.iter().copied(), 8);
+            assert_eq!(f.ncols(), 4, "five distinct values at scale {c}");
+            let levels: Vec<usize> = v.iter().map(|&x| f.level(x)).collect();
+            let expect: Vec<usize> = (0..40).map(|i| i % 5).collect();
+            assert_eq!(levels, expect, "scale {c}");
+        }
+        let tied = [0.1 + 0.2, 0.3, 0.7];
+        assert_eq!(learned(tied.into_iter(), 8).ncols(), 1);
+    }
+
     #[test]
     fn many_eta_values_fall_into_groups_of_equal_cells() {
-        let f = FactorCoding::learn((0..100).map(f64::from), 4);
+        let f = learned((0..100).map(f64::from), 4);
         assert_eq!(f.ncols(), 3);
         assert_eq!(f.level(0.0), 0);
         assert_eq!(f.level(99.0), 3);
         // few values: one level each, unseen values to the nearest
-        let g = FactorCoding::learn([0.0, 0.5, 0.5, 1.0].into_iter(), 8);
+        let g = learned([0.0, 0.5, 0.5, 1.0].into_iter(), 8);
         assert_eq!(g.ncols(), 2);
         assert_eq!((g.level(0.1), g.level(0.6), g.level(2.0)), (0, 1, 2));
     }
@@ -722,7 +776,7 @@ mod tests {
             let train: Vec<f64> = std::iter::repeat_n(0.0, 900)
                 .chain(open.map(|v| sign * v))
                 .collect();
-            let f = FactorCoding::learn(train.iter().copied(), 8);
+            let f = learned(train.iter().copied(), 8);
             let sizes = level_sizes(&f, &train);
             assert!(
                 sizes.len() <= 8 && sizes.iter().all(|&c| c > 0),
@@ -736,7 +790,7 @@ mod tests {
             .chain(std::iter::repeat_n(0.0, 300))
             .chain((0..100).map(|i| 0.205 + f64::from(i) / 100.0))
             .collect();
-        let f = FactorCoding::learn(train.iter().copied(), 8);
+        let f = learned(train.iter().copied(), 8);
         let sizes = level_sizes(&f, &train);
         assert!(sizes.contains(&600) && sizes.contains(&300), "{sizes:?}");
         // never more levels than asked for
@@ -745,7 +799,7 @@ mod tests {
             .chain((1..=20).map(|v| -f64::from(v)))
             .collect();
         for k in [2, 3, 8] {
-            let sizes = level_sizes(&FactorCoding::learn(train.iter().copied(), k), &train);
+            let sizes = level_sizes(&learned(train.iter().copied(), k), &train);
             assert!(
                 sizes.len() <= k && sizes.iter().all(|&c| c > 0),
                 "{k}: {sizes:?}"

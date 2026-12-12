@@ -157,6 +157,35 @@ fn backfitting_keeps_a_correct_selection() {
     assert_eq!(lead, vec![2, 15]);
 }
 
+/// natto is linear in the outcome (the expected outcome a ridge fit, the
+/// variance under no effect its squared residuals'): expression scaled by
+/// a constant (scaled counts against counts) scales theta and se alike,
+/// and leaves z, the ABF weights and the PIPs as they are.
+#[test]
+fn a_rescaled_outcome_leaves_z_and_pips_unchanged() {
+    let sim = simulate(2000, 8, 5, &[(2, 0.5), (6, -0.4)], false, 31);
+    let params = FineMapParams::default();
+    let base = fine_map(&sim, &params);
+    let c = 1.0 / 3.7;
+    let scaled: Vec<f64> = sim.y.iter().map(|v| v * c).collect();
+    let bp = vec![vec![1.0]; sim.d.ncols()];
+    let other = run(&scaled, &sim.d, &sim.w, &bp, &params).unwrap();
+    assert_eq!(other.credible_sets, base.credible_sets);
+    for (a, b) in other.pip.iter().zip(&base.pip) {
+        assert!((a - b).abs() < 1e-9, "pip {a} vs {b}");
+    }
+    let (s, t) = (other.last(), base.last());
+    for (a, b) in s.z.iter().zip(&t.z).filter(|(a, _)| a.is_finite()) {
+        assert!((a - b).abs() < 1e-8 * b.abs().max(1.0), "z {a} vs {b}");
+    }
+    for (a, b) in s.theta.iter().zip(&t.theta).filter(|(a, _)| a.is_finite()) {
+        assert!(
+            (a - c * b).abs() < 1e-8 * b.abs().max(1.0),
+            "theta {a} vs {b}"
+        );
+    }
+}
+
 /// A lone effect has nothing to backfit: its round without it is round 1,
 /// which selected it. The fine-mapping is the forward rounds', unchanged.
 #[test]
@@ -221,14 +250,23 @@ fn eta_is_the_predicted_effect_without_the_peaks_own_term() {
     assert_eq!(pr.total, vec![2.5, 0.0]);
     assert_eq!(pr.without(0, refs[0]), vec![2.0, 0.0]);
     assert_eq!(pr.vanishes, vec![false, false]);
-    // a negligible or unselected term vanishes
+    // a term negligible beside another vanishes, as does an unselected one;
+    // a lone term does not, however small: eta's precision is relative to
+    // it, so the levels do not depend on the outcome's scale
     let tiny = Prediction::new(
+        &refs,
+        2,
+        &[1.0, 1.0],
+        &round_with(&[&[(1e-9, 1.0)], &[(2.0, 1.0)]]),
+    );
+    assert_eq!(tiny.vanishes, vec![true, false]);
+    let lone = Prediction::new(
         &refs,
         2,
         &[1.0, 0.0],
         &round_with(&[&[(1e-9, 1.0)], &[(2.0, 1.0)]]),
     );
-    assert_eq!(tiny.vanishes, vec![true, true]);
+    assert_eq!(lone.vanishes, vec![false, true]);
     // break points 1 and 2 weighted 1/4 and 3/4: a count of 2 passes both
     let peaks = peaks_of(&d, &[vec![1.0], vec![1.0, 2.0]], &c, &params).unwrap();
     let refs: Vec<&PeakExposures> = peaks.iter().collect();
