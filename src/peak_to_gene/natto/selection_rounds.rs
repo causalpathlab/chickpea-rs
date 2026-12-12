@@ -15,8 +15,14 @@
 //! on the propensity, the same overlap-weighted effect from an expected
 //! outcome per arm (`augmented_overlap_contrast`), in the reported round;
 //! the reported effect is the one the rounds select on. A single-effect softmax
-//! over the peaks' z selects one effect per round, and the selection enters
-//! the other peaks' propensity models and expected outcome, as the
+//! selects one effect per round: each peak weighed by its Wakefield ABF
+//! (prior `N(0, w0)`; the mean over its break points), with prior
+//! `(1 - pi0) / p`, beside `pi0` for no effect on any peak (`null_weight`),
+//! so `alpha` and the PIPs shrink by the evidence a round leaves for none;
+//! its credible set is where the effect is given that there is one, and a
+//! round whose set holds no peak past the cutoff adds no effect. The
+//! selection enters the other peaks' propensity models and expected
+//! outcome, as the
 //! confounder `eta_j = sum_{k != j} alpha_k sum_c w_kc theta_kc A_kc`, the
 //! effect's predicted effect on expression (a factor of at most
 //! `max_eta_levels` levels). Expression is never residualized. Peaks
@@ -66,6 +72,9 @@ pub struct FineMapParams {
     pub cutoff: Option<f64>,
     /// ABF prior sd of an effect, as a fraction of `sd(Y)`.
     pub prior_sd_ratio: f64,
+    /// Prior weight `pi0` that a round's effect is on none of the peaks:
+    /// each round's `alpha` is shrunk by the evidence it leaves for none.
+    pub null_weight: f64,
     /// A break point is tested only when at least this many cells are at or
     /// above it and as many below it (the run's `--min-arm-cells`, every
     /// method's one rule), and each arm keeps a cell in every training fold.
@@ -94,6 +103,7 @@ impl Default for FineMapParams {
             outcome: OutcomeParams::default(),
             cutoff: None,
             prior_sd_ratio: 0.2,
+            null_weight: 0.5,
             min_arm_cells: crate::peak_to_gene::MIN_ARM_CELLS,
             max_eta_levels: 8,
             arm_min_pip: 0.1,
@@ -154,11 +164,14 @@ pub struct RoundStats {
     /// under the null with several break points.
     pub z: Vec<f64>,
     /// Joint Wald z of the break points, with the sign of `theta`: the
-    /// selection z.
+    /// test a round's effect must pass.
     pub z_wald: Vec<f64>,
+    /// Each peak's log ABF ([`Merged::log_bf`]): what the selection weighs.
+    pub log_bf: Vec<f64>,
     /// `[peak][break point]`.
     pub break_points: Vec<Vec<BreakPointStats>>,
-    /// Tested (a break point with a usable variance) and not in an earlier
+    /// Tested (a break point with a usable variance, so a finite `log_bf`)
+    /// and not in an earlier
     /// effect's credible set at the start of the round.
     pub selectable: Vec<bool>,
 }
@@ -168,7 +181,9 @@ pub struct RoundStats {
 pub struct FineMap {
     /// One entry per round run; the last is the one reported.
     pub history: Vec<RoundStats>,
-    /// `alpha[l][j]`, one row per selected effect.
+    /// `alpha[l][j]`, one row per selected effect, the null's share taken
+    /// out: a row sums to one less it, and its credible set covers
+    /// `coverage` of the row over that sum.
     pub alpha: Vec<Vec<f64>>,
     /// Credible set of each effect (peak indices, by decreasing alpha).
     pub credible_sets: Vec<Vec<usize>>,
@@ -299,7 +314,12 @@ fn term(steps: &[(f64, f64)], d: f64) -> f64 {
 }
 
 struct Effect {
+    /// Per peak, with the null's share taken out.
     alpha: Vec<f64>,
+    /// Per peak, given that there is an effect: `alpha` over its sum.
+    alpha_given: Vec<f64>,
+    /// Where the effect is given that there is one: `alpha_given` reaches
+    /// the coverage on it.
     cs: Vec<usize>,
     pred: Prediction,
 }
@@ -656,12 +676,26 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Single-effect selection from a round's Wald z.
-    fn select(&self, stats: &RoundStats) -> Effect {
-        let alpha = softmax_alpha(&stats.z_wald, &stats.selectable);
-        let cs = credible_set(&alpha, self.params.coverage);
+    /// The round's effect, the one place that decides whether a round adds
+    /// one: `None` when its credible set holds no selectable peak whose |z|
+    /// passed the cutoff (none passed, or the ABF puts the effect where the
+    /// test found none).
+    fn select(&self, stats: &RoundStats) -> Option<Effect> {
+        let alpha = abf_alpha_with_null(&stats.log_bf, &stats.selectable, self.params.null_weight);
+        // where the effect is, given that there is one
+        let with_effect: f64 = alpha.iter().sum();
+        let alpha_given: Vec<f64> = alpha.iter().map(|a| a / with_effect).collect();
+        let cs = credible_set(&alpha_given, self.params.coverage);
+        if !cs.iter().any(|&j| stats.z_wald[j].abs() >= self.cutoff) {
+            return None;
+        }
         let pred = Prediction::new(self.input.peaks, self.input.y.len(), &alpha, stats);
-        Effect { alpha, cs, pred }
+        Some(Effect {
+            alpha,
+            alpha_given,
+            cs,
+            pred,
+        })
     }
 
     fn run(&self) -> FineMap {
@@ -675,10 +709,11 @@ impl<'a> Ctx<'a> {
         // forward rounds: each adds one factor to the previous round's
         // designs, so the previous round's coefficients are the start
         let mut starts = first_starts.clone();
-        while effects.len() < self.params.max_effects
-            && max_selectable_z(history.last().expect("a round")) >= self.cutoff
-        {
-            effects.push(self.select(history.last().expect("a round")));
+        while effects.len() < self.params.max_effects {
+            let Some(eff) = self.select(history.last().expect("a round")) else {
+                break;
+            };
+            effects.push(eff);
             let refs: Vec<&Effect> = effects.iter().collect();
             let (stats, next) = self.round(&refs, &starts);
             history.push(stats);
@@ -709,13 +744,12 @@ impl<'a> Ctx<'a> {
                         .collect();
                     let (stats, coefs) = self.round(&others, &first_starts);
                     last_coefs = coefs;
-                    if max_selectable_z(&stats) < self.cutoff {
+                    let Some(eff) = self.select(&stats) else {
                         effects.remove(r);
                         history.push(stats);
                         changed = true;
                         continue;
-                    }
-                    let eff = self.select(&stats);
+                    };
                     changed |= sorted(&eff.cs) != sorted(&effects[r].cs);
                     effects[r] = eff;
                     history.push(stats);
@@ -734,12 +768,16 @@ impl<'a> Ctx<'a> {
         }
 
         // the selected peaks' effects with an expected outcome per arm, in
-        // the reported round, on the propensities it fitted
+        // the reported round, on the propensities it fitted; chosen by the
+        // PIP given the effects, as the credible sets are: the null's share
+        // is no reason to skip the check
+        let given: Vec<&[f64]> = effects.iter().map(|e| e.alpha_given.as_slice()).collect();
+        let pip_given = pip(&given, p);
         let alpha: Vec<&[f64]> = effects.iter().map(|e| e.alpha.as_slice()).collect();
         let pip = pip(&alpha, p);
         let in_cs = |j: &usize| effects.iter().any(|e| e.cs.contains(j));
         let selected: Vec<usize> = (0..p)
-            .filter(|j| pip[*j] >= self.params.arm_min_pip && in_cs(j))
+            .filter(|j| pip_given[*j] >= self.params.arm_min_pip && in_cs(j))
             .collect();
         let refs: Vec<&Effect> = effects.iter().collect();
         let (mut arm_theta, mut arm_se) = (vec![f64::NAN; p], vec![f64::NAN; p]);
@@ -774,15 +812,22 @@ fn own_term_vanishes(effects: &[&Effect], j: usize) -> bool {
     effects.iter().all(|e| e.pred.vanishes[j])
 }
 
-/// `alpha_j ∝ exp(z_j^2 / 2)` over the selectable peaks (the uniform prior
-/// cancels), zero elsewhere.
-fn softmax_alpha(z: &[f64], selectable: &[bool]) -> Vec<f64> {
-    let lw: Vec<f64> = z
+/// A round's `alpha`: each selectable peak's ABF (`log_bf`) with prior
+/// `(1 - pi0) / p` over the `p` selectable peaks, beside `pi0` for no
+/// effect on any (ABF 1); zero elsewhere. The peaks' `alpha` sum to one
+/// less the null's share.
+fn abf_alpha_with_null(log_bf: &[f64], selectable: &[bool], null_weight: f64) -> Vec<f64> {
+    let p = selectable.iter().filter(|&&s| s).count();
+    let prior = ((1.0 - null_weight) / p as f64).ln();
+    let mut lw: Vec<f64> = log_bf
         .iter()
         .zip(selectable)
-        .map(|(&z, &s)| if s { 0.5 * z * z } else { f64::NEG_INFINITY })
+        .map(|(&l, &s)| if s { prior + l } else { f64::NEG_INFINITY })
         .collect();
-    normalize_log_weights(&lw).unwrap_or_else(|| vec![0.0; z.len()])
+    lw.push(null_weight.ln());
+    let mut w = normalize_log_weights(&lw).unwrap_or_else(|| vec![0.0; lw.len()]);
+    w.pop();
+    w
 }
 
 /// The smallest set of peaks whose `alpha` sum to at least `coverage`, by
@@ -812,17 +857,6 @@ fn pip(alpha: &[&[f64]], p: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Largest |z| among the selectable peaks (0 if none).
-fn max_selectable_z(stats: &RoundStats) -> f64 {
-    stats
-        .z_wald
-        .iter()
-        .zip(&stats.selectable)
-        .filter(|(_, &s)| s)
-        .map(|(z, _)| z.abs())
-        .fold(0.0, f64::max)
-}
-
 fn sorted(v: &[usize]) -> Vec<usize> {
     let mut s = v.to_vec();
     s.sort_unstable();
@@ -833,7 +867,7 @@ fn sorted(v: &[usize]) -> Vec<usize> {
 /// selectable, so it takes no share of an effect.
 fn round_stats(fits: Vec<PeakFit>, mut selectable: Vec<bool>) -> RoundStats {
     for (s, f) in selectable.iter_mut().zip(&fits) {
-        *s &= f.merged.var.is_finite();
+        *s &= f.merged.var.is_finite() && f.merged.log_bf.is_finite();
     }
     let theta = fits.iter().map(|f| f.merged.theta).collect();
     let se = fits.iter().map(|f| f.merged.var.sqrt()).collect();
@@ -842,11 +876,13 @@ fn round_stats(fits: Vec<PeakFit>, mut selectable: Vec<bool>) -> RoundStats {
         .map(|f| z_score(f.merged.theta, f.merged.var))
         .collect();
     let z_wald = fits.iter().map(|f| f.merged.z_wald).collect();
+    let log_bf = fits.iter().map(|f| f.merged.log_bf).collect();
     RoundStats {
         theta,
         se,
         z,
         z_wald,
+        log_bf,
         break_points: fits.into_iter().map(|f| f.break_points).collect(),
         selectable,
     }
@@ -885,6 +921,10 @@ fn validate(input: &GeneInput, confounders: &Confounders, params: &FineMapParams
     ensure!(
         params.prior_sd_ratio > 0.0,
         "prior_sd_ratio must be positive"
+    );
+    ensure!(
+        (0.0..1.0).contains(&params.null_weight),
+        "null_weight must be in [0, 1)"
     );
     ensure!(
         params.max_eta_levels >= 2,

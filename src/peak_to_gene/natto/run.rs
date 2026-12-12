@@ -58,6 +58,17 @@ pub struct FineMapArgs {
 
     #[arg(
         long,
+        default_value_t = 0.5,
+        help = "Prior weight that a round's effect is on none of the peaks (pi0, in [0, 1))",
+        long_help = "Prior weight pi0 that a round's effect is on none of the gene's peaks, in [0, 1).\n\
+                     Each round weighs the peaks by Wakefield's ABF with prior (1 - pi0) / p each, beside pi0 for none,\n\
+                     so the PIPs shrink by the evidence a round leaves for no effect.\n\
+                     Credible sets are where the effect is, given that there is one."
+    )]
+    pub null_weight: f64,
+
+    #[arg(
+        long,
         help = "Stopping cutoff on |z| [default: Bonferroni at 0.05 over the gene's peaks]"
     )]
     pub cutoff: Option<f64>,
@@ -134,6 +145,7 @@ impl FineMapArgs {
         FineMapParams {
             max_effects: self.max_effects,
             coverage: self.coverage,
+            null_weight: self.null_weight,
             overlap: self.overlap,
             outcome: OutcomeParams {
                 knots: self.outcome_knots,

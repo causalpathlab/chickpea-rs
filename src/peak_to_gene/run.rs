@@ -40,7 +40,8 @@ pub enum PeakToGeneMethod {
                       from cross-fitted propensities and expected outcomes on the confounders (a natural spline basis of each in the latter):\n\
                       each cell's RNA and ATAC depth, batch, covariate shares (mito, ribo) and module scores, expression PCs and accessibility LSI;\n\
                       module scores, PCs and LSI over the other chromosomes' genes and peaks only (never the embedding).\n\
-                      Peaks are selected one effect at a time, SuSiE-like,\n\
+                      Peaks are selected one effect at a time,\n\
+                      each round weighing them by Wakefield's ABF beside a weight for no effect (--null-weight),\n\
                       each selection entering the other peaks' propensities,\n\
                       until no peak passes the cutoff; each effect gets a credible set and each peak a PIP.\n\
                       \n\

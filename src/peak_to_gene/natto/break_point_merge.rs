@@ -41,6 +41,9 @@ pub struct Merged {
     pub theta: f64,
     pub var: f64,
     pub z_wald: f64,
+    /// The peak's log ABF: the mean of its tested break points' ABFs (a
+    /// uniform prior over them), `-inf` with none.
+    pub log_bf: f64,
     /// ABF weight per input break point (0 for a dropped one).
     pub weights: Vec<f64>,
 }
@@ -69,10 +72,12 @@ pub fn merge_break_points(cuts: &[Option<&Contrast>], w0: f64) -> Merged {
             theta: 0.0,
             var: f64::INFINITY,
             z_wald: 0.0,
+            log_bf: f64::NEG_INFINITY,
             weights: vec![0.0; cuts.len()],
         };
     };
     let tested: Vec<(&Contrast, f64)> = usable.iter().flatten().copied().collect();
+    let log_bf = log_mean_exp(labf.iter().copied().filter(|l| l.is_finite()));
     let mut psi = vec![0.0; tested[0].0.psi.len()];
     let mut theta = 0.0;
     for (u, &w) in usable.iter().zip(&weights) {
@@ -85,8 +90,19 @@ pub fn merge_break_points(cuts: &[Option<&Contrast>], w0: f64) -> Merged {
         theta,
         var: ij_cov(&psi, &psi),
         z_wald: wald_z(&tested).copysign(theta),
+        log_bf,
         weights,
     }
+}
+
+/// `ln(mean(exp(l)))` of the values, `-inf` with none.
+fn log_mean_exp(l: impl Iterator<Item = f64>) -> f64 {
+    let l: Vec<f64> = l.collect();
+    let mx = l.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !mx.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    mx + (l.iter().map(|x| (x - mx).exp()).sum::<f64>() / l.len() as f64).ln()
 }
 
 /// `|z|` of the joint Wald test that every break point's effect is zero,
@@ -135,7 +151,7 @@ fn wald_z(cuts: &[(&Contrast, f64)]) -> f64 {
 }
 
 /// The largest |z| reported: an overflowing statistic is capped here, where
-/// `z^2 / 2` (the softmax's log weight) is still finite.
+/// `z^2 / 2` (bounding the softmax's log ABF) is still finite.
 pub const Z_MAX: f64 = 1e150;
 
 /// `|z|` of the two-sided normal test with the same p-value as a chi-square
@@ -240,6 +256,22 @@ mod tests {
         assert!((m.theta - 0.5).abs() < 1e-12);
         assert!((m.var - c.ij_var()).abs() < 1e-12);
         assert!((m.z_wald - z_score(c.theta, c.ij_var())).abs() < 1e-9);
+        assert!((m.log_bf - log_abf(c.theta, c.ij_var(), 0.04)).abs() < 1e-12);
+    }
+
+    /// A peak's ABF is the mean of its break points' ABFs; with none, -inf.
+    #[test]
+    fn a_peaks_abf_is_the_mean_of_its_break_points() {
+        let a = contrast(0.5, vec![1.0, -1.0, 2.0, -2.0]);
+        let b = contrast(0.1, vec![2.0, -2.0, 1.0, -1.0]);
+        let m = merge_break_points(&[Some(&a), Some(&b)], 0.04);
+        let mean = 0.5
+            * (log_abf(a.theta, a.ij_var(), 0.04).exp() + log_abf(b.theta, b.ij_var(), 0.04).exp());
+        assert!((m.log_bf - mean.ln()).abs() < 1e-9);
+        assert_eq!(
+            merge_break_points(&[None, None], 0.04).log_bf,
+            f64::NEG_INFINITY
+        );
     }
 
     #[test]

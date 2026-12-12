@@ -1,4 +1,5 @@
 use super::*;
+use crate::peak_to_gene::natto::break_point_merge::log_abf;
 use crate::peak_to_gene::natto::overlap_rule::OverlapRule;
 use crate::peak_to_gene::peak_exposures::SparseCounts;
 use crate::peak_to_gene::propensity_logistic::sigmoid;
@@ -225,6 +226,7 @@ fn round_with(break_points: &[&[(f64, f64)]]) -> RoundStats {
         se: vec![f64::NAN; p],
         z: vec![f64::NAN; p],
         z_wald: vec![f64::NAN; p],
+        log_bf: vec![f64::NAN; p],
         break_points: break_points
             .iter()
             .map(|b| b.iter().map(stats).collect())
@@ -322,12 +324,43 @@ fn a_selected_peak_with_spread_counts_still_adjusts_its_proxy() {
 
 #[test]
 fn an_excluded_peak_gets_no_probability() {
-    let a = softmax_alpha(&[10.0, 1.0, 0.5], &[false, true, true]);
+    let a = abf_alpha_with_null(&[10.0, 1.0, 0.5], &[false, true, true], 0.0);
     assert_eq!(a[0], 0.0);
     assert!((a.iter().sum::<f64>() - 1.0).abs() < 1e-12);
     assert_eq!(credible_set(&[0.05, 0.6, 0.3, 0.05], 0.85), vec![1, 2]);
     let p = pip(&[&[0.7, 0.3], &[0.5, 0.5]], 2);
     assert!((p[0] - (1.0 - 0.3 * 0.5)).abs() < 1e-12);
+}
+
+/// With no evidence (every estimate 0), each peak's ABF is below one, so
+/// the null keeps more than its prior share.
+#[test]
+fn no_evidence_leaves_the_null_more_than_its_prior() {
+    let lbf = log_abf(0.0, 1.0, 4.0);
+    let a = abf_alpha_with_null(&[lbf, lbf], &[true, true], 0.5);
+    let null_share = 1.0 - a.iter().sum::<f64>();
+    assert!(null_share > 0.5, "null share {null_share}");
+}
+
+/// A clear effect leaves the null almost nothing.
+#[test]
+fn a_clear_effect_takes_nearly_all() {
+    let a = abf_alpha_with_null(
+        &[log_abf(6.0, 1.0, 4.0), log_abf(0.0, 1.0, 4.0)],
+        &[true, true],
+        0.5,
+    );
+    assert!(a[0] > 0.99, "{a:?}");
+}
+
+/// Past the cutoff, a noisy peak counts for less than a precise one with
+/// the same z (at small z, Wakefield's ABF can favour the noisy one).
+#[test]
+fn past_the_cutoff_a_precise_peak_outweighs_a_noisy_one() {
+    let (z, se) = (4.0, [0.1_f64, 10.0]);
+    let lbf = se.map(|s| log_abf(z * s, s * s, 4.0));
+    let a = abf_alpha_with_null(&lbf, &[true, true], 0.0);
+    assert!(a[0] > a[1], "{a:?}");
 }
 
 #[test]

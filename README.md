@@ -342,9 +342,16 @@ peak from its neighbours (pseudobulks would average it away).
   `--min-arm-cells` counts cells before the trim, a larger value does not
   bound the cells in the overlap: watch `fewest_in_overlap` and
   `fewest_effective`.
-- **Selection.** Effects are selected one at a time, SuSiE-like: each
-  round's softmax over the peaks' z gives an effect's credible set
-  (`--coverage`), and the selected effects enter every other peak's
+- **Selection.** Effects are selected one at a time: each round weighs the
+  peaks by Wakefield's approximate Bayes factor of their effect (prior sd
+  of an effect 0.2 of the gene's sd: past the cutoff, a noisy peak counts
+  for less than a precise one with the same z), each with prior weight
+  `(1 − π₀)/p`, beside
+  `π₀` for no effect on any peak (`--null-weight`, 0.5: even odds). The
+  PIPs then shrink by the evidence a round leaves for none, and the
+  credible set (`--coverage`) is where the effect is given that there is
+  one. A round whose credible set holds no peak past the cutoff adds no
+  effect. The selected effects enter every other peak's
   propensities and expected outcome, until no peak passes the cutoff
   (Bonferroni at 0.05 over the gene's peaks, or `--cutoff`). Backfitting
   then redoes each effect with the others held fixed, sweep by sweep
@@ -379,7 +386,7 @@ all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`:
 | File | Contents |
 |------|----------|
 | `causal_links` | per gene and cis peak: `distance`, `theta` and `se` (the overlap-weighted effect, adjusted for every selected effect, with the expected outcome shared by the arms; `se` is its standard error under no effect, the scale of the test, not an interval's; NaN when untested), joint Wald `z`, `pip`, `effect` (the credible set holding it, -1 for none), and `arm_theta`, `arm_se` (a diagnostic, not the reported effect: the same effect from an expected outcome per arm, `arm_se` its sandwich standard error; peaks in a credible set with PIP ≥ 0.1, NaN elsewhere) |
-| `causal_effects` | each effect's credible set, with `alpha` |
+| `causal_effects` | each effect's credible set, with `alpha` (the null's share taken out: the set covers `--coverage` of `alpha` over its sum) |
 | `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, `fewest_effective` (effective cells of the thinner arm under the overlap weights), `outside_overlap` (share of cells outside the overlap), `left_overlap` (share of all cells in round 1's overlap and outside this one), `fewest_in_overlap` (fewest cells in the overlap in an arm of a training fold; no effect at 0), and `smd` (largest standardized mean difference of a confounder between the arms under the overlap weights) |
 | `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds` (every round run, backfitting's included), `backfit_sweeps` (0 with fewer than two effects), `backfit_settled` (1 when the last sweep changed no credible set or there was nothing to backfit, 0 when the sweeps ran out first or the gene was skipped), `cutoff`, and why it was `skipped` |
 | `causal_rounds` | with `--write-rounds`: every round's estimates |
