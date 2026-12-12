@@ -4,9 +4,9 @@
 //! points (`A_jc = 1[D_j >= tau_jc]`). Each exposure's effect on expression is
 //! an overlap-weighted contrast (`overlap_contrast`) with its own
 //! cross-fitted logistic propensity on the confounders `W` and the expected
-//! outcome on the same covariates, over the cells whose propensity is in
-//! `[trim, 1 - trim]` (a break point with fewer than `min_kept` such cells
-//! in an arm of some training fold is set aside). The rounds use one
+//! outcome on the same covariates, over the cells its overlap keeps (the
+//! overlap rule, [`super::overlap_rule`]: the cells kept, and when a break
+//! point is set aside). The rounds use one
 //! expected outcome for both arms, `m = E[Y | W, eta]`: under no effect it
 //! is each arm's, so a poor propensity does not inflate the null z. The
 //! contrast's variance is the one under no effect, from expression's
@@ -33,9 +33,8 @@
 //! for any break points.
 
 use super::break_point_merge::{merge_break_points, normalize_log_weights, Merged};
-use super::effect_contrasts::{
-    augmented_overlap_contrast, overlap, overlap_contrast, overlap_weights, z_score, Contrast,
-};
+use super::effect_contrasts::{augmented_overlap_contrast, overlap_contrast, z_score, Contrast};
+use super::overlap_rule::{Overlap, OverlapRule, SetAside};
 use crate::peak_to_gene::expected_outcome::{ExpectedOutcome, OutcomeParams, Response};
 use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures, Starts};
 use crate::peak_to_gene::propensity_logistic::{
@@ -54,11 +53,8 @@ pub struct FineMapParams {
     pub max_effects: usize,
     /// Credible-set level `rho`.
     pub coverage: f64,
-    /// Cells with a propensity outside `[trim, 1 - trim]` are left out.
-    pub trim: f64,
-    /// A break point with fewer kept cells than this in an arm of some
-    /// training fold is set aside: too little overlap to speak for.
-    pub min_kept: usize,
+    /// Which cells a contrast keeps, and when a break point is set aside.
+    pub overlap: OverlapRule,
     /// How the expected outcome is fitted.
     pub outcome: OutcomeParams,
     /// Stopping cutoff on |z|; `None` = Bonferroni at level 0.05 over the
@@ -70,9 +66,6 @@ pub struct FineMapParams {
     /// A break point is dropped if either arm has fewer cells in some
     /// training fold.
     pub min_arm: usize,
-    /// A break point is dropped if either arm has fewer effective cells
-    /// under the overlap weights: too little overlap.
-    pub min_ess: f64,
     /// `eta` enters as a factor of at most this many levels (else quantile
     /// bins).
     pub max_eta_levels: usize,
@@ -91,13 +84,11 @@ impl Default for FineMapParams {
         Self {
             max_effects: 10,
             coverage: 0.95,
-            trim: 0.01,
-            min_kept: 50,
+            overlap: OverlapRule::default(),
             outcome: OutcomeParams::default(),
             cutoff: None,
             prior_sd_ratio: 0.2,
             min_arm: 10,
-            min_ess: 20.0,
             max_eta_levels: 8,
             arm_min_pip: 0.1,
             logit: LogitParams::default(),
@@ -127,11 +118,17 @@ pub struct BreakPointStats {
     pub ess: f64,
     /// Fraction of cells left out for a propensity outside the overlap.
     pub trimmed: f64,
+    /// Fraction of all cells left out that round 1 kept (0 in round 1; NaN
+    /// where no propensity was fitted).
+    pub newly_trimmed: f64,
     /// The fewest kept cells in an arm of a training fold.
     pub kept: f64,
     /// Largest |standardized mean difference| of a confounder between the
     /// arms under the overlap weights: the balance they leave.
     pub smd: f64,
+    /// Why it was set aside, when it was (`None` too where no propensity
+    /// was fitted).
+    pub set_aside: Option<SetAside>,
 }
 
 /// One round's estimates, per peak.
@@ -266,8 +263,10 @@ struct BreakPointFit {
     coef: Option<Vec<DVector<f64>>>,
     ess: f64,
     trimmed: f64,
+    newly_trimmed: f64,
     kept: f64,
     smd: f64,
+    set_aside: Option<SetAside>,
 }
 
 /// Where a break point's propensity in a round comes from.
@@ -281,19 +280,13 @@ enum Propensity<'d> {
     Fitted(&'d FoldDesigns, &'d [DVector<f64>]),
 }
 
-/// One break point's exposure and cross-fitted propensity in a round, the
-/// cells it keeps, and its diagnostics.
+/// One break point's exposure and cross-fitted propensity in a round, and
+/// its overlap.
 struct Exposure {
     a: Vec<bool>,
     e: Vec<f64>,
-    keep: Vec<bool>,
-    /// Each cell's overlap weight ([`overlap_weights`]).
-    w: Vec<f64>,
     coef: Vec<DVector<f64>>,
-    ess: f64,
-    trimmed: f64,
-    /// The fewest kept cells in an arm of a training fold.
-    kept: usize,
+    overlap: Overlap,
 }
 
 /// One peak's fit in a round.
@@ -400,26 +393,22 @@ impl<'a> Ctx<'a> {
             }
             Propensity::Fitted(designs, coef) => (crossfit_predict(designs, coef), coef.to_vec()),
         };
-        let (keep, trimmed) = overlap(&e, self.params.trim);
-        let w = overlap_weights(&a, &e, &keep);
-        let ess = arm_ess(&a, &w);
-        let kept = fewest_kept(&a, &keep, &self.base.folds().test);
+        // round 1's propensity, the one the peak was made with: the cells
+        // it keeps are what a later round's trimming is set against
+        let round_one = match propensity {
+            Propensity::First => None,
+            _ => Some(crossfit_predict(self.base, first)),
+        };
+        let overlap =
+            self.params
+                .overlap
+                .overlap(&a, &e, round_one.as_deref(), &self.base.folds().test);
         Some(Exposure {
             a,
             e,
-            keep,
-            w,
             coef,
-            ess,
-            trimmed,
-            kept,
+            overlap,
         })
-    }
-
-    /// Whether an exposure's contrast is estimated: enough kept cells, and
-    /// enough effective cells, on each side.
-    fn estimable(&self, x: &Exposure) -> bool {
-        x.kept >= self.params.min_kept && x.ess >= self.params.min_ess
     }
 
     /// The shared expected outcome of expression on `designs`.
@@ -451,20 +440,25 @@ impl<'a> Ctx<'a> {
                         coef: None,
                         ess: f64::NAN,
                         trimmed: f64::NAN,
+                        newly_trimmed: f64::NAN,
                         kept: f64::NAN,
                         smd: f64::NAN,
+                        set_aside: None,
                     };
                 };
-                let contrast = self.estimable(&x).then(|| {
-                    overlap_contrast(self.input.y, &x.a, &x.e, (m, &self.v_base), &x.keep)
+                let o = &x.overlap;
+                let contrast = o.set_aside.is_none().then(|| {
+                    overlap_contrast(self.input.y, &x.a, &x.e, (m, &self.v_base), &o.keep)
                 });
                 BreakPointFit {
                     contrast,
-                    smd: self.confounders.imbalance(&x.a, &x.w),
+                    smd: self.confounders.imbalance(&x.a, &o.w),
+                    ess: o.ess,
+                    trimmed: o.trimmed,
+                    newly_trimmed: o.newly_trimmed,
+                    kept: o.kept as f64,
+                    set_aside: o.set_aside,
                     coef: Some(x.coef),
-                    ess: x.ess,
-                    trimmed: x.trimmed,
-                    kept: x.kept as f64,
                 }
             })
             .collect();
@@ -493,8 +487,10 @@ impl<'a> Ctx<'a> {
                     weight,
                     ess: f.ess,
                     trimmed: f.trimmed,
+                    newly_trimmed: f.newly_trimmed,
                     kept: f.kept,
                     smd: f.smd,
+                    set_aside: f.set_aside,
                 }
             })
             .collect();
@@ -582,7 +578,7 @@ impl<'a> Ctx<'a> {
                     _ => Propensity::First,
                 };
                 let x = self.exposure(j, c, propensity)?;
-                if !self.estimable(&x) {
+                if x.overlap.set_aside.is_some() {
                     return None;
                 }
                 let (mu1, mu0) = self.outcome.per_arm(
@@ -595,7 +591,7 @@ impl<'a> Ctx<'a> {
                     &x.a,
                     &x.e,
                     (&mu1, &mu0),
-                    &x.keep,
+                    &x.overlap.keep,
                 ))
             })
             .collect();
@@ -711,44 +707,10 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// The effective cells of the thinner arm of exposure `a` under the cells'
-/// weights `w` (0 leaves a cell out): `(sum w)^2 / sum w^2` per arm.
-fn arm_ess(a: &[bool], w: &[f64]) -> f64 {
-    let mut s = [[0.0; 2]; 2];
-    for (&ai, &w) in a.iter().zip(w) {
-        let arm = &mut s[usize::from(ai)];
-        arm[0] += w;
-        arm[1] += w * w;
-    }
-    s.iter()
-        .map(|[sw, sw2]| if *sw2 > 0.0 { sw * sw / sw2 } else { 0.0 })
-        .fold(f64::INFINITY, f64::min)
-}
-
 /// Whether every effect's term of peak `j` vanishes at the coding's
 /// precision: its designs are then the full predictions'.
 fn own_term_vanishes(effects: &[&Effect], j: usize) -> bool {
     effects.iter().all(|e| e.pred.vanishes[j])
-}
-
-/// The fewest kept cells (`keep`) in an arm of exposure `a` over the
-/// training folds: all cells less each fold's `test` cells.
-pub(super) fn fewest_kept(a: &[bool], keep: &[bool], test: &[Vec<usize>]) -> usize {
-    let count = |cells: &mut dyn Iterator<Item = usize>| {
-        let mut n = [0usize; 2];
-        cells
-            .filter(|&i| keep[i])
-            .for_each(|i| n[usize::from(a[i])] += 1);
-        n
-    };
-    let total = count(&mut (0..a.len()));
-    test.iter()
-        .map(|t| {
-            let held = count(&mut t.iter().copied());
-            (total[0] - held[0]).min(total[1] - held[1])
-        })
-        .min()
-        .unwrap_or(0)
 }
 
 /// `alpha_j ∝ exp(z_j^2 / 2)` over the selectable peaks (the uniform prior
@@ -846,12 +808,7 @@ fn validate(input: &GeneInput, confounders: &Confounders, params: &FineMapParams
         "expression has non-finite values"
     );
     ensure!(input.y.population_std_dev() > 0.0, "expression is constant");
-    ensure!(
-        params.trim > 0.0 && params.trim < 0.5,
-        "trim must be in (0, 0.5)"
-    );
-    ensure!(params.min_kept >= 1, "min_kept must be at least 1");
-    ensure!(params.min_ess >= 0.0, "min_ess must not be negative");
+    params.overlap.validate()?;
     ensure!(
         params.coverage > 0.0 && params.coverage < 1.0,
         "coverage must be in (0, 1)"

@@ -25,10 +25,9 @@
 //! product of their errors does not shrink; it is reported, not asserted.
 //! The overlap contrast must keep the null calibrated in every other cell.
 
-use super::effect_contrasts::{
-    augmented_overlap_contrast, overlap, overlap_contrast, z_score, Contrast,
-};
-use super::selection_rounds::{fewest_kept, outcome_and_variance};
+use super::effect_contrasts::{augmented_overlap_contrast, overlap_contrast, z_score, Contrast};
+use super::overlap_rule::fewest_kept;
+use super::selection_rounds::outcome_and_variance;
 use super::FineMapParams;
 use crate::peak_to_gene::expected_outcome::OutcomeParams;
 use crate::peak_to_gene::peak_exposures::Confounders;
@@ -166,8 +165,9 @@ fn draw(cell: Cell, n: usize, effect: f64, seed: u64) -> Option<[(f64, f64); 4]>
     let c = Confounders::new(&w, label, 5, OutcomeParams::default()).expect("confounders");
     let designs = &c.designs;
     let e = crossfit_propensity(&a, None, designs, &LogitParams::default()).e;
-    let (keep, _) = overlap(&e, 0.01);
-    if fewest_kept(&a, &keep, &designs.folds().test) < FineMapParams::default().min_kept {
+    let rule = FineMapParams::default().overlap;
+    let (keep, _) = rule.kept_cells(&e);
+    if fewest_kept(&a, &keep, &designs.folds().test) < rule.min_kept {
         return None;
     }
     let response = c.outcome.response(&y);

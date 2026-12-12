@@ -8,6 +8,7 @@
 //! ([`super::selection_rounds::fine_map_gene`]).
 
 use super::causal_links::{self, write_tables, GeneFit, OUTPUT_STEMS, ROUNDS};
+use super::overlap_rule::{OverlapRule, SetAside};
 use super::selection_rounds::{fine_map_gene, FineMapParams, GeneInput};
 use crate::peak_to_gene::expected_outcome::OutcomeParams;
 use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures};
@@ -72,10 +73,47 @@ pub struct FineMapArgs {
     )]
     pub cutoff: Option<f64>,
 
+    #[command(flatten, next_help_heading = "Overlap")]
+    #[serde(flatten)]
+    pub overlap: OverlapArgs,
+
+    #[arg(
+        long,
+        default_value_t = 5,
+        help = "Spline knots per confounder in the expected outcome (below 3: linear)"
+    )]
+    pub outcome_knots: usize,
+
+    #[arg(
+        long,
+        default_value_t = 1.0,
+        help = "Ridge penalty of the expected outcome, on standardized columns"
+    )]
+    pub outcome_ridge: f64,
+
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Backfitting sweeps after the forward rounds"
+    )]
+    pub backfit_sweeps: usize,
+
+    #[arg(
+        long,
+        help = "Also write {out}.causal_rounds.parquet: every round's estimates"
+    )]
+    pub write_rounds: bool,
+}
+
+/// The overlap flags: which break points get a propensity (`min_arm`),
+/// and the overlap rule ([`OverlapRule`]): which cells a contrast keeps,
+/// and when a break point is set aside.
+#[derive(Args, Debug, Clone, serde::Serialize)]
+pub struct OverlapArgs {
     #[arg(
         long,
         default_value_t = 10,
-        help = "Least cells on each side of a break point in every training fold"
+        help = "Least cells on each side of a break point in every training fold, else it gets no propensity"
     )]
     pub min_arm: usize,
 
@@ -107,30 +145,27 @@ pub struct FineMapArgs {
 
     #[arg(
         long,
-        default_value_t = 5,
-        help = "Spline knots per confounder in the expected outcome (below 3: linear)"
-    )]
-    pub outcome_knots: usize,
-
-    #[arg(
-        long,
         default_value_t = 1.0,
-        help = "Ridge penalty of the expected outcome, on standardized columns"
+        help = "In a later round, set a break point aside when the cells its propensity trims but round 1's kept are more than this share of all cells (1: never)",
+        long_help = "In a later round, set a break point aside when the cells its propensity trims but round 1's kept are more than this share of all cells\n\
+                     (fqtl-rs NATTO's max_trimmed, 0.05 there).\n\
+                     Those cells are trimmed once the selected effects (eta) enter the propensity, as for a proxy of a selected peak,\n\
+                     whose overlap may then be too small to stand for the cells; cells round 1 already trimmed never count.\n\
+                     By default (1) none is set aside, and the share is only reported (newly_trimmed in causal_break_points):\n\
+                     the overlap weights e(1 - e) already give cells near the trim little weight."
     )]
-    pub outcome_ridge: f64,
+    pub max_newly_trimmed: f64,
+}
 
-    #[arg(
-        long,
-        default_value_t = 0,
-        help = "Backfitting sweeps after the forward rounds"
-    )]
-    pub backfit_sweeps: usize,
-
-    #[arg(
-        long,
-        help = "Also write {out}.causal_rounds.parquet: every round's estimates"
-    )]
-    pub write_rounds: bool,
+impl OverlapArgs {
+    fn rule(&self) -> OverlapRule {
+        OverlapRule {
+            trim: self.trim,
+            min_kept: self.min_kept,
+            min_ess: self.min_ess,
+            max_newly_trimmed: self.max_newly_trimmed,
+        }
+    }
 }
 
 /// The scale a gene's expression, the outcome, is taken on.
@@ -182,15 +217,13 @@ impl FineMapArgs {
         FineMapParams {
             max_effects: self.max_effects,
             coverage: self.coverage,
-            trim: self.trim,
-            min_kept: self.min_kept,
+            overlap: self.overlap.rule(),
             outcome: OutcomeParams {
                 knots: self.outcome_knots,
                 ridge: self.outcome_ridge,
             },
             cutoff: self.cutoff,
-            min_arm: self.min_arm,
-            min_ess: self.min_ess,
+            min_arm: self.overlap.min_arm,
             backfit_sweeps: self.backfit_sweeps,
             ..FineMapParams::default()
         }
@@ -206,6 +239,7 @@ const SMD_FLAG: f64 = 0.1;
 pub fn run_natto(args: &NattoArgs) -> anyhow::Result<()> {
     let fm = &args.fine_map;
     anyhow::ensure!(fm.break_points >= 1, "--break-points must be at least 1");
+    fm.overlap.rule().validate()?;
     let out = &args.common.out;
     with_prepared(
         &args.common,
@@ -245,20 +279,37 @@ pub fn run_natto(args: &NattoArgs) -> anyhow::Result<()> {
             }
 
             write_tables(out, p.genes, &p.gene_chr(), p.peaks, &fits, fm.write_rounds)?;
-            let (mut n_ok, mut effects, mut aside, mut imbalanced) = (0, 0, 0, 0);
+            let (mut n_ok, mut effects, mut imbalanced) = (0, 0, 0);
+            // set aside, by the overlap rule's reason
+            let (mut few_kept, mut few_effective, mut newly) = (0, 0, 0);
             for f in fits.iter().filter_map(|f| f.outcome.as_ref().ok()) {
                 n_ok += 1;
                 effects += f.credible_sets.len();
                 for s in f.last().break_points.iter().flatten() {
-                    aside += usize::from(s.kept < ctx.params.min_kept as f64);
+                    match s.set_aside {
+                        Some(SetAside::FewKept) => few_kept += 1,
+                        Some(SetAside::FewEffective) => few_effective += 1,
+                        Some(SetAside::NewlyTrimmed) => newly += 1,
+                        None => {}
+                    }
                     imbalanced += usize::from(s.theta.is_finite() && s.smd > SMD_FLAG);
                 }
             }
+            let rule = &ctx.params.overlap;
+            let newly = if rule.max_newly_trimmed < 1.0 {
+                format!(
+                    ", {newly} with over {} of all cells newly trimmed",
+                    rule.max_newly_trimmed
+                )
+            } else {
+                String::new()
+            };
             info!(
-                "Break points: {aside} set aside for overlap (fewer than {} kept cells in an \
-                 arm of a training fold), {imbalanced} estimated with a confounder's \
-                 weighted SMD over {SMD_FLAG}",
-                ctx.params.min_kept
+                "Break points set aside: {few_kept} with fewer than {} kept cells in an arm of \
+                 a training fold, {few_effective} with fewer than {} effective cells in an \
+                 arm{newly}; {imbalanced} estimated with a confounder's weighted SMD over \
+                 {SMD_FLAG}",
+                rule.min_kept, rule.min_ess,
             );
             info!(
                 "Done: {n_ok} genes fine-mapped ({} skipped), {effects} effects → {}",

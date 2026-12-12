@@ -13,7 +13,8 @@
 //! - `causal_effects`: each selected effect's credible set, with `alpha`;
 //! - `causal_break_points`: each peak's break points, with their effects,
 //!   ABF weights, the effective cells of the thinner arm, the fraction of
-//!   cells left out of the overlap (`trimmed`), the fewest kept cells in an
+//!   cells left out of the overlap (`trimmed`), the fraction of cells left
+//!   out that round 1 kept (`newly_trimmed`), the fewest kept cells in an
 //!   arm of a training fold (`kept`), and the largest weighted
 //!   standardized mean difference of a confounder between the arms
 //!   (`smd`);
@@ -248,7 +249,7 @@ fn write_break_points<'a>(
     let mut rows = Rows::default();
     let (mut tau, mut theta, mut se, mut z) = (vec![], vec![], vec![], vec![]);
     let (mut weight, mut ess, mut trimmed, mut smd) = (vec![], vec![], vec![], vec![]);
-    let mut kept = vec![];
+    let (mut kept, mut newly_trimmed) = (vec![], vec![]);
     for (f, fm) in fits {
         for (j, cuts) in fm.last().break_points.iter().enumerate() {
             for (c, s) in cuts.iter().enumerate() {
@@ -260,6 +261,7 @@ fn write_break_points<'a>(
                 weight.push(s.weight as f32);
                 ess.push(s.ess as f32);
                 trimmed.push(s.trimmed as f32);
+                newly_trimmed.push(s.newly_trimmed as f32);
                 kept.push(s.kept as f32);
                 smd.push(s.smd as f32);
             }
@@ -275,6 +277,7 @@ fn write_break_points<'a>(
             ("weight".into(), Column::F32(&weight)),
             ("ess".into(), Column::F32(&ess)),
             ("trimmed".into(), Column::F32(&trimmed)),
+            ("newly_trimmed".into(), Column::F32(&newly_trimmed)),
             ("kept".into(), Column::F32(&kept)),
             ("smd".into(), Column::F32(&smd)),
         ]),
