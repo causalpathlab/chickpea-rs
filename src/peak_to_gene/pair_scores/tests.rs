@@ -204,6 +204,7 @@ fn snapatac_calls_only_a_positive_z_a_link() {
     assert_eq!(value(ScoredMethod::Corr, -4.0), -4.0);
     assert_eq!(value(ScoredMethod::Ols, -4.0), -4.0);
     assert_eq!(value(ScoredMethod::Abc, -4.0), 9.0);
+    assert_eq!(value(ScoredMethod::Scarlink, -4.0), 9.0);
     assert_eq!(value(ScoredMethod::SnapAtac, -4.0), 0.0);
     assert_eq!(value(ScoredMethod::SnapAtac, 4.0), 4.0);
     assert!(value(ScoredMethod::SnapAtac, f64::NAN).is_nan());
@@ -212,24 +213,17 @@ fn snapatac_calls_only_a_positive_z_a_link() {
     assert!(!ScoredMethod::Corr.score_has_standard_error());
 }
 
-/// SnapATAC2 regresses expression on every cis peak at once by an elastic
-/// net: each peak gets its coefficient, the gene its R², and no z.
+/// Only scarlink fits a model per gene, and so has the gene's fit.
 #[test]
-fn snapatac2_fits_one_elastic_net_per_gene() {
-    let sim = simulate(1500, 4, 1, 7);
-    let s = scores(&sim, &Scorer::SnapAtac2);
-    let best = (0..4)
-        .max_by(|&a, &b| s.score[a].total_cmp(&s.score[b]))
-        .unwrap();
-    assert_eq!(best, sim.causal, "{:?}", s.score);
-    assert!(s.z.iter().all(|z| z.is_nan()));
-    assert!(s.fit > 0.0 && s.fit < 1.0, "{}", s.fit);
-    assert_eq!(
-        ScoredMethod::SnapAtac2.links_called_by(),
-        LinkCalledBy::Score
-    );
-    assert!(ScoredMethod::SnapAtac2.has_gene_fit() && ScoredMethod::Scarlink.has_gene_fit());
-    assert!(!ScoredMethod::SnapAtac.has_gene_fit());
+fn only_scarlink_has_a_gene_fit() {
+    for m in ScoredMethod::ALL {
+        assert_eq!(
+            m.has_gene_fit(),
+            m == ScoredMethod::Scarlink,
+            "{}",
+            m.name()
+        );
+    }
 }
 
 /// SnapATAC regresses each peak, binarized, on expression: the causal

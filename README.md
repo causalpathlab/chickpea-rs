@@ -8,7 +8,7 @@ ways: `chickpea embed-peak-to-gene` learns a joint gene, peak and cell
 embedding and reads links off it (which cis peaks co-vary with a gene);
 `chickpea peak-to-gene <method>` links them by one of its methods: `natto`
 fine-maps each gene's cis peaks causally, on cells (which cis peaks drive
-it), and `scarlink`, `snapatac`, `snapatac2`, `ols`, `corr`, `corr-bg` and `abc` score every cis pair
+it), and `scarlink`, `snapatac`, `ols`, `corr`, `corr-bg` and `abc` score every cis pair
 (see [Peak-to-gene](#peak-to-gene-links-by-method)). `chickpea link` runs
 `peak-to-gene natto`, then the embedding over its causal links.
 
@@ -188,8 +188,8 @@ Protocol on stdio:
 | `embed_p2g_run` | runs embed-peak-to-gene as a child `chickpea`, checked first, as a background job by default (follow it with `job_status` / `job_wait`); never writes over a run |
 | `embed_p2g_links` | a run's links, highest `score` first, for all genes or the ones named |
 | `embed_p2g_regroup` | a finished run's per-group tables for other cell groups, as `chickpea regroup` |
-| `p2g_{method}_flags`, `p2g_{method}_run` | the same for each peak-to-gene method (`natto`, `scarlink`, `snapatac`, `snapatac2`, `ols`, `corr`, `corr_bg`, `abc`) |
-| `p2g_links` | a peak-to-gene run's links, the best first: natto's by `pip`, the others' by `\|z\|` (`snapatac`: positive `z`; `abc`, `scarlink`, `snapatac2`: `\|score\|`); the method from the file given, or `method` |
+| `p2g_{method}_flags`, `p2g_{method}_run` | the same for each peak-to-gene method (`natto`, `scarlink`, `snapatac`, `ols`, `corr`, `corr_bg`, `abc`) |
+| `p2g_links` | a peak-to-gene run's links, the best first: natto's by `pip`, the others' by `\|z\|` (`snapatac`: positive `z`; `abc`, `scarlink`: `\|score\|`); the method from the file given, or `method` |
 | `link_flags`, `link_run` | the same for `chickpea link` (read its links with `p2g_links` and `embed_p2g_links`) |
 | `view_open` | opens a run to look at: its genes, peaks and cell groups |
 | `view_genome` | the genes ranked genome-wide, as a figure (PNG or text) and a table; `summary: effect` for natto's or ols's effect sizes, `width` and `height` for the figure's size |
@@ -267,7 +267,6 @@ estimator's alone:
 | `natto` | causal: PIPs and credible sets, fine-mapped on cells | `{out}.causal_*.parquet` |
 | `scarlink` | SCARlink's gene model (Mitra et al., *Nat Genet* 2024) | `{out}.scarlink_links.parquet` |
 | `snapatac` | SnapATAC's logistic regression of each binarized peak on expression (Fang et al., *Nat Commun* 2021) | `{out}.snapatac_links.parquet` |
-| `snapatac2` | SnapATAC2's elastic net of expression on every cis peak at once (Zhang et al., *Nat Methods* 2024) | `{out}.snapatac2_links.parquet` |
 | `ols` | least squares on each peak (`--adjust`: and natto's confounders) | `{out}.ols_links.parquet` |
 | `corr` | Pearson correlation over cells | `{out}.corr_links.parquet` |
 | `corr-bg` | that against matched background peaks, as Signac's `LinkPeaks` | `{out}.corr_bg_links.parquet` |
@@ -381,12 +380,11 @@ all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`:
 | `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds`, `cutoff`, and why it was `skipped` |
 | `causal_rounds` | with `--write-rounds`: every round's estimates |
 
-### Scored links: scarlink, snapatac, snapatac2, ols, corr, corr-bg, abc
+### Scored links: scarlink, snapatac, ols, corr, corr-bg, abc
 
 The other methods score every cis pair whose peak is open in some cell.
 Their table, `{out}.{method}_links.parquet`, has per pair `gene`, `peak`,
-`distance`, `score` and `z`, and for `scarlink` and `snapatac2` the gene's
-`fit`:
+`distance`, `score` and `z`, and for `scarlink` the gene's `fit`:
 
 | Method | `score` | `z` |
 |--------|---------|-----|
@@ -396,7 +394,6 @@ Their table, `{out}.{method}_links.parquet`, has per pair `gene`, `peak`,
 | `ols` | least-squares effect of the peak open or not, with an intercept; with `--adjust`, also on natto's confounders | its Wald z |
 | `scarlink` | SCARlink's model (Mitra et al., *Nat Genet* 2024): mean absolute Shapley value of the peak | standardized over the gene's peaks |
 | `snapatac` | SnapATAC's model (Fang et al., *Nat Commun* 2021): logistic coefficient of expression (`log1p` per 10⁴) on the peak binarized | its Wald z |
-| `snapatac2` | SnapATAC2's model (Zhang et al., *Nat Methods* 2024): the peak's elastic-net coefficient, the gene's expression on all its cis peaks' counts | — |
 
 `scarlink` follows SCARlink's gene model over the gene's cis peaks in place
 of its 500 bp tiles. A quarter of the cells is held out, and a gene zero in
@@ -445,21 +442,6 @@ a pair whose expression separates the open cells from the closed gets
 z 0. A gene expressed alike in every cell has no score (SnapATAC stops on
 it). Its tutorial imputes expression into ATAC-only cells; here each cell's
 own expression is used.
-
-`snapatac2` follows SnapATAC2's `add_regr_scores` with its default
-`method="elastic_net"`: scikit-learn's `ElasticNet(alpha=1, l1_ratio=0.5)`
-of the gene's expression on all its cis peaks' counts at once, with an
-intercept and neither side scaled, fitted by FISTA. Each pair gets its
-peak's coefficient, and the gene's `fit` is the model's R² on the same
-cells. There is no test, so no z; its links rank by the coefficient's size
-within the gene. SnapATAC2 leaves the matrices to the caller: here
-expression is `log1p` per 10⁴, as its multiome tutorial normalizes RNA,
-and the peaks are raw counts, as its peak matrix holds them. A gene
-expressed alike in every cell gets coefficients of 0 and an R² of 1, as
-scikit-learn gives it. The fit runs to convergence, where scikit-learn's
-default tolerance can stop short (by up to 0.003 in a coefficient). Its
-`add_cor_scores` (Spearman correlation) is close to `corr` and is not a
-separate method.
 
 ```bash
 chickpea p2g scarlink --rna sim.rna.zarr.zip --atac sim.atac.zarr.zip \

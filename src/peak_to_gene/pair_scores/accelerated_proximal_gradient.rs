@@ -1,8 +1,7 @@
 //! FISTA: accelerated proximal gradient with backtracking and adaptive
 //! (function-value) restart, for a composite objective `f(x) + g(x)` whose
 //! `f` is smooth and whose `g` has a cheap proximal map. SCARlink's Poisson
-//! model (`poisson_regression`) and SnapATAC2's elastic net
-//! (`snapatac2_elastic_net`) are fitted by it.
+//! model (`poisson_regression`) is fitted by it.
 //!
 //! Each iteration steps from the extrapolated point `y = x + m (x - x_prev)`
 //! to `prox_{g / L}(y - grad f(y) / L)`, raising `L` until
@@ -172,25 +171,33 @@ pub fn minimize_by_fista<P: CompositeObjective>(
 mod tests {
     use super::*;
 
-    /// `1/2 |x - c|^2 + lambda |x|_1`: the soft-threshold of `c`.
-    struct Lasso {
-        c: Vec<f64>,
+    /// `1/2 x'Ax - b'x + lambda |x|_1`, `A` symmetric positive definite.
+    struct QuadraticLasso {
+        a: Vec<Vec<f64>>,
+        b: Vec<f64>,
         lambda: f64,
     }
 
-    impl CompositeObjective for Lasso {
+    impl CompositeObjective for QuadraticLasso {
         type LinearImage = ();
         fn linear_image(&self, _x: &[f64]) {}
-        fn smooth_value(&self, x: &[f64], _image: &()) -> f64 {
-            0.5 * x
-                .iter()
-                .zip(&self.c)
-                .map(|(x, c)| (x - c) * (x - c))
-                .sum::<f64>()
+        fn smooth_value(&self, x: &[f64], image: &()) -> f64 {
+            self.smooth_value_and_gradient(x, image).0
         }
-        fn smooth_value_and_gradient(&self, x: &[f64], image: &()) -> (f64, Vec<f64>) {
-            let g = x.iter().zip(&self.c).map(|(x, c)| x - c).collect();
-            (self.smooth_value(x, image), g)
+        fn smooth_value_and_gradient(&self, x: &[f64], _image: &()) -> (f64, Vec<f64>) {
+            let ax: Vec<f64> = self
+                .a
+                .iter()
+                .map(|row| row.iter().zip(x).map(|(a, x)| a * x).sum())
+                .collect();
+            let value = x
+                .iter()
+                .zip(&ax)
+                .zip(&self.b)
+                .map(|((x, ax), b)| x * (0.5 * ax - b))
+                .sum();
+            let g = ax.iter().zip(&self.b).map(|(ax, b)| ax - b).collect();
+            (value, g)
         }
         fn nonsmooth_value(&self, x: &[f64]) -> f64 {
             self.lambda * x.iter().map(|v| v.abs()).sum::<f64>()
@@ -202,16 +209,38 @@ mod tests {
         }
     }
 
-    #[test]
-    fn it_finds_the_soft_threshold() {
-        let p = Lasso {
-            c: vec![3.0, -0.5, -2.0, 0.2],
-            lambda: 1.0,
-        };
-        let s = minimize_by_fista(&p, vec![0.0; 4], &FistaParams::default());
+    fn solves_to(problem: &QuadraticLasso, want: &[f64]) {
+        let s = minimize_by_fista(problem, vec![0.0; want.len()], &FistaParams::default());
         assert!(s.converged);
-        for (got, want) in s.x.iter().zip([2.0, 0.0, -1.0, 0.0]) {
+        for (got, want) in s.x.iter().zip(want) {
             assert!((got - want).abs() < 1e-5, "{got} vs {want}");
         }
+    }
+
+    /// At `A = I` the optimum is the soft-threshold of `b`.
+    #[test]
+    fn it_finds_the_soft_threshold() {
+        let a = (0..4)
+            .map(|i| (0..4).map(|j| f64::from(u8::from(i == j))).collect())
+            .collect();
+        let problem = QuadraticLasso {
+            a,
+            b: vec![3.0, -0.5, -2.0, 0.2],
+            lambda: 1.0,
+        };
+        solves_to(&problem, &[2.0, 0.0, -1.0, 0.0]);
+    }
+
+    /// Coupled coordinates of either sign: at `A = [[2, 1], [1, 2]]`,
+    /// `b = (3, -3)`, `lambda = 1/2` the optimum is `(2.5, -2.5)`
+    /// (`A x - b + lambda sign(x) = 0`).
+    #[test]
+    fn it_solves_a_coupled_lasso_of_either_sign() {
+        let problem = QuadraticLasso {
+            a: vec![vec![2.0, 1.0], vec![1.0, 2.0]],
+            b: vec![3.0, -3.0],
+            lambda: 0.5,
+        };
+        solves_to(&problem, &[2.5, -2.5]);
     }
 }
