@@ -9,6 +9,7 @@ mod acceptance_grid;
 mod break_point_merge;
 pub mod causal_links;
 mod effect_contrasts;
+mod overlap_rule;
 mod run;
 mod selection_rounds;
 

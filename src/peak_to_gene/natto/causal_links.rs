@@ -13,8 +13,8 @@
 //! - `causal_effects`: each selected effect's credible set, with `alpha`;
 //! - `causal_break_points`: each peak's break points, with their effects,
 //!   ABF weights, the effective cells of the thinner arm, the fraction of
-//!   cells left out of the overlap (`trimmed`) and of those the ones round 1
-//!   kept (`newly_trimmed`), the fewest kept cells in an
+//!   cells left out of the overlap (`trimmed`), the fraction of cells left
+//!   out that round 1 kept (`newly_trimmed`), the fewest kept cells in an
 //!   arm of a training fold (`kept`), and the largest weighted
 //!   standardized mean difference of a confounder between the arms
 //!   (`smd`);

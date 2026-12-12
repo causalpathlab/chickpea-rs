@@ -55,17 +55,6 @@ pub fn z_score(theta: f64, var: f64) -> f64 {
     }
 }
 
-/// The cells whose propensity is in `[trim, 1 - trim]`, and the fraction
-/// left out. Leaving them out, rather than clipping their propensity,
-/// changes the estimand to the cells where both arms are possible, and
-/// keeps it honest.
-#[must_use]
-pub fn overlap(e: &[f64], trim: f64) -> (Vec<bool>, f64) {
-    let keep: Vec<bool> = e.iter().map(|&v| v >= trim && v <= 1.0 - trim).collect();
-    let out = keep.iter().filter(|&&k| !k).count();
-    (keep, out as f64 / e.len().max(1) as f64)
-}
-
 /// Panics unless every slice has `y`'s `n` cells.
 fn assert_cells(n: usize, lens: &[usize]) {
     assert!(
@@ -179,6 +168,7 @@ pub fn augmented_overlap_contrast(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peak_to_gene::natto::overlap_rule::OverlapRule;
     use crate::peak_to_gene::propensity_logistic::sigmoid;
     use crate::peak_to_gene::test_data::{normal, rng};
     use rand::RngExt;
@@ -227,7 +217,7 @@ mod tests {
     #[test]
     fn trimmed_cells_are_left_out_and_the_variance_is_theirs() {
         let e = [0.005, 0.3, 0.5, 0.999, 0.7, 0.4];
-        let (keep, out) = overlap(&e, 0.01);
+        let (keep, out) = OverlapRule::default().kept_cells(&e);
         assert_eq!(keep, [false, true, true, false, true, true]);
         assert!((out - 2.0 / 6.0).abs() < 1e-12);
         let y = [100.0, 1.0, 2.0, -100.0, 3.0, 4.0];

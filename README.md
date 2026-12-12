@@ -312,21 +312,24 @@ peak from its neighbours (pseudobulks would average it away).
   cell's RNA counts (`--expression log-cp10k`, the default), or its raw
   counts (`--expression counts`), with RNA depth left to the confounders
   (log RNA depth is always one); `theta` is then a difference in counts.
-- **Overlap.** Cells with a propensity outside `[--trim, 1 - --trim]`
-  (default 0.01) are left out of a contrast, not clipped; a break point
-  with fewer than `--min-kept` kept cells (default 50) in an arm of some
-  training fold is set aside, as is one too thin on either side
-  (`--min-arm` cells in a training fold, `--min-ess` effective cells under
-  the weights). `--max-newly-trimmed` (fqtl-rs NATTO's `max_trimmed`, 0.05
-  there) also sets aside a break point whose propensity, in a later round,
-  trims more than that share of the cells round 1's kept: those cells are
-  trimmed for the selected effects, as for a proxy of a selected peak;
-  trimming that the confounders alone cause never sets one aside. By
-  default (1) none is set aside and the share is only reported: the
-  overlap weights already give cells near the trim little weight, and at
-  0.05, on a 2,000-cell simulation, the rule changed no selection but took
-  the effect size from 20 of 222 links at PIP ≥ 0.5, 8 of them planted,
-  each with at least 51 kept cells in its thinnest arm. `causal_break_points` lists
+- **Overlap** (the flags under that heading). A break point with fewer
+  than `--min-arm` cells on a side of some training fold gets no
+  propensity. Of the rest, cells with a propensity outside
+  `[--trim, 1 - --trim]` (default 0.01) are left out of a contrast, not
+  clipped, and a break point is set aside, the first reason that applies:
+  fewer than `--min-kept` kept cells (default 50) in an arm of some
+  training fold; fewer than `--min-ess` effective cells in an arm under
+  the weights; or, only when asked, more than `--max-newly-trimmed` of all
+  cells trimmed in a later round that round 1 kept (fqtl-rs NATTO's
+  `max_trimmed`, 0.05 there). Those cells are trimmed once the selected
+  effects enter the propensity, as for a proxy of a selected peak; cells
+  round 1 already trimmed never count. By default (1) none is set aside
+  for it and the share is only reported: the overlap weights already give
+  cells near the trim little weight, and at 0.05, on a 2,000-cell
+  simulation, the rule changed no selection but took the effect size from
+  20 of 222 links at PIP ≥ 0.5, 8 of them planted, each with at least 51
+  kept cells in its thinnest arm. The run's log counts the break points
+  set aside for each reason. `causal_break_points` lists
   each break point's `trimmed` share, its `newly_trimmed` share, `kept`
   cells and `smd`, the largest weighted standardized mean
   difference of a confounder between its arms. In pure-null simulations
@@ -368,7 +371,7 @@ all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`:
 |------|----------|
 | `causal_links` | per gene and cis peak: `distance`, `theta` and `se` (the overlap-weighted effect, adjusted for every selected effect, with the expected outcome shared by the arms; `se` is its standard error under no effect, the scale of the test, not an interval's; NaN when untested), joint Wald `z`, `pip`, `effect` (the credible set holding it, -1 for none), and `arm_theta`, `arm_se` (a diagnostic, not the reported effect: the same effect from an expected outcome per arm, `arm_se` its sandwich standard error; peaks in a credible set with PIP ≥ 0.1, NaN elsewhere) |
 | `causal_effects` | each effect's credible set, with `alpha` |
-| `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, `ess` (effective cells of the thinner arm under the overlap weights; no effect below `--min-ess`), `trimmed` (share of cells left out of the overlap), `newly_trimmed` (share left out that round 1 kept; no effect above `--max-newly-trimmed`), `kept` (fewest kept cells in an arm of a training fold; no effect below `--min-kept`), and `smd` (largest standardized mean difference of a confounder between the arms under the overlap weights) |
+| `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, `ess` (effective cells of the thinner arm under the overlap weights; no effect below `--min-ess`), `trimmed` (share of cells left out of the overlap), `newly_trimmed` (cells left out that round 1 kept, as a share of all cells; no effect above `--max-newly-trimmed`), `kept` (fewest kept cells in an arm of a training fold; no effect below `--min-kept`), and `smd` (largest standardized mean difference of a confounder between the arms under the overlap weights) |
 | `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds`, `cutoff`, and why it was `skipped` |
 | `causal_rounds` | with `--write-rounds`: every round's estimates |
 
