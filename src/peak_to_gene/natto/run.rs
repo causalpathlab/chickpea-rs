@@ -58,8 +58,8 @@ pub struct FineMapArgs {
 
     #[arg(
         long,
-        default_value_t = 0.5,
-        help = "Null prior pi0: a round's effect is on none of the peaks, in [0, 1); larger is sparser (0.5: even odds)",
+        default_value_t = 0.9,
+        help = "Null prior pi0: a round's effect is on none of the peaks, in [0, 1); larger is sparser",
         long_help = "Null prior pi0: the prior probability that a round's effect is on none of the gene's peaks, in [0, 1).\n\
                      Each round weighs the peaks by Wakefield's ABF with prior (1 - pi0) / p each, beside pi0 for none,\n\
                      so the PIPs shrink by the evidence a round leaves for no effect.\n\

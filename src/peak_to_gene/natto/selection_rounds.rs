@@ -103,7 +103,7 @@ impl Default for FineMapParams {
             outcome: OutcomeParams::default(),
             cutoff: None,
             prior_sd_ratio: 0.2,
-            null_weight: 0.5,
+            null_weight: 0.9,
             min_arm_cells: crate::peak_to_gene::MIN_ARM_CELLS,
             max_eta_levels: 8,
             arm_min_pip: 0.1,
