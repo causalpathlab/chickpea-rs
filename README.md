@@ -348,7 +348,9 @@ peak from its neighbours (pseudobulks would average it away).
   round's softmax over the peaks' z gives an effect's credible set
   (`--coverage`), and the selected effects enter every other peak's
   propensities and expected outcome, until no peak passes the cutoff
-  (Bonferroni at 0.05 over the gene's peaks, or `--cutoff`). Each peak
+  (Bonferroni at 0.05 over the gene's peaks, or `--cutoff`). Backfitting
+  then redoes each effect with the others held fixed, sweep by sweep
+  until no credible set changes (at most `--backfit-sweeps`, 5). Each peak
   gets a PIP. An effect enters as its predicted effect on expression
   (each peak's effect sizes where it is open, weighted by its `alpha`),
   a factor of up to 8 levels, the cells where none of its peaks is open
@@ -381,7 +383,7 @@ all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`:
 | `causal_links` | per gene and cis peak: `distance`, `theta` and `se` (the overlap-weighted effect, adjusted for every selected effect, with the expected outcome shared by the arms; `se` is its standard error under no effect, the scale of the test, not an interval's; NaN when untested), joint Wald `z`, `pip`, `effect` (the credible set holding it, -1 for none), and `arm_theta`, `arm_se` (a diagnostic, not the reported effect: the same effect from an expected outcome per arm, `arm_se` its sandwich standard error; peaks in a credible set with PIP ≥ 0.1, NaN elsewhere) |
 | `causal_effects` | each effect's credible set, with `alpha` |
 | `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, `fewest_effective` (effective cells of the thinner arm under the overlap weights; no effect below `--min-effective`), `outside_overlap` (share of cells outside the overlap), `left_overlap` (share of all cells in round 1's overlap and outside this one; no effect above `--max-left-overlap`), `fewest_in_overlap` (fewest cells in the overlap in an arm of a training fold; no effect below `--min-in-overlap`), and `smd` (largest standardized mean difference of a confounder between the arms under the overlap weights) |
-| `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds`, `cutoff`, and why it was `skipped` |
+| `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds` (every round run, backfitting's included), `backfit_sweeps` (0 with fewer than two effects), `backfit_settled` (1 when the last sweep changed no credible set or there was nothing to backfit, 0 when the sweeps ran out first or the gene was skipped), `cutoff`, and why it was `skipped` |
 | `causal_rounds` | with `--write-rounds`: every round's estimates |
 
 ### Scored links: scarlink, snapatac, ols, corr, corr-bg, abc
