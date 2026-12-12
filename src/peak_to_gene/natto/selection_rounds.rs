@@ -37,7 +37,7 @@
 
 use super::break_point_merge::{merge_break_points, normalize_log_weights, Merged};
 use super::effect_contrasts::{augmented_overlap_contrast, overlap_contrast, z_score, Contrast};
-use super::overlap_rule::{Overlap, OverlapRule, SetAside};
+use super::overlap_rule::{Overlap, OverlapRule};
 use crate::peak_to_gene::expected_outcome::{ExpectedOutcome, OutcomeParams, Response};
 use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures, Starts};
 use crate::peak_to_gene::propensity_logistic::{
@@ -56,7 +56,7 @@ pub struct FineMapParams {
     pub max_effects: usize,
     /// Credible-set level `rho`.
     pub coverage: f64,
-    /// Which cells a contrast keeps, and when a break point is set aside.
+    /// Which cells a contrast keeps.
     pub overlap: OverlapRule,
     /// How the expected outcome is fitted.
     pub outcome: OutcomeParams,
@@ -66,9 +66,10 @@ pub struct FineMapParams {
     pub cutoff: Option<f64>,
     /// ABF prior sd of an effect, as a fraction of `sd(Y)`.
     pub prior_sd_ratio: f64,
-    /// A break point is dropped if either arm has fewer cells in some
-    /// training fold.
-    pub min_arm: usize,
+    /// A break point is tested only when at least this many cells are at or
+    /// above it and as many below it (the run's `--min-arm-cells`, every
+    /// method's one rule), and each arm keeps a cell in every training fold.
+    pub min_arm_cells: usize,
     /// `eta` enters as a factor of at most this many levels (with more
     /// values, groups of about equal cells; see `FactorCoding::learn`).
     pub max_eta_levels: usize,
@@ -93,7 +94,7 @@ impl Default for FineMapParams {
             outcome: OutcomeParams::default(),
             cutoff: None,
             prior_sd_ratio: 0.2,
-            min_arm: 10,
+            min_arm_cells: crate::peak_to_gene::MIN_ARM_CELLS,
             max_eta_levels: 8,
             arm_min_pip: 0.1,
             logit: LogitParams::default(),
@@ -131,9 +132,15 @@ pub struct BreakPointStats {
     /// Largest |standardized mean difference| of a confounder between the
     /// arms under the overlap weights: the balance they leave.
     pub smd: f64,
-    /// Why it was set aside, when it was (`None` too where no propensity
-    /// was fitted).
-    pub set_aside: Option<SetAside>,
+}
+
+impl BreakPointStats {
+    /// An arm had no cell in the overlap of a training fold: no contrast
+    /// (false where no propensity was fitted, `fewest_in_overlap` NaN).
+    #[must_use]
+    pub fn set_aside(&self) -> bool {
+        self.fewest_in_overlap == 0.0
+    }
 }
 
 /// One round's estimates, per peak.
@@ -302,7 +309,6 @@ struct BreakPointFit {
     left_overlap: f64,
     fewest_in_overlap: f64,
     smd: f64,
-    set_aside: Option<SetAside>,
 }
 
 /// Where a break point's propensity in a round comes from.
@@ -431,10 +437,9 @@ impl<'a> Ctx<'a> {
         };
         // round 1's propensity, the one the peak was made with: its overlap
         // is the one a later round's cells may leave
-        let round_one = match propensity {
-            Propensity::First => None,
-            _ => Some(crossfit_predict(self.base, first)),
-        };
+        // (only for a refit, the rounds' fits that report it)
+        let round_one =
+            matches!(propensity, Propensity::Refit(..)).then(|| crossfit_predict(self.base, first));
         let overlap =
             self.params
                 .overlap
@@ -479,11 +484,10 @@ impl<'a> Ctx<'a> {
                         left_overlap: f64::NAN,
                         fewest_in_overlap: f64::NAN,
                         smd: f64::NAN,
-                        set_aside: None,
                     };
                 };
                 let o = &x.overlap;
-                let contrast = o.set_aside.is_none().then(|| {
+                let contrast = (!o.set_aside()).then(|| {
                     overlap_contrast(self.input.y, &x.a, &x.e, (m, &self.v_base), &o.in_overlap)
                 });
                 BreakPointFit {
@@ -493,7 +497,6 @@ impl<'a> Ctx<'a> {
                     outside_overlap: o.outside_overlap,
                     left_overlap: o.left_overlap,
                     fewest_in_overlap: o.fewest_in_overlap as f64,
-                    set_aside: o.set_aside,
                     coef: Some(x.coef),
                 }
             })
@@ -526,7 +529,6 @@ impl<'a> Ctx<'a> {
                     left_overlap: f.left_overlap,
                     fewest_in_overlap: f.fewest_in_overlap,
                     smd: f.smd,
-                    set_aside: f.set_aside,
                 }
             })
             .collect();
@@ -614,7 +616,7 @@ impl<'a> Ctx<'a> {
                     _ => Propensity::First,
                 };
                 let x = self.exposure(j, c, propensity)?;
-                if x.overlap.set_aside.is_some() {
+                if x.overlap.set_aside() {
                     return None;
                 }
                 let (mu1, mu0) = self.outcome.per_arm(

@@ -46,7 +46,10 @@ pub use natto::{
 pub use pair_scores::{CorrBgArgs, OlsArgs, ScoredMethod};
 pub use peak_exposures::{Confounders, PeakExposures, SparseCounts};
 pub use propensity_logistic::LogitParams;
-pub use run::{run_peak_to_gene, ConfounderArgs, PeakToGeneArgs, PeakToGeneMethod, BLOCK_GENES};
+pub use run::{
+    run_peak_to_gene, ConfounderArgs, PeakToGeneArgs, PeakToGeneMethod, TestedPairArgs,
+    BLOCK_GENES, MIN_ARM_CELLS,
+};
 
 /// Random data for the tests.
 #[cfg(test)]

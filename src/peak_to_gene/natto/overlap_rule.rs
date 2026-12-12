@@ -1,67 +1,43 @@
-//! The overlap rule, in one place: which cells a break point's contrast
-//! uses, and when a break point is set aside (listed with no effect).
+//! The overlap, in one place: which cells a break point's contrast uses.
 //!
-//! - **The overlap.** The cells whose propensity is in `[trim, 1 - trim]`,
-//!   where both arms are possible. Cells outside it are left out, not
-//!   clipped; those in it are weighted by `e (1 - e)` ([`overlap_weights`]).
-//! - **Set aside** ([`SetAside`]), for the first of these that applies:
-//!   1. [`SetAside::FewInOverlap`]: an arm has fewer than `min_in_overlap`
-//!      cells in the overlap in some training fold;
-//!   2. [`SetAside::FewEffective`]: an arm has fewer than `min_effective`
-//!      effective cells under the overlap weights;
-//!   3. [`SetAside::LeftOverlap`], only when asked (`max_left_overlap`
-//!      below 1): in a later round, the cells that were in round 1's
-//!      overlap and are outside this round's are more than
-//!      `max_left_overlap` of all cells (fqtl-rs NATTO's `max_trimmed`).
-//!      They leave once the selected effects (`eta`) enter the propensity,
-//!      as for a proxy of a selected peak, whose overlap may then be too
-//!      small to stand for the cells. Cells outside round 1's overlap never
-//!      count. By default the share is only reported: the overlap weights
-//!      already give cells near the trim little weight.
+//! The overlap is the cells whose propensity is in `[trim, 1 - trim]`,
+//! where both arms are possible. Cells outside it are left out, not
+//! clipped; those in it are weighted by `e (1 - e)` ([`overlap_weights`]).
+//! A break point whose arm has no cell in the overlap of some training
+//! fold has no contrast: it is set aside. Which peaks and break points are
+//! tested at all is the run's one rule, `--min-arm-cells`, shared by every
+//! method.
 //!
-//! Round 1's overlap comes from the propensity the peak was made with, so
-//! nothing is carried from round to round. (A break point with fewer than
-//! `min_arm` cells on a side of some training fold has no propensity at
-//! all: [`crate::peak_to_gene::peak_exposures::Confounders::peak`].)
+//! The rest is reported, not acted on: the share of cells outside the
+//! overlap, the share of all cells that were in round 1's overlap and are
+//! outside a later round's (fqtl-rs NATTO's `max_trimmed`: they leave once
+//! the selected effects, `eta`, enter the propensity), the fewest cells in
+//! the overlap in an arm of a training fold, and the effective cells of the
+//! thinner arm. Round 1's overlap comes from the propensity the peak was
+//! made with, so nothing is carried from round to round.
 
 use super::effect_contrasts::overlap_weights;
 use anyhow::{ensure, Result};
 
-/// The overlap rule's settings.
-#[derive(Debug, Clone, Copy)]
+/// The overlap's setting, natto's `--trim`.
+#[derive(clap::Args, Debug, Clone, Copy, serde::Serialize)]
 pub struct OverlapRule {
     /// The overlap is the cells with a propensity in `[trim, 1 - trim]`.
+    #[arg(
+        long,
+        help_heading = "Overlap",
+        default_value_t = 0.01,
+        help = "The overlap: the cells with a propensity in [trim, 1 - trim]; a contrast leaves the rest out",
+        long_help = "The overlap: the cells with a propensity in [trim, 1 - trim], where both arms are possible.\n\
+                     A contrast leaves the rest out, not clipped, and weights the cells in it by e(1 - e)."
+    )]
     pub trim: f64,
-    /// Least cells in the overlap in each arm of every training fold.
-    pub min_in_overlap: usize,
-    /// Least effective cells in each arm under the overlap weights.
-    pub min_effective: f64,
-    /// Most cells, as a share of all, that may leave round 1's overlap in a
-    /// later round; at 1 (the default) none is set aside for it.
-    pub max_left_overlap: f64,
 }
 
 impl Default for OverlapRule {
     fn default() -> Self {
-        Self {
-            trim: 0.01,
-            min_in_overlap: 50,
-            min_effective: 20.0,
-            max_left_overlap: 1.0,
-        }
+        Self { trim: 0.01 }
     }
-}
-
-/// Why a break point is set aside, the first that applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetAside {
-    /// Fewer than `min_in_overlap` cells in the overlap in an arm of a
-    /// training fold.
-    FewInOverlap,
-    /// Fewer than `min_effective` effective cells in an arm.
-    FewEffective,
-    /// More than `max_left_overlap` of all cells left round 1's overlap.
-    LeftOverlap,
 }
 
 /// One break point's overlap under a propensity, its weights, and its
@@ -80,8 +56,15 @@ pub struct Overlap {
     pub left_overlap: f64,
     /// The fewest cells in the overlap in an arm of a training fold.
     pub fewest_in_overlap: usize,
-    /// `None` when its contrast is estimated.
-    pub set_aside: Option<SetAside>,
+}
+
+impl Overlap {
+    /// An arm has no cell in the overlap of some training fold: no
+    /// contrast.
+    #[must_use]
+    pub fn set_aside(&self) -> bool {
+        self.fewest_in_overlap == 0
+    }
 }
 
 impl OverlapRule {
@@ -90,18 +73,6 @@ impl OverlapRule {
         ensure!(
             self.trim > 0.0 && self.trim < 0.5,
             "trim must be in (0, 0.5)"
-        );
-        ensure!(
-            self.min_in_overlap >= 1,
-            "min_in_overlap must be at least 1"
-        );
-        ensure!(
-            self.min_effective >= 0.0,
-            "min_effective must not be negative"
-        );
-        ensure!(
-            (0.0..=1.0).contains(&self.max_left_overlap),
-            "max_left_overlap must be in [0, 1]"
         );
         Ok(())
     }
@@ -143,15 +114,6 @@ impl OverlapRule {
         let w = overlap_weights(a, e, &in_overlap);
         let fewest_effective = fewest_effective(a, &w);
         let fewest_in_overlap = fewest_in_overlap(a, &in_overlap, test);
-        let set_aside = if fewest_in_overlap < self.min_in_overlap {
-            Some(SetAside::FewInOverlap)
-        } else if fewest_effective < self.min_effective {
-            Some(SetAside::FewEffective)
-        } else if left_overlap > self.max_left_overlap {
-            Some(SetAside::LeftOverlap)
-        } else {
-            None
-        };
         Overlap {
             in_overlap,
             w,
@@ -159,7 +121,6 @@ impl OverlapRule {
             outside_overlap,
             left_overlap,
             fewest_in_overlap,
-            set_aside,
         }
     }
 }
@@ -225,36 +186,22 @@ mod tests {
         assert_eq!(rule.overlap(&a, &round_one, None, &test).left_overlap, 0.0);
     }
 
-    /// The first reason that applies is the one given.
+    /// Only an arm with no cell in the overlap of a training fold sets a
+    /// break point aside; a thin arm is reported, not set aside.
     #[test]
-    fn a_break_point_is_set_aside_for_the_first_reason() {
-        let a: Vec<bool> = (0..40).map(|i| i % 2 == 0).collect();
+    fn only_an_empty_arm_in_the_overlap_sets_a_break_point_aside() {
+        let rule = OverlapRule::default();
+        let a: Vec<bool> = (0..40).map(|i| i < 4).collect();
+        // exposed cells 0..4; fold 1 holds out cells 0..20, so its training
+        // fold has no exposed cell
         let test: Vec<Vec<usize>> = vec![(0..20).collect(), (20..40).collect()];
         let e = vec![0.5; 40];
-        let rule = |min_in_overlap, min_effective, max_left_overlap| OverlapRule {
-            min_in_overlap,
-            min_effective,
-            max_left_overlap,
-            ..OverlapRule::default()
-        };
-        // 10 cells in the overlap per arm of a training fold, 20 effective per arm
-        let round_one = vec![0.5; 40];
-        let now_trims_one: Vec<f64> = (0..40).map(|i| if i == 1 { 0.0 } else { 0.5 }).collect();
-        assert_eq!(
-            rule(10, 20.0, 1.0).overlap(&a, &e, None, &test).set_aside,
-            None
-        );
-        assert_eq!(
-            rule(11, 0.0, 1.0).overlap(&a, &e, None, &test).set_aside,
-            Some(SetAside::FewInOverlap)
-        );
-        assert_eq!(
-            rule(1, 21.0, 1.0).overlap(&a, &e, None, &test).set_aside,
-            Some(SetAside::FewEffective)
-        );
-        let left = rule(1, 0.0, 0.01).overlap(&a, &now_trims_one, Some(&round_one), &test);
-        assert_eq!(left.set_aside, Some(SetAside::LeftOverlap));
-        assert!((left.left_overlap - 1.0 / 40.0).abs() < 1e-12);
+        let o = rule.overlap(&a, &e, None, &test);
+        assert!(o.set_aside() && o.fewest_in_overlap == 0);
+        // one exposed cell in each fold: thin, still estimated
+        let a: Vec<bool> = (0..40).map(|i| i == 0 || i == 20).collect();
+        let o = rule.overlap(&a, &e, None, &test);
+        assert!(!o.set_aside() && o.fewest_in_overlap == 1);
     }
 
     #[test]

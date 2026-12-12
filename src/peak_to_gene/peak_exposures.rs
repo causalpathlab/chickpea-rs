@@ -130,8 +130,8 @@ impl Confounders {
     }
 
     /// A peak with counts `counts` cut at `break_points` (positive,
-    /// increasing): which break points have `min_arm` cells on each side in
-    /// every training fold, and their propensities on `[1, W]`, fitted once
+    /// increasing): which break points have `min_arm_cells` cells on each
+    /// side, and one in every training fold, and their propensities on `[1, W]`, fitted once
     /// for every gene in cis of it.
     pub fn peak(
         &self,
@@ -145,7 +145,10 @@ impl Confounders {
             counts.n,
             self.len()
         );
-        ensure!(params.min_arm >= 1, "min_arm must be at least 1");
+        ensure!(
+            params.min_arm_cells >= 1,
+            "min_arm_cells must be at least 1"
+        );
         ensure!(
             break_points.first().is_none_or(|&t| t > 0.0)
                 && break_points.windows(2).all(|w| w[0] < w[1]),
@@ -161,10 +164,11 @@ impl Confounders {
                     exposed[self.label[i]] += usize::from(d >= tau);
                 }
                 let total: usize = exposed.iter().sum();
-                exposed.iter().zip(&self.fold_size).all(|(&e, &s)| {
-                    let (e, ntr) = (total - e, n - s);
-                    e >= params.min_arm && ntr - e >= params.min_arm
-                })
+                has_two_arms(total, n, params.min_arm_cells)
+                    && exposed.iter().zip(&self.fold_size).all(|(&e, &s)| {
+                        let (e, ntr) = (total - e, n - s);
+                        e >= 1 && ntr - e >= 1
+                    })
             })
             .collect();
         let first = break_points
@@ -185,6 +189,14 @@ impl Confounders {
             first,
         })
     }
+}
+
+/// The run's one pair rule, `--min-arm-cells`: of `n` cells,
+/// `at_or_above` at or above a break point (for every method but natto's
+/// higher break points: open) and the rest below it, both at least `min`.
+#[must_use]
+pub fn has_two_arms(at_or_above: usize, n: usize, min: usize) -> bool {
+    at_or_above >= min && n - at_or_above >= min
 }
 
 /// One row's counts (a peak's or a gene's) over the cells, sparse: its
@@ -277,8 +289,8 @@ pub struct PeakExposures {
     pub(super) made_by: u64,
     pub(super) counts: SparseCounts,
     pub(super) break_points: Vec<f64>,
-    /// Per break point: both arms have `min_arm` cells in every training
-    /// fold.
+    /// Per break point: both arms have `min_arm_cells` cells, and one in
+    /// every training fold.
     pub(super) usable: Vec<bool>,
     /// Per usable break point, its round-1 propensity coefficients.
     pub(super) first: Starts,

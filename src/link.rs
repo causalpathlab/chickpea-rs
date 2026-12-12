@@ -4,9 +4,9 @@
 //! alone.
 
 use crate::embed_peak_to_gene::{run_embed_peak_to_gene, EmbedPeakToGeneArgs, EmbeddingArgs};
-use crate::paired_inputs::{CisWindowArgs, PairedInputArgs};
+use crate::paired_inputs::{CisWindowArgs, PairedInputArgs, MAX_CIS};
 use crate::peak_to_gene::{
-    run_natto, ConfounderArgs, FineMapArgs, NattoArgs, PeakToGeneArgs, BLOCK_GENES,
+    run_natto, ConfounderArgs, FineMapArgs, NattoArgs, PeakToGeneArgs, TestedPairArgs, BLOCK_GENES,
 };
 use crate::prelude::*;
 
@@ -16,7 +16,7 @@ pub struct LinkArgs {
     pub inputs: PairedInputArgs,
 
     #[command(flatten)]
-    pub cis: CisWindowArgs,
+    pub pairs: TestedPairArgs,
 
     #[command(flatten, next_help_heading = "Confounders (peak-to-gene natto)")]
     pub confounders: ConfounderArgs,
@@ -58,7 +58,7 @@ impl LinkArgs {
         NattoArgs {
             common: PeakToGeneArgs {
                 inputs: self.inputs.clone(),
-                cis: self.cis.clone(),
+                pairs: self.pairs.clone(),
                 // Every gene: the embedding is genome-wide.
                 region: None,
                 block_genes: self.block_genes,
@@ -78,7 +78,11 @@ impl LinkArgs {
         inputs.qc.qc_report = None;
         EmbedPeakToGeneArgs {
             inputs,
-            cis: self.cis.clone(),
+            // its pairs are the causal step's (--links): the cap is not read
+            cis: CisWindowArgs {
+                cis_window: self.pairs.cis_window,
+                max_cis: MAX_CIS,
+            },
             embedding: self.embedding.clone(),
             links: Some(self.out.clone()),
             min_pip: self.min_pip,
