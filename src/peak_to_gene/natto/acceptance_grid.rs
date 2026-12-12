@@ -18,9 +18,8 @@
 //!   where the propensity is poor and the confounding nonlinear.
 //!
 //! Plus a positivity cell, a strong propensity whose tails are trimmed (a
-//! draw with fewer than natto's `min_in_overlap` cells in the overlap in an
-//! arm of a training fold is set aside, as natto sets the break point
-//! aside), and a
+//! draw with an arm with no cell in the overlap of a training fold is set
+//! aside, as natto sets the break point aside), and a
 //! cell where the propensity and the expected outcome both miss the same
 //! interaction (`W2 W3`): no estimate built on them is right there, as the
 //! product of their errors does not shrink; it is reported, not asserted.
@@ -150,8 +149,8 @@ const CELLS: [Cell; 6] = [
 ];
 
 /// One draw's z (and effect) by each estimator: overlap, shared, per-arm,
-/// ipw; `None` when an arm keeps fewer cells in a training fold than natto's
-/// `min_in_overlap`.
+/// ipw; `None` when an arm has no cell in the overlap of a training fold,
+/// as natto sets the break point aside.
 fn draw(cell: Cell, n: usize, effect: f64, seed: u64) -> Option<[(f64, f64); 4]> {
     let mut r = rng(seed);
     let w = DMatrix::from_fn(n, 3, |_, _| normal(&mut r));
@@ -168,7 +167,7 @@ fn draw(cell: Cell, n: usize, effect: f64, seed: u64) -> Option<[(f64, f64); 4]>
     let e = crossfit_propensity(&a, None, designs, &LogitParams::default()).e;
     let rule = FineMapParams::default().overlap;
     let (in_overlap, _) = rule.cells_in_overlap(&e);
-    if fewest_in_overlap(&a, &in_overlap, &designs.folds().test) < rule.min_in_overlap {
+    if fewest_in_overlap(&a, &in_overlap, &designs.folds().test) == 0 {
         return None;
     }
     let response = c.outcome.response(&y);

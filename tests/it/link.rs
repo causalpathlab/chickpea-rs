@@ -11,16 +11,7 @@ fn link_runs_both_steps_under_one_prefix() {
     let st = chickpea()
         .args(["link", "--rna", &rna, "--atac", &atac])
         .args(["--gene-coords", &genes, "--cis-window", "10000", "-o", &out])
-        .args([
-            "--num-pcs",
-            "2",
-            "--min-arm",
-            "5",
-            "--min-effective",
-            "5",
-            "--min-in-overlap",
-            "5",
-        ])
+        .args(["--num-pcs", "2", "--min-arm-cells", "5"])
         .args(small())
         .output()
         .unwrap();

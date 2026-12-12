@@ -12,12 +12,12 @@ use super::cell_counts::CellCounts;
 use super::loco_confounders::{with_columns, ConfounderBase, LocoPanel};
 use super::natto::{run_natto, NattoArgs};
 use super::pair_scores::{run_scored, CorrBgArgs, OlsArgs};
-use super::peak_exposures::SparseCounts;
+use super::peak_exposures::{has_two_arms, SparseCounts};
 use crate::cell_covariates::{rna_rows, score_rna_rows};
 use crate::cell_qc::qc_passing_cells;
 use crate::cis_candidates::{build_cis_pairs, AbcKernel, CisPairs};
 use crate::paired_counts::{load_paired_counts, FeatureRows};
-use crate::paired_inputs::{CisWindowArgs, PairedInputArgs};
+use crate::paired_inputs::{PairedInputArgs, CIS_WINDOW};
 use crate::paired_samples::{same_rows, Sample, Side};
 use crate::prelude::*;
 use genomic_data::coordinates::{
@@ -132,6 +132,33 @@ pub fn run_peak_to_gene(method: &PeakToGeneMethod) -> anyhow::Result<()> {
 /// `--block-genes`' default.
 pub const BLOCK_GENES: usize = 50;
 
+/// `--min-arm-cells`' default.
+pub const MIN_ARM_CELLS: usize = 50;
+
+/// Which cis pairs every method scores: those in the window that pass the
+/// one rule (also `chickpea link`'s).
+#[derive(Args, Debug, Clone, serde::Serialize)]
+pub struct TestedPairArgs {
+    #[arg(
+        long,
+        default_value_t = CIS_WINDOW,
+        help = "Max peak-midpoint distance (bp) to a gene's TSS: every peak within it is a cis candidate"
+    )]
+    pub cis_window: i64,
+
+    #[arg(
+        long,
+        default_value_t = MIN_ARM_CELLS,
+        help = "Score a pair only when its peak is open in at least this many cells and closed in as many",
+        long_help = "Score a pair only when its peak is open in at least this many cells and closed in as many,\n\
+                     counted over the cells that pass QC.\n\
+                     natto asks the same of each of its break points: as many cells at or above it as below it.\n\
+                     Every method obeys it, so all score the same pairs.\n\
+                     A gene zero in every cell has no pairs."
+    )]
+    pub min_arm_cells: usize,
+}
+
 /// The flags every method takes.
 #[derive(Args, Debug, Clone, serde::Serialize)]
 pub struct PeakToGeneArgs {
@@ -142,10 +169,9 @@ pub struct PeakToGeneArgs {
     #[serde(flatten)]
     pub inputs: PairedInputArgs,
 
-    /* Cis candidates */
     #[command(flatten)]
     #[serde(flatten)]
-    pub cis: CisWindowArgs,
+    pub pairs: TestedPairArgs,
 
     #[arg(
         long,
@@ -332,6 +358,44 @@ impl Prepared<'_> {
     }
 }
 
+/// The pairs every method scores, of `all`: the gene is loaded and not the
+/// same in every cell (in practice: not zero in all), and the peak is
+/// loaded, open in at least `min_arm_cells` cells and closed in as many.
+/// The ABC shares are renormalised over the pairs kept. An error when no
+/// pair is kept.
+fn testable_pairs(
+    all: &CisPairs,
+    counts: &CellCounts,
+    (gene_rows, peak_rows): (&[Option<usize>], &[Option<usize>]),
+    min_arm_cells: usize,
+) -> anyhow::Result<CisPairs> {
+    let n = counts.len();
+    let expressed = |g: usize| gene_rows[g].is_some_and(|r| counts.open_cells(r) > 0.0);
+    let two_armed = |p: usize| {
+        peak_rows[p].is_some_and(|r| has_two_arms(counts.open_cells(r) as usize, n, min_arm_cells))
+    };
+    let keep: Vec<u32> = (0..all.n_genes())
+        .filter(|&g| expressed(g))
+        .flat_map(|g| all.gene(g))
+        .filter(|&k| two_armed(all.peak[k] as usize))
+        .map(|k| k as u32)
+        .collect();
+    let kept = all.keep_indices(&keep);
+    anyhow::ensure!(
+        kept.n_pairs() > 0,
+        "no cis pair has a peak open in at least {min_arm_cells} of the {} cells and closed in as many \
+         (--min-arm-cells)",
+        counts.len()
+    );
+    info!(
+        "Cis pairs: {} of {} have a peak open in at least {min_arm_cells} cells and closed in as many, \
+         and a gene not zero in every cell",
+        kept.n_pairs(),
+        all.n_pairs()
+    );
+    Ok(kept)
+}
+
 /// Read what every method reads, as `args` say, then run `method` on it:
 /// on at least `min_cells` cells that pass QC, with the confounders when
 /// `confounders` are given.
@@ -342,6 +406,10 @@ pub(super) fn with_prepared<T>(
     method: impl FnOnce(&Prepared) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     anyhow::ensure!(args.block_genes >= 1, "--block-genes must be at least 1");
+    anyhow::ensure!(
+        args.pairs.min_arm_cells >= 1,
+        "--min-arm-cells must be at least 1"
+    );
     mkdir_parent(&args.out)?;
     let region = args.region.as_deref().map(Region::parse).transpose()?;
     let samples = args.inputs.samples()?;
@@ -373,6 +441,16 @@ pub(super) fn with_prepared<T>(
     let gene_rows = rows.of(Side::Rna, &genes);
     let peak_rows = rows.of(Side::Atac, &peaks);
     let coords = parse_peak_coordinates(&peaks);
+    let pairs = testable_pairs(
+        &build_cis_pairs(
+            &positions,
+            &coords,
+            &AbcKernel::abc_model(args.pairs.cis_window, usize::MAX),
+        ),
+        &counts,
+        (&gene_rows, &peak_rows),
+        args.pairs.min_arm_cells,
+    )?;
     let confounders = match confounders {
         Some(conf) => {
             let scored = score_rna_rows(data, &args.inputs.covariate, &[])?;
@@ -392,11 +470,6 @@ pub(super) fn with_prepared<T>(
         None => None,
     };
 
-    let pairs = build_cis_pairs(
-        &positions,
-        &coords,
-        &AbcKernel::abc_model(args.cis.cis_window, args.cis.max_cis),
-    );
     let mut by_chr: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (g, pos) in positions.iter().enumerate() {
         if let (Some(pos), Some(_)) = (pos, gene_rows[g]) {

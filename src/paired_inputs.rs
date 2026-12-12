@@ -129,19 +129,25 @@ impl PairedInputArgs {
     }
 }
 
-/// Which peaks are each gene's cis candidates.
+/// `--cis-window`'s default, in bp.
+pub const CIS_WINDOW: i64 = 500_000;
+
+/// `--max-cis`' default.
+pub const MAX_CIS: usize = 200;
+
+/// Which peaks are each gene's cis candidates in the embedding.
 #[derive(Args, Debug, Clone, serde::Serialize)]
 pub struct CisWindowArgs {
     #[arg(
         long,
-        default_value_t = 500_000,
+        default_value_t = CIS_WINDOW,
         help = "Max peak-midpoint distance (bp) to a gene's TSS"
     )]
     pub cis_window: i64,
 
     #[arg(
         long,
-        default_value_t = 200,
+        default_value_t = MAX_CIS,
         help = "Max candidate peaks per gene, nearest first"
     )]
     pub max_cis: usize,

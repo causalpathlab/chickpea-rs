@@ -11,16 +11,7 @@ use legume_numeric::matrix::parquet::read_table_columns;
 /// with a window that reaches each gene's own two peaks only,
 /// then `extra`; the out prefix.
 pub fn run_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
-    let natto = [
-        "--num-pcs",
-        "2",
-        "--min-arm",
-        "5",
-        "--min-effective",
-        "5",
-        "--min-in-overlap",
-        "5",
-    ];
+    let natto = ["--num-pcs", "2"];
     run_method(
         dir,
         write_fixture_with_distinct_peaks(dir),
@@ -42,6 +33,8 @@ fn run_method(
     let st = chickpea()
         .args(["peak-to-gene", method, "--rna", &rna, "--atac", &atac])
         .args(["--gene-coords", &genes, "--cis-window", "10000", "-o", &out])
+        // the fixture's few cells: every method the same rule
+        .args(["--min-arm-cells", "5"])
         .args(extra)
         .output()
         .unwrap();
@@ -94,12 +87,11 @@ fn peak_to_gene_writes_every_gene_and_cis_pair() {
     for (k, &theta) in n[2].iter().enumerate() {
         let (effective, in_overlap, outside, smd) = (n[1][k], n[3][k], n[4][k], n[5][k]);
         let left = n[6][k];
-        // below --min-effective or --min-in-overlap, a break point is
-        // listed with no effect (--max-left-overlap is off by default);
-        // with no propensity, its diagnostics are NaN
+        // only an arm with no cell in the overlap of a training fold
+        // leaves a break point with no effect; the rest is reported
         assert_eq!(
             theta.is_finite(),
-            effective >= 5.0 && in_overlap >= 5.0,
+            in_overlap >= 1.0,
             "effective {effective} in overlap {in_overlap} left overlap {left}"
         );
         // the cells that left the overlap are outside it
