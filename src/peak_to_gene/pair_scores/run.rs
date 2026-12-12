@@ -1,8 +1,8 @@
-//! `peak-to-gene {scarlink, snapatac, snapatac2, archr, ols, corr, corr-bg, abc}`: each scores
-//! every cis pair whose peak is open in some cell ([`super`]), in
+//! `peak-to-gene {scarlink, snapatac, snapatac2, ols, corr, corr-bg, abc}`: each scores every
+//! cis pair whose peak is open in some cell ([`super`]), in
 //! blocks of consecutive genes, into `{out}.{stem}_links.parquet` (`gene`,
-//! `peak`, their indices, `distance`, `score`, `z`, for `scarlink` and `snapatac2` the
-//! gene's `fit`, and for `archr` `fdr`, `var_q_atac`, `var_q_rna` and `called`) and the run's record `{out}.{stem}.run.json`, `stem` the
+//! `peak`, their indices, `distance`, `score`, `z`, and for `scarlink` and `snapatac2` the
+//! gene's `fit`) and the run's record `{out}.{stem}.run.json`, `stem` the
 //! method's name with `_` for `-`.
 
 use super::{
@@ -67,7 +67,7 @@ pub struct CorrBgArgs {
 }
 
 /// A scored method's arguments: [`PeakToGeneArgs`] alone (scarlink,
-/// snapatac, snapatac2, archr, corr, abc), [`OlsArgs`] or [`CorrBgArgs`].
+/// snapatac, snapatac2, corr, abc), [`OlsArgs`] or [`CorrBgArgs`].
 pub trait ScoredMethodArgs: serde::Serialize {
     fn common(&self) -> &PeakToGeneArgs;
 
@@ -177,7 +177,14 @@ struct GeneScores {
 pub fn run_scored(method: ScoredMethod, args: &impl ScoredMethodArgs) -> anyhow::Result<()> {
     let common = args.common();
     with_prepared(common, args.confounders(), 2, |p| {
-        let setup = MethodSetup::new(method, p, args.signac(), common.seed)?;
+        let setup = MethodSetup::new(
+            method,
+            p.counts,
+            (p.peak_rows, p.coords),
+            p.by_chr.keys().copied(),
+            args.signac(),
+            common.seed,
+        )?;
         let mut scored = Vec::new();
         for (chr, chr_genes) in &p.by_chr {
             let w = p.confounders_of(chr);
@@ -195,7 +202,7 @@ pub fn run_scored(method: ScoredMethod, args: &impl ScoredMethodArgs) -> anyhow:
             );
         }
         let out = &common.out;
-        write_links(method, out, p, &setup, &scored)?;
+        write_links(method, out, p, &scored)?;
         let pairs: usize = scored.iter().map(|s| s.peaks.len()).sum();
         info!(
             "Done: {pairs} pairs of {} genes → {}",
@@ -237,13 +244,10 @@ fn score_block(
         let peak_counts: Vec<&SparseCounts> = peaks.iter().filter_map(|q| counts.get(q)).collect();
         let features: Vec<Option<PeakFeatures>> =
             peaks.iter().map(|&q| setup.features(q)).collect();
-        let y = expr
-            .as_ref()
-            .map_or_else(Vec::new, |c| p.counts.expression(c));
+        let y = expr.map_or_else(Vec::new, |c| p.counts.expression(&c));
         let scores = scorer.score_gene(&GeneData {
             gene: g,
             y_log: &y,
-            expression: expr.as_ref(),
             peaks: &peak_counts,
             abc: &abc,
             features: &features,
@@ -276,7 +280,6 @@ fn write_links(
     method: ScoredMethod,
     out: &str,
     p: &Prepared,
-    setup: &MethodSetup,
     scored: &[GeneScores],
 ) -> anyhow::Result<()> {
     let mut rows = Rows::default();
@@ -301,17 +304,6 @@ fn write_links(
     ];
     if method.has_gene_fit() {
         more.push(("fit".into(), Column::F32(&fit)));
-    }
-    // archr: the FDR over every pair, the variance quantiles, ArchR's call
-    let pairs = scored.iter().flat_map(|s| {
-        s.peaks
-            .iter()
-            .zip(&s.scores.score)
-            .map(|(&q, &r)| (s.gene, q, r))
-    });
-    let archr = setup.archr_columns(pairs);
-    if let Some(c) = &archr {
-        more.extend(c.columns());
     }
     write_table(&links_table(method, out), &rows.columns(more))
 }

@@ -145,7 +145,6 @@ fn lists_its_tools() {
         "p2g_scarlink_run",
         "p2g_snapatac_run",
         "p2g_snapatac2_run",
-        "p2g_archr_run",
         "p2g_ols_run",
         "p2g_corr_run",
         "p2g_corr_bg_run",

@@ -548,12 +548,12 @@ struct ExportArgs {
 const MAX_WIDTH: usize = 4096;
 
 pub fn specs() -> Vec<ToolSpec> {
-    let measure = json!({"type": "string", "description": "What a link is measured by: the embedding's score (gate × corr), gate, corr or abc (the fixed contact prior), or a method view_open lists (natto by PIP, ols, corr and corr-bg by |z|, snapatac by positive z, abc, archr, scarlink and snapatac2 by score) [default: score, or without an embedding the first method; stays set]"});
+    let measure = json!({"type": "string", "description": "What a link is measured by: the embedding's score (gate × corr), gate, corr or abc (the fixed contact prior), or a method view_open lists (natto by PIP, ols, corr and corr-bg by |z|, snapatac by positive z, abc, scarlink and snapatac2 by score) [default: score, or without an embedding the first method; stays set]"});
     vec![
         ToolSpec::new(
             "view_open",
             "Open finished runs to look at, as chickpea view does: an embed-peak-to-gene run, \
-             peak-to-gene runs (natto, abc, archr, corr, corr-bg, ols, scarlink, snapatac, snapatac2), or both. Gives their \
+             peak-to-gene runs (natto, abc, corr, corr-bg, ols, scarlink, snapatac, snapatac2), or both. Gives their \
              genes, pairs, placed peaks and genes, cell groups (Leiden clusters C0, C1, …, or \
              the cell types it was given) and methods. The view_* tools then look at them.",
             json!({
