@@ -3,7 +3,7 @@ use crate::peak_to_gene::natto::break_point_merge::log_abf;
 use crate::peak_to_gene::natto::overlap_rule::OverlapRule;
 use crate::peak_to_gene::peak_exposures::SparseCounts;
 use crate::peak_to_gene::propensity_logistic::sigmoid;
-use crate::peak_to_gene::test_data::{normal, rng};
+use crate::peak_to_gene::test_data::{normal, poisson, rng};
 use nalgebra::DMatrix;
 use rand::RngExt;
 
@@ -491,4 +491,73 @@ fn a_proxy_whose_cells_leave_the_overlap_with_eta_is_reported() {
     let proxy = fm.last().break_points[1][0];
     assert!(proxy.left_overlap > 0.05, "{proxy:?}");
     assert!(proxy.theta.is_finite() && !proxy.set_aside(), "{proxy:?}");
+}
+
+/// A null peak open only where a selected causal peak is open, with
+/// Poisson expression whose variance follows the causal peak: once `eta`
+/// holds the causal peak, the null's overlap is the causal peak's open
+/// cells, where expression varies tenfold more than on average. Each
+/// round's own variance follows `eta`, so the null stays out (with the
+/// variance on `W` alone, before 0.8.31, its mean z² was 3.7 and its PIP
+/// passed 0.5 in a fifth of genes).
+#[test]
+fn a_null_nested_in_a_selected_peaks_cells_keeps_its_variance() {
+    let (n, p, reps) = (2000, 4, 20);
+    let mut z2 = 0.0;
+    for seed in 0..reps {
+        let mut r = rng(1000 + seed);
+        let w = DMatrix::from_fn(n, 2, |_, _| normal(&mut r));
+        let mut d = DMatrix::zeros(n, p);
+        for i in 0..n {
+            let causal_open = r.random::<f64>() < 0.1;
+            d[(i, 0)] = f64::from(causal_open);
+            d[(i, 1)] = f64::from(causal_open && r.random::<f64>() < 0.5);
+            for j in 2..p {
+                d[(i, j)] = f64::from(r.random::<f64>() < sigmoid(0.5 * w[(i, 0)] - 1.0));
+            }
+        }
+        let y: Vec<f64> = (0..n)
+            .map(|i| poisson(&mut r, if d[(i, 0)] > 0.0 { 1.0 } else { 0.1 }))
+            .collect();
+        let fm = run(&y, &d, &w, &vec![vec![1.0]; p], &FineMapParams::default()).expect("fine-map");
+        assert!(fm.pip[0] >= 0.5, "causal peak missed: {:?}", fm.pip);
+        assert!(fm.pip[1] < 0.5, "nested null called: {:?}", fm.pip);
+        z2 += fm.last().z_wald[1].powi(2) / reps as f64;
+    }
+    assert!(z2 < 1.5, "nested null mean z² {z2}");
+}
+
+/// A second causal peak open mostly inside a selected one's open cells:
+/// each round's variance is about its own expected outcome, so the
+/// selected effect's shift is not counted as noise there, and the second
+/// peak is found (in 15 of 100 genes with the variance on `W` alone, and
+/// 7 about round 1's expected outcome, at this effect size).
+#[test]
+fn a_second_causal_peak_inside_a_selected_ones_cells_is_found() {
+    let (n, p, reps) = (2000, 4, 16);
+    let mut found = 0;
+    for seed in 0..reps {
+        let mut r = rng(5000 + seed);
+        let w = DMatrix::from_fn(n, 2, |_, _| normal(&mut r));
+        let mut d = DMatrix::zeros(n, p);
+        for i in 0..n {
+            let first_open = r.random::<f64>() < sigmoid(0.5 * w[(i, 0)] - 0.8);
+            d[(i, 0)] = f64::from(first_open);
+            let share = if first_open { 0.5 } else { 0.03 };
+            d[(i, 2)] = f64::from(r.random::<f64>() < share);
+            for j in [1, 3] {
+                d[(i, j)] = f64::from(r.random::<f64>() < sigmoid(0.5 * w[(i, 0)] - 1.0));
+            }
+        }
+        let y: Vec<f64> = (0..n)
+            .map(|i| 2.0 * d[(i, 0)] + 0.2 * d[(i, 2)] + 0.5 * w[(i, 0)] + normal(&mut r))
+            .collect();
+        let fm = run(&y, &d, &w, &vec![vec![1.0]; p], &FineMapParams::default()).expect("fine-map");
+        assert!(fm.pip[0] >= 0.5, "first causal peak missed: {:?}", fm.pip);
+        found += u64::from(fm.pip[2] >= 0.5);
+    }
+    assert!(
+        found >= reps / 3,
+        "second causal peak found in {found} of {reps}"
+    );
 }

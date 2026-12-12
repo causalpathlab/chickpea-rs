@@ -171,21 +171,7 @@ pub fn fit_poisson_regression(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::peak_to_gene::test_data::{rng, sparse_column};
-    use rand::RngExt;
-
-    /// Poisson draw by inversion (small rates).
-    fn poisson(r: &mut rand::rngs::StdRng, mu: f64) -> f64 {
-        let (mut k, mut p) = (0.0, (-mu).exp());
-        let mut cdf = p;
-        let u: f64 = r.random();
-        while u > cdf && k < 1000.0 {
-            k += 1.0;
-            p *= mu / k;
-            cdf += p;
-        }
-        k
-    }
+    use crate::peak_to_gene::test_data::{poisson, rng, sparse_column};
 
     /// `n` cells, `p` sparse columns in [0, 1], and counts from `b`, `w`.
     fn simulate(n: usize, p: usize, b: f64, w: &[f64], seed: u64) -> (SparseColumns, Vec<f64>) {
