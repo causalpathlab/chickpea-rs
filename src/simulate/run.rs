@@ -1,6 +1,7 @@
 //! `chickpea simulate`'s flags, and the run: fit the reference, plant the
 //! links, draw the cells, write them.
 
+use super::covariate_confounders::{covariate_factors, covariate_loadings, CovariateFactor};
 use super::joint_sampler::{
     sample_cells, Factors, LatentDesign, LatentPlan, LinkEffect, Triplets, TrueConfounders,
 };
@@ -55,6 +56,40 @@ pub struct SimulateArgs {
 
     #[command(flatten, next_help_heading = "Latent variance within cell groups")]
     pub latent: LatentArgs,
+
+    #[command(flatten, next_help_heading = "Covariate confounders")]
+    pub covariates: CovariateConfounderArgs,
+}
+
+/// Confounders shaped like the per-cell covariates natto scores.
+#[derive(Args, Debug, serde::Serialize)]
+pub struct CovariateConfounderArgs {
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        help = "Share of the latent variance of each gene in a covariate gene set, and of each peak near one, carried by that set's per-cell factor (0: none)",
+        long_help = "Share of the latent variance of each gene in a covariate gene set, and of each peak near one,\n\
+                     carried by that set's per-cell factor: one factor per set of --covariate-confounders\n\
+                     (cell cycle S and G2/M, the mito and ribo shares, stress, ...), the sets natto's --covariate scores.\n\
+                     A covariate run recovers it; one without leaves those genes' cis pairs confounded.\n\
+                     0 (the default) plants none, and every other draw is as without it."
+    )]
+    pub covariate_pve: f64,
+
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_values_t = ["cycle".to_string(), "mito".to_string(), "ribo".to_string(), "stress".to_string()],
+        help = "Built-in covariates whose gene sets get a factor (with --covariate-pve)"
+    )]
+    pub covariate_confounders: Vec<String>,
+
+    #[arg(
+        long,
+        default_value_t = 100_000,
+        help = "Peaks within this distance (bp) of a covariate gene's TSS move with its set's factor"
+    )]
+    pub covariate_peak_window: i64,
 }
 
 /// How each feature's depth-free latent variance is shared within the cell
@@ -167,17 +202,24 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
             lat.confounder_pve,
             lat.atac_only_pve,
             lat.rna_only_pve,
-            lat.link_pve
+            lat.link_pve,
+            args.covariates.covariate_pve,
         ]
         .iter()
         .all(|h| (0.0..=1.0).contains(h)),
         "the --*-pve flags are shares, in [0, 1]"
     );
+    let cov = &args.covariates;
     anyhow::ensure!(
-        lat.confounder_pve + lat.atac_only_pve <= 1.0 + SHARE_SLACK
-            && lat.confounder_pve + lat.rna_only_pve + lat.link_pve <= 1.0 + SHARE_SLACK,
-        "a feature's shares sum past 1: --confounder-pve + --atac-only-pve, \
-         and --confounder-pve + --rna-only-pve + --link-pve, must each be at most 1"
+        cov.covariate_peak_window >= 0,
+        "--covariate-peak-window must not be negative"
+    );
+    anyhow::ensure!(
+        lat.confounder_pve + cov.covariate_pve + lat.atac_only_pve <= 1.0 + SHARE_SLACK
+            && lat.confounder_pve + cov.covariate_pve + lat.rna_only_pve + lat.link_pve
+                <= 1.0 + SHARE_SLACK,
+        "a feature's shares sum past 1: --confounder-pve + --covariate-pve + --atac-only-pve, \
+         and --confounder-pve + --covariate-pve + --rna-only-pve + --link-pve, must each be at most 1"
     );
     mkdir_parent(&args.out)?;
     let params = FitParams {
@@ -225,7 +267,27 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
     );
     let n_cells = args.cells.unwrap_or(reference.n_cells);
     let (genes, peaks) = reference.features();
-    let design = latent_design(lat, genes.len(), peaks.len(), args.seed)?;
+    let factors = if cov.covariate_pve > 0.0 {
+        covariate_factors(
+            &reference,
+            &cov.covariate_confounders,
+            cov.covariate_peak_window,
+        )?
+    } else {
+        Vec::new()
+    };
+    for f in &factors {
+        info!(
+            "covariate factor {}: {} genes, {} peaks near them",
+            f.label,
+            f.genes.len(),
+            f.peaks.len()
+        );
+    }
+    let design = LatentDesign {
+        covariates: covariate_loadings(&factors, genes.len(), peaks.len(), cov.covariate_pve),
+        ..latent_design(lat, genes.len(), peaks.len(), args.seed)?
+    };
     let plan = LatentPlan::new(&reference.model, &design, &genes, &peaks, &links);
     let links = plan.links();
     info!(
@@ -249,7 +311,7 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
     let planted = format!("{}.{PLANTED_LINKS}", args.out);
     write_planted_links(&planted, &reference, links)?;
     let confounders = format!("{}.{TRUE_CONFOUNDERS}", args.out);
-    write_true_confounders(&confounders, &cells, &sample.confounders)?;
+    write_true_confounders(&confounders, &cells, &sample.confounders, &factors)?;
     write_json(
         &format!("{}.{SIMULATION_JSON}", args.out),
         &json!({
@@ -259,6 +321,10 @@ pub fn run_simulate(args: &SimulateArgs) -> anyhow::Result<()> {
             "peaks": reference.peaks.len(),
             "links": links.len(),
             "variance_shares": shares,
+            "covariate_factors": factors
+                .iter()
+                .map(|f| json!({"label": f.label, "genes": f.genes.len(), "peaks": f.peaks.len()}))
+                .collect::<Vec<_>>(),
             "fit": {
                 "hvg_min_detection": params.hvg_min_detection,
             },
@@ -331,6 +397,7 @@ fn latent_design(
         atac_only,
         rna_only,
         link_pve: lat.link_pve,
+        ..LatentDesign::default()
     })
 }
 
@@ -370,12 +437,14 @@ fn write_gene_coords(reference: &Reference, path: &str) -> anyhow::Result<()> {
 }
 
 /// Each cell's true confounders: group, RNA and ATAC depth coordinates
-/// (standard normal), the confounder factors `conf_1`, ..., and the factors
-/// that move one modality only, `atac_only_1`, ... and `rna_only_1`, ....
+/// (standard normal), the confounder factors `conf_1`, ..., the factors
+/// that move one modality only, `atac_only_1`, ... and `rna_only_1`, ...,
+/// and each covariate factor, `covariate_<label>` (`/` as `_`).
 fn write_true_confounders(
     path: &str,
     cells: &[Box<str>],
     confounders: &[TrueConfounders],
+    factors: &[CovariateFactor],
 ) -> anyhow::Result<()> {
     let group: Vec<i32> = confounders.iter().map(|c| c.group as i32).collect();
     let column = |f: &dyn Fn(&TrueConfounders) -> f64| -> Vec<f32> {
@@ -391,6 +460,7 @@ fn write_true_confounders(
     let conf = block(|c| &c.confounders);
     let atac_only = block(|c| &c.atac_only);
     let rna_only = block(|c| &c.rna_only);
+    let covariates = block(|c| &c.covariates);
     let mut columns = vec![
         ("cell".into(), Column::Str(cells)),
         ("group".into(), Column::I32(&group)),
@@ -405,6 +475,10 @@ fn write_true_confounders(
         for (r, v) in values.iter().enumerate() {
             columns.push((format!("{name}_{}", r + 1).into_boxed_str(), Column::F32(v)));
         }
+    }
+    for (f, v) in factors.iter().zip(&covariates) {
+        let name = format!("covariate_{}", f.label.replace('/', "_"));
+        columns.push((name.into_boxed_str(), Column::F32(v)));
     }
     write_table(path, &columns)
 }

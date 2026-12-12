@@ -6,9 +6,9 @@
 //!
 //! ```text
 //! (s_rna, s_atac) ~ N(0, [1 r_k; r_k 1])   the cell's depth coordinates
-//! c, a, r ~ N(0, I)                        confounder, ATAC-only and RNA-only factors
-//! peak p:  w_p = sqrt(h_c) l_p.c + sqrt(h_a) m_p.a + sqrt(h_own) eps_p
-//! gene g:  w_g = sqrt(h_c) l_g.c + sqrt(h_r) n_g.r + sum_p b_gp w_p + sqrt(h_own) eps_g
+//! c, a, r, v ~ N(0, I)                     confounder, ATAC-only, RNA-only and covariate factors
+//! peak p:  w_p = sqrt(h_c) l_p.c + sqrt(h_a) m_p.a + sqrt(h_v) k_p.v + sqrt(h_own) eps_p
+//! gene g:  w_g = sqrt(h_c) l_g.c + sqrt(h_r) n_g.r + sqrt(h_v) k_g.v + sum_p b_gp w_p + sqrt(h_own) eps_g
 //! z*_f = rho_fk s_f + sqrt(1 - rho_fk^2) w_f        s_f: f's modality's depth
 //! count_f = G_fk^-1(Phi(z*_f))
 //! ```
@@ -19,7 +19,10 @@
 //! move peaks and genes. `a` moves peaks only: it moves no gene directly,
 //! but through a linked gene's causal peaks it ties the gene to the other
 //! peaks `a` moves, as linkage disequilibrium ties variants. `r` moves genes
-//! only (adjusting for it removes noise). A linked gene's `b_gp`
+//! only (adjusting for it removes noise). The covariate factors `v` are
+//! confounders shaped like natto's covariates: each moves one covariate
+//! gene set (cell cycle, mito, ...) and the peaks near its genes
+//! (`super::covariate_confounders`). A linked gene's `b_gp`
 //! ([`LatentPlan::new`]) give its peaks' depth-free latents `link_pve` of
 //! its variance, within each group; its own noise `h_own` takes what is
 //! left, so `w_g` has unit variance.
@@ -119,9 +122,7 @@ impl Factors {
             .map(|f| {
                 (on(f) && factors > 0).then(|| {
                     let mut rng = StdRng::seed_from_u64(mix_seed(seed, f as u64));
-                    let l: Vec<f64> = (0..factors).map(|_| standard_normal(&mut rng)).collect();
-                    let norm = dot(&l, &l).sqrt().max(f64::MIN_POSITIVE);
-                    l.into_iter().map(|x| x / norm).collect()
+                    unit_vector((0..factors).map(|_| standard_normal(&mut rng)).collect())
                 })
             })
             .collect();
@@ -147,9 +148,17 @@ impl Factors {
     }
 
     /// The covariance the factors give features `f` and `g`.
-    fn cov(&self, f: usize, g: usize) -> f64 {
+    #[must_use]
+    pub fn cov(&self, f: usize, g: usize) -> f64 {
         dot(self.row(f), self.row(g))
     }
+}
+
+/// `l` scaled to unit length (a zero vector stays zero).
+#[must_use]
+pub fn unit_vector(l: Vec<f64>) -> Vec<f64> {
+    let norm = dot(&l, &l).sqrt().max(f64::MIN_POSITIVE);
+    l.into_iter().map(|x| x / norm).collect()
 }
 
 /// The latent design within the groups: confounders on every feature they
@@ -160,6 +169,9 @@ pub struct LatentDesign {
     pub confounders: Factors,
     pub atac_only: Factors,
     pub rna_only: Factors,
+    /// Confounders shaped like the per-cell covariates: each on a covariate
+    /// gene set's genes and the peaks near them.
+    pub covariates: Factors,
     pub link_pve: f64,
 }
 
@@ -170,8 +182,14 @@ impl LatentDesign {
         if p == q {
             1.0
         } else {
-            self.confounders.cov(p, q) + self.atac_only.cov(p, q)
+            self.confounders.cov(p, q) + self.atac_only.cov(p, q) + self.covariates.cov(p, q)
         }
+    }
+
+    /// The covariance of the confounder terms, covariates included, of
+    /// features `f` and `g`.
+    fn confounding_cov(&self, f: usize, g: usize) -> f64 {
+        self.confounders.cov(f, g) + self.covariates.cov(f, g)
     }
 }
 
@@ -196,6 +214,7 @@ pub struct LinkEffect {
 pub struct VarianceShares {
     pub depth: f64,
     pub confounders: f64,
+    pub covariates: f64,
     pub modality_only: f64,
     pub link: f64,
     pub overlap: f64,
@@ -203,10 +222,11 @@ pub struct VarianceShares {
 }
 
 impl VarianceShares {
-    fn parts(self) -> [f64; 6] {
+    fn parts(self) -> [f64; 7] {
         [
             self.depth,
             self.confounders,
+            self.covariates,
             self.modality_only,
             self.link,
             self.overlap,
@@ -214,10 +234,13 @@ impl VarianceShares {
         ]
     }
 
-    fn from_parts([depth, confounders, modality_only, link, overlap, own]: [f64; 6]) -> Self {
+    fn from_parts(
+        [depth, confounders, covariates, modality_only, link, overlap, own]: [f64; 7],
+    ) -> Self {
         Self {
             depth,
             confounders,
+            covariates,
             modality_only,
             link,
             overlap,
@@ -272,7 +295,7 @@ fn link_moments(design: &LatentDesign, gene: usize, peaks: &[(usize, f64)]) -> (
         .sum();
     let overlap = peaks
         .iter()
-        .map(|&(p, s)| s * design.confounders.cov(gene, p))
+        .map(|&(p, s)| s * design.confounding_cov(gene, p))
         .sum();
     (var, overlap)
 }
@@ -319,8 +342,9 @@ impl<'a> LatentPlan<'a> {
             let signed: Vec<(usize, f64)> = own.iter().map(|l| (peaks[l.peak], l.sign())).collect();
             let (var, overlap) = link_moments(design, g, &signed);
             let conf = design.confounders.pve_of(g);
+            let covariates = design.covariates.pve_of(g);
             let rna = design.rna_only.pve_of(g);
-            let room = (1.0 - conf - rna).max(0.0);
+            let room = (1.0 - conf - covariates - rna).max(0.0);
             let t = if var > 1e-12 && design.link_pve > 0.0 {
                 let most = (-overlap + (overlap * overlap + var * room).sqrt()) / var;
                 (design.link_pve / var).sqrt().min(most)
@@ -342,6 +366,7 @@ impl<'a> LatentPlan<'a> {
             };
             shares.push(VarianceShares {
                 confounders: conf,
+                covariates,
                 modality_only: rna,
                 link,
                 overlap,
@@ -353,11 +378,13 @@ impl<'a> LatentPlan<'a> {
         }
         for &p in peaks {
             let conf = design.confounders.pve_of(p);
+            let covariates = design.covariates.pve_of(p);
             let atac = design.atac_only.pve_of(p);
             shares.push(VarianceShares {
                 confounders: conf,
+                covariates,
                 modality_only: atac,
-                own: (1.0 - conf - atac).max(0.0),
+                own: (1.0 - conf - covariates - atac).max(0.0),
                 ..VarianceShares::default()
             });
         }
@@ -426,7 +453,13 @@ pub struct TrueConfounders {
     pub confounders: Vec<f64>,
     pub atac_only: Vec<f64>,
     pub rna_only: Vec<f64>,
+    /// The covariate factors, one per covariate gene set.
+    pub covariates: Vec<f64>,
 }
+
+/// Salt of the covariate factors' draws: a stream of their own, so a run
+/// with none draws every other value as before.
+const COVARIATE_SALT: u64 = 0x00C0_7A41;
 
 /// One cell's draws: its confounders, and the depth-free latent of each
 /// gene then each peak.
@@ -463,10 +496,16 @@ fn draw_cell(plan: &LatentPlan, seed: u64, j: usize) -> CellDraw {
         factors(&d.atac_only),
         factors(&d.rna_only),
     );
+    let mut covariate_rng =
+        StdRng::seed_from_u64(mix_seed(mix_seed(seed, j as u64), COVARIATE_SALT));
+    let v: Vec<f64> = (0..d.covariates.count)
+        .map(|_| standard_normal(&mut covariate_rng))
+        .collect();
     let ng = plan.genes.len();
     let mut latent = vec![0.0; ng + plan.peaks.len()];
     for (i, &p) in plan.peaks.iter().enumerate() {
         latent[ng + i] = d.confounders.term(p, &c)
+            + d.covariates.term(p, &v)
             + d.atac_only.term(p, &a)
             + plan.own_sd[ng + i] * standard_normal(&mut rng);
     }
@@ -476,6 +515,7 @@ fn draw_cell(plan: &LatentPlan, seed: u64, j: usize) -> CellDraw {
             .map(|&(p, b)| b * latent[ng + p])
             .sum();
         latent[i] = d.confounders.term(g, &c)
+            + d.covariates.term(g, &v)
             + d.rna_only.term(g, &r)
             + linked
             + plan.own_sd[i] * standard_normal(&mut rng);
@@ -487,6 +527,7 @@ fn draw_cell(plan: &LatentPlan, seed: u64, j: usize) -> CellDraw {
             confounders: c,
             atac_only: a,
             rna_only: r,
+            covariates: v,
         },
         latent,
     }
