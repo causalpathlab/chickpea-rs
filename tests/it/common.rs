@@ -119,7 +119,15 @@ pub fn run_embed_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
 /// embed-peak-to-gene's command line on the fixture written in `dir`,
 /// with `extra` flags, and its out prefix.
 pub fn embed_p2g_cmd(dir: &std::path::Path, extra: &[&str]) -> (std::process::Command, String) {
-    let (rna, atac) = write_fixture(dir);
+    embed_p2g_cmd_on(dir, write_fixture(dir), extra)
+}
+
+/// [`embed_p2g_cmd`] on the fixture `(rna, atac)` already written to `dir`.
+pub fn embed_p2g_cmd_on(
+    dir: &std::path::Path,
+    (rna, atac): (String, String),
+    extra: &[&str],
+) -> (std::process::Command, String) {
     let genes = write_gene_coords(dir);
     let out = dir.join("run").to_string_lossy().into_owned();
     let mut cmd = chickpea();
@@ -160,14 +168,21 @@ pub fn write_fixture_with(
     extra: &[&str],
     extra_count: impl Fn(usize) -> f32,
 ) -> (String, String) {
-    write_fixture_full(dir, extra, extra_count, 0)
+    write_fixture_full(dir, extra, extra_count, 0, false)
 }
 
 /// [`write_fixture`] with `n` more peaks after the planted ones, on chr2
 /// (where no gene is), each open at random in about a third of the cells:
 /// background for the planted genes on chr1.
 pub fn write_fixture_with_background(dir: &std::path::Path, n: usize) -> (String, String) {
-    write_fixture_full(dir, &[], |_| 0.0, n)
+    write_fixture_full(dir, &[], |_| 0.0, n, false)
+}
+
+/// [`write_fixture`] with each gene's second peak closed in every third
+/// cell, so a gene's two peaks are not copies of each other: once one is
+/// selected, natto can still estimate the other adjusted for it.
+pub fn write_fixture_with_distinct_peaks(dir: &std::path::Path) -> (String, String) {
+    write_fixture_full(dir, &[], |_| 0.0, 0, true)
 }
 
 fn write_fixture_full(
@@ -175,6 +190,7 @@ fn write_fixture_full(
     extra: &[&str],
     extra_count: impl Fn(usize) -> f32,
     background: usize,
+    distinct_peaks: bool,
 ) -> (String, String) {
     let mut rng = StdRng::seed_from_u64(7);
     let mut count = |on: bool| -> f32 {
@@ -204,7 +220,9 @@ fn write_fixture_full(
     let mut atac = Vec::new();
     for c in 0..N_CELLS {
         for p in 0..n_peaks {
-            let v = count(program_of(p / PEAKS_PER_GENE) == program_of(c));
+            let on = program_of(p / PEAKS_PER_GENE) == program_of(c);
+            let thinned = distinct_peaks && p % PEAKS_PER_GENE == 1 && c % 3 == 0;
+            let v = count(on && !thinned);
             if v > 0.0 {
                 atac.push((p as u64, c as u64, v));
             }

@@ -17,8 +17,9 @@
 //! the reported effect is the one the rounds select on. A single-effect softmax
 //! over the peaks' z selects one effect per round, and the selection enters
 //! the other peaks' propensity models and expected outcome, as the
-//! confounder `eta_j = sum_{k != j} alpha_k theta_k D_k` (a factor of at
-//! most `max_eta_levels` levels). Expression is never residualized. Peaks
+//! confounder `eta_j = sum_{k != j} alpha_k sum_c w_kc theta_kc A_kc`, the
+//! effect's predicted effect on expression (a factor of at most
+//! `max_eta_levels` levels). Expression is never residualized. Peaks
 //! in a credible set are not selected again; rounds stop
 //! when no selectable peak's |z| reaches the cutoff, and the last round's
 //! estimates, adjusted for every selected effect, are the ones reported.
@@ -65,8 +66,8 @@ pub struct FineMapParams {
     /// A break point is dropped if either arm has fewer cells in some
     /// training fold.
     pub min_arm: usize,
-    /// `eta` enters as a factor of at most this many levels (else quantile
-    /// bins).
+    /// `eta` enters as a factor of at most this many levels (with more
+    /// values, groups of about equal cells; see `FactorCoding::learn`).
     pub max_eta_levels: usize,
     /// A peak in a credible set gets its effect with an expected outcome per
     /// arm when its PIP is at least this: a fit per arm costs more than the
@@ -197,11 +198,15 @@ pub fn fine_map_gene(
     Ok(Ctx::new(input, confounders, params).run())
 }
 
-/// One selected effect, as it enters later propensity models.
+/// One selected effect, as it enters later propensity models: its
+/// predicted effect on expression, in the units of the exposures' effect
+/// sizes.
 struct Prediction {
-    /// `alpha_k theta_k` per peak.
-    coef: Vec<f64>,
-    /// `sum_k coef_k D_k` per cell.
+    /// Per peak: each usable break point `tau_kc` and its term
+    /// `alpha_k w_kc theta_kc` (`w_kc` its ABF weight), so the peak's term
+    /// in a cell of count `d` is the sum of those with `d >= tau_kc`.
+    steps: Vec<Vec<(f64, f64)>>,
+    /// The summed terms per cell.
     total: Vec<f64>,
     /// Per peak: leaving its own term out changes no value at the precision
     /// `eta` is coded at, so its designs are the full prediction's.
@@ -209,30 +214,42 @@ struct Prediction {
 }
 
 impl Prediction {
-    fn new(peaks: &[&PeakExposures], n: usize, alpha: &[f64], theta: &[f64]) -> Self {
-        let coef: Vec<f64> = alpha.iter().zip(theta).map(|(a, t)| a * t).collect();
+    fn new(peaks: &[&PeakExposures], n: usize, alpha: &[f64], stats: &RoundStats) -> Self {
+        let steps: Vec<Vec<(f64, f64)>> = peaks
+            .iter()
+            .zip(alpha)
+            .zip(&stats.break_points)
+            .map(|((peak, &a), bps)| {
+                peak.break_points
+                    .iter()
+                    .zip(bps)
+                    .map(|(&tau, b)| (tau, a * b.weight * b.theta))
+                    .filter(|&(_, t)| t.is_finite() && t != 0.0)
+                    .collect()
+            })
+            .collect();
         let mut total = vec![0.0; n];
-        for (peak, &b) in peaks.iter().zip(&coef) {
-            if b != 0.0 {
+        for (peak, st) in peaks.iter().zip(&steps) {
+            if !st.is_empty() {
                 for (i, d) in peak.counts.nonzeros() {
-                    total[i] += b * d;
+                    total[i] += term(st, d);
                 }
             }
         }
         // only a peak's nonzero cells change when its term is left out
         let vanishes = peaks
             .iter()
-            .zip(&coef)
-            .map(|(peak, &b)| {
-                b == 0.0
+            .zip(&steps)
+            .map(|(peak, st)| {
+                st.is_empty()
                     || peak
                         .counts
                         .nonzeros()
-                        .all(|(i, d)| round6(total[i] - b * d) == round6(total[i]))
+                        .all(|(i, d)| round6(total[i] - term(st, d)) == round6(total[i]))
             })
             .collect();
         Self {
-            coef,
+            steps,
             total,
             vanishes,
         }
@@ -243,10 +260,20 @@ impl Prediction {
     fn without(&self, j: usize, peak: &PeakExposures) -> Vec<f64> {
         let mut eta = self.total.clone();
         for (i, d) in peak.counts.nonzeros() {
-            eta[i] -= self.coef[j] * d;
+            eta[i] -= term(&self.steps[j], d);
         }
         eta
     }
+}
+
+/// A peak's predicted effect in a cell of count `d`: the terms of its break
+/// points at or below `d`.
+fn term(steps: &[(f64, f64)], d: f64) -> f64 {
+    steps
+        .iter()
+        .filter(|&&(tau, _)| d >= tau)
+        .map(|&(_, t)| t)
+        .sum()
 }
 
 struct Effect {
@@ -609,7 +636,7 @@ impl<'a> Ctx<'a> {
     fn select(&self, stats: &RoundStats) -> Effect {
         let alpha = softmax_alpha(&stats.z_wald, &stats.selectable);
         let cs = credible_set(&alpha, self.params.coverage);
-        let pred = Prediction::new(self.input.peaks, self.input.y.len(), &alpha, &stats.theta);
+        let pred = Prediction::new(self.input.peaks, self.input.y.len(), &alpha, stats);
         Effect { alpha, cs, pred }
     }
 
