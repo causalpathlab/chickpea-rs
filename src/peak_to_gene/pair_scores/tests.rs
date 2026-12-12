@@ -51,7 +51,7 @@ fn gene_data<'a>(
 ) -> GeneData<'a> {
     GeneData {
         gene: 0,
-        y_log: y,
+        y,
         peaks,
         abc,
         features,

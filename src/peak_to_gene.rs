@@ -47,7 +47,7 @@ pub use pair_scores::{CorrBgArgs, OlsArgs, ScoredMethod};
 pub use peak_exposures::{Confounders, PeakExposures, SparseCounts};
 pub use propensity_logistic::LogitParams;
 pub use run::{
-    run_peak_to_gene, ConfounderArgs, PeakToGeneArgs, PeakToGeneMethod, TestedPairArgs,
+    run_peak_to_gene, ConfounderArgs, Expression, PeakToGeneArgs, PeakToGeneMethod, SharedArgs,
     BLOCK_GENES, MIN_ARM_CELLS,
 };
 

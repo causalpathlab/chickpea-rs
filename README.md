@@ -264,7 +264,11 @@ estimator's alone. Every method obeys one rule on which pairs it scores,
 `--min-arm-cells` (default 50): the peak is open in at least that many
 cells that pass QC and closed in as many, and the gene is not zero in every
 cell; the other pairs are in no method's table, and a gene with none is in
-no table either (no pair at all is an error).
+no table either (no pair at all is an error). Every method also reads a gene
+on one scale, `--expression`: `log-cp10k` (the default: `log1p` of counts
+per 10^4 of the cell's RNA counts), `scaled-counts` (raw counts over their
+standard deviation across the cells), or `counts`. scarlink alone keeps its
+published input, counts per 10^4, for its Poisson model.
 
 | Method | Links | Writes |
 |--------|-------|--------|
@@ -311,10 +315,13 @@ peak from its neighbours (pseudobulks would average it away).
   expected outcome per arm (`arm_theta`, `arm_se` in `causal_links`): a
   gap between it and `theta` points at a poor propensity. A peak with no break point to test (see Overlap),
   or none with a usable variance, has `theta`, `se` and `z` empty (NaN).
-- **Expression.** The outcome is a gene's `log1p` counts per 10^4 of the
-  cell's RNA counts (`--expression log-cp10k`, the default), or its raw
-  counts (`--expression counts`), with RNA depth left to the confounders
-  (log RNA depth is always one); `theta` is then a difference in counts.
+- **Expression.** The outcome is the gene on the run's scale
+  (`--expression`, shared by every method; RNA depth is left to the
+  confounders, log RNA depth always one). With scaled counts, `theta` is a
+  difference in the gene's standard deviations; z and the PIPs are those
+  of raw counts, since natto is linear in the outcome (its selected
+  effects' `eta` is coded at a precision relative to each effect, so its
+  levels do not depend on the scale either).
 - **Overlap** (`--trim`). natto tests a break point when at least
   `--min-arm-cells` cells are at or above it and as many below it (the
   run's one rule; at the default break point, open or closed), and each
@@ -386,11 +393,11 @@ Their table, `{out}.{method}_links.parquet`, has per pair `gene`, `peak`,
 | Method | `score` | `z` |
 |--------|---------|-----|
 | `abc` | the pair's ABC contact share among the gene's cis candidates (distance alone, no data): ABC's power law `(max(d, 5 kb) + 1)^-1.024` | — |
-| `corr` | Pearson correlation of expression (`log1p` per 10⁴) with the peak's counts | Fisher's `atanh(r)·sqrt(n−3)` |
+| `corr` | Pearson correlation of expression (`--expression`, `log1p` per 10⁴ by default) with the peak's counts | Fisher's `atanh(r)·sqrt(n−3)` |
 | `corr-bg` | the same correlation | against `--background-peaks` (200) peaks on other chromosomes drawn as Signac's `LinkPeaks` draws them, matched on total count and width (Signac also matches GC content) |
 | `ols` | least-squares effect of the peak open or not, with an intercept; with `--adjust`, also on natto's confounders | its Wald z |
 | `scarlink` | SCARlink's model (Mitra et al., *Nat Genet* 2024): mean absolute Shapley value of the peak | standardized over the gene's peaks |
-| `snapatac` | SnapATAC's model (Fang et al., *Nat Commun* 2021): logistic coefficient of expression (`log1p` per 10⁴) on the peak binarized | its Wald z |
+| `snapatac` | SnapATAC's model (Fang et al., *Nat Commun* 2021): logistic coefficient of expression (`--expression`, `log1p` per 10⁴ by default, as SnapATAC's) on the peak binarized | its Wald z |
 
 `scarlink` follows SCARlink's gene model over the gene's cis peaks in place
 of its 500 bp tiles. A quarter of the cells is held out, and a gene zero in

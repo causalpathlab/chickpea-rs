@@ -41,7 +41,7 @@ use super::overlap_rule::{Overlap, OverlapRule};
 use crate::peak_to_gene::expected_outcome::{ExpectedOutcome, OutcomeParams, Response};
 use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures, Starts};
 use crate::peak_to_gene::propensity_logistic::{
-    crossfit_predict, crossfit_propensity, round6, FoldDesigns, LogitParams,
+    crossfit_predict, crossfit_propensity, eta_unit, on_grid, FoldDesigns, LogitParams,
 };
 use anyhow::{ensure, Result};
 use nalgebra::DVector;
@@ -228,6 +228,9 @@ struct Prediction {
     /// Per peak: leaving its own term out changes no value at the precision
     /// `eta` is coded at, so its designs are the full prediction's.
     vanishes: Vec<bool>,
+    /// The precision `eta` is coded at: [`eta_unit`] of `total`, for every
+    /// peak's `eta` too, so the rounding of `total - term` is no value.
+    unit: f64,
 }
 
 impl Prediction {
@@ -253,22 +256,24 @@ impl Prediction {
                 }
             }
         }
-        // only a peak's nonzero cells change when its term is left out
+        // only a peak's nonzero cells change when its term is left out; told
+        // apart at the unit `eta` is coded at, the full prediction's
+        let unit = eta_unit(total.iter().copied());
         let vanishes = peaks
             .iter()
             .zip(&steps)
             .map(|(peak, st)| {
                 st.is_empty()
-                    || peak
-                        .counts
-                        .nonzeros()
-                        .all(|(i, d)| round6(total[i] - term(st, d)) == round6(total[i]))
+                    || peak.counts.nonzeros().all(|(i, d)| {
+                        on_grid(total[i] - term(st, d), unit) == on_grid(total[i], unit)
+                    })
             })
             .collect();
         Self {
             steps,
             total,
             vanishes,
+            unit,
         }
     }
 
@@ -361,6 +366,11 @@ pub(super) fn outcome_and_variance(
         .map(|v| if v.is_finite() { v.max(floor) } else { floor })
         .collect();
     (m, v)
+}
+
+/// Each effect's precision of `eta` ([`Prediction::unit`]).
+fn units_of(effects: &[&Effect]) -> Vec<f64> {
+    effects.iter().map(|e| e.pred.unit).collect()
 }
 
 /// Everything a gene's rounds share.
@@ -585,7 +595,8 @@ impl<'a> Ctx<'a> {
     /// The designs with every effect's full prediction as a factor.
     fn full_designs(&self, effects: &[&Effect]) -> FoldDesigns {
         let totals: Vec<&[f64]> = effects.iter().map(|e| e.pred.total.as_slice()).collect();
-        self.base.with_etas(&totals, self.params.max_eta_levels)
+        self.base
+            .with_etas(&totals, &units_of(effects), self.params.max_eta_levels)
     }
 
     /// The designs of peak `j`: every effect's prediction without its own
@@ -594,7 +605,8 @@ impl<'a> Ctx<'a> {
         let peak = self.input.peaks[j];
         let etas: Vec<Vec<f64>> = effects.iter().map(|e| e.pred.without(j, peak)).collect();
         let etas: Vec<&[f64]> = etas.iter().map(Vec::as_slice).collect();
-        self.base.with_etas(&etas, self.params.max_eta_levels)
+        self.base
+            .with_etas(&etas, &units_of(effects), self.params.max_eta_levels)
     }
 
     /// Peak `j`'s effect in the reported round (adjusted for `effects`, with

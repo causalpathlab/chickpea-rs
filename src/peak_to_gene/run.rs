@@ -76,7 +76,7 @@ pub enum PeakToGeneMethod {
     #[command(
         long_about = "SnapATAC's peak-gene model (Fang et al., Nat Commun 2021; predictGenePeakPair):\n\
         each cis peak binarized as makeBinary does (counts above the 99.9th percentile of every peak's nonzero counts set to 0, the rest to 1),\n\
-        then a logistic regression of it on the gene's expression (log1p per 10^4) over the cells.\n\
+        then a logistic regression of it on the gene's expression over the cells (--expression; log1p per 10^4 by default, as SnapATAC's).\n\
         Each pair's score is the coefficient of expression and z its Wald z;\n\
         SnapATAC counts only a positive z as a link.\n\
         Writes {out}.snapatac_links.parquet."
@@ -91,7 +91,7 @@ pub enum PeakToGeneMethod {
     Ols(Box<OlsArgs>),
     /// Pearson correlation of expression and accessibility over cells
     #[command(
-        long_about = "Pearson correlation over the cells of each gene's expression (log1p per 10^4) with each cis peak's counts;\n\
+        long_about = "Pearson correlation over the cells of each gene's expression (--expression; log1p per 10^4 by default) with each cis peak's counts;\n\
         Fisher's z. Writes {out}.corr_links.parquet."
     )]
     Corr(Box<PeakToGeneArgs>),
@@ -135,10 +135,48 @@ pub const BLOCK_GENES: usize = 50;
 /// `--min-arm-cells`' default.
 pub const MIN_ARM_CELLS: usize = 50;
 
-/// Which cis pairs every method scores: those in the window that pass the
-/// one rule (also `chickpea link`'s).
+/// The scale a gene's expression is taken on, the same for every method
+/// (scarlink, whose Poisson model reads counts per 10^4, aside).
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Expression {
+    /// `log1p` of counts per 10^4 of the cell's RNA counts.
+    LogCp10k,
+    /// Raw counts divided by their standard deviation over the cells.
+    ScaledCounts,
+    /// Raw counts.
+    Counts,
+}
+
+impl Expression {
+    /// Gene `gene`'s expression in every kept cell, on this scale.
+    #[must_use]
+    pub fn of(self, counts: &CellCounts, gene: &SparseCounts) -> Vec<f64> {
+        match self {
+            Self::LogCp10k => counts.expression(gene),
+            Self::ScaledCounts => scaled_by_sd(gene.dense()),
+            Self::Counts => gene.dense(),
+        }
+    }
+}
+
+/// `y` divided by its (population) standard deviation; as is when that is
+/// 0.
+fn scaled_by_sd(mut y: Vec<f64>) -> Vec<f64> {
+    let n = y.len().max(1) as f64;
+    let mean = y.iter().sum::<f64>() / n;
+    let sd = (y.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n).sqrt();
+    if sd > 0.0 {
+        y.iter_mut().for_each(|v| *v /= sd);
+    }
+    y
+}
+
+/// What every method shares (also `chickpea link`'s): the cis pairs it
+/// scores, those in the window that pass the one rule, and the scale of
+/// expression.
 #[derive(Args, Debug, Clone, serde::Serialize)]
-pub struct TestedPairArgs {
+pub struct SharedArgs {
     #[arg(
         long,
         default_value_t = CIS_WINDOW,
@@ -157,6 +195,22 @@ pub struct TestedPairArgs {
                      A gene zero in every cell has no pairs."
     )]
     pub min_arm_cells: usize,
+
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = Expression::LogCp10k,
+        help = "Scale of a gene's expression, for every method but scarlink and abc: log-cp10k, scaled-counts or counts",
+        long_help = "Scale of a gene's expression, the same for every method:\n\
+                     log-cp10k, log1p of its counts per 10^4 of the cell's RNA counts (default);\n\
+                     scaled-counts, its raw counts divided by their standard deviation over the cells;\n\
+                     counts, its raw counts.\n\
+                     With counts, the cell's RNA depth is left to the confounders (natto; ols with --adjust).\n\
+                     A method that does not adjust (corr, corr-bg, snapatac, ols without --adjust) is then confounded by depth.\n\
+                     scarlink reads counts per 10^4 (its Poisson model needs them) and abc reads no expression:\n\
+                     neither takes this flag."
+    )]
+    pub expression: Expression,
 }
 
 /// The flags every method takes.
@@ -171,7 +225,7 @@ pub struct PeakToGeneArgs {
 
     #[command(flatten)]
     #[serde(flatten)]
-    pub pairs: TestedPairArgs,
+    pub shared: SharedArgs,
 
     #[arg(
         long,
@@ -407,7 +461,7 @@ pub(super) fn with_prepared<T>(
 ) -> anyhow::Result<T> {
     anyhow::ensure!(args.block_genes >= 1, "--block-genes must be at least 1");
     anyhow::ensure!(
-        args.pairs.min_arm_cells >= 1,
+        args.shared.min_arm_cells >= 1,
         "--min-arm-cells must be at least 1"
     );
     mkdir_parent(&args.out)?;
@@ -445,11 +499,11 @@ pub(super) fn with_prepared<T>(
         &build_cis_pairs(
             &positions,
             &coords,
-            &AbcKernel::abc_model(args.pairs.cis_window, usize::MAX),
+            &AbcKernel::abc_model(args.shared.cis_window, usize::MAX),
         ),
         &counts,
         (&gene_rows, &peak_rows),
-        args.pairs.min_arm_cells,
+        args.shared.min_arm_cells,
     )?;
     let confounders = match confounders {
         Some(conf) => {
@@ -680,6 +734,16 @@ fn confounder_base(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaled_counts_have_unit_standard_deviation() {
+        let y = scaled_by_sd(vec![0.0, 0.0, 2.0, 6.0]);
+        let mean = y.iter().sum::<f64>() / 4.0;
+        let var = y.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 4.0;
+        assert!((var - 1.0).abs() < 1e-12, "{var}");
+        assert_eq!(y[0], 0.0, "zeros stay zero");
+        assert_eq!(scaled_by_sd(vec![3.0; 4]), [3.0; 4], "constant: as is");
+    }
 
     #[test]
     fn each_chromosome_gives_its_own_best() {

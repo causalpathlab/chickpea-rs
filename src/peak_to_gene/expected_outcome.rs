@@ -452,7 +452,7 @@ fn gram_of(x: &DMatrix<f64>, cells: &[usize]) -> DMatrix<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::peak_to_gene::propensity_logistic::FoldDesigns;
+    use crate::peak_to_gene::propensity_logistic::{eta_unit, FoldDesigns};
     use crate::peak_to_gene::test_data::{normal, rng};
     use std::sync::Arc;
 
@@ -550,7 +550,7 @@ mod tests {
         let y: Vec<f64> = (0..n).map(|i| w[(i, 0)] + 2.0 * eta[i]).collect();
         let fo = folds(n, 5);
         let base = FoldDesigns::new(&w, fo.clone());
-        let designs = base.with_etas(&[&eta], 8);
+        let designs = base.with_etas(&[&eta], &[eta_unit(eta.iter().copied())], 8);
         let m = {
             let eo = ExpectedOutcome::new(
                 &w,
@@ -576,7 +576,14 @@ mod tests {
         let eta2: Vec<f64> = (0..n).map(|i| ((i * 3) % 4) as f64).collect();
         let y: Vec<f64> = (0..n).map(|_| normal(&mut r)).collect();
         let fo = folds(n, 3);
-        let designs = FoldDesigns::new(&w, fo.clone()).with_etas(&[&eta, &eta2], 8);
+        let designs = FoldDesigns::new(&w, fo.clone()).with_etas(
+            &[&eta, &eta2],
+            &[
+                eta_unit(eta.iter().copied()),
+                eta_unit(eta2.iter().copied()),
+            ],
+            8,
+        );
         let eo = ExpectedOutcome::new(
             &w,
             &fo,

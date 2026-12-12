@@ -4,7 +4,8 @@
 //! - `abc`: the pair's ABC contact share among the gene's cis candidates
 //!   (distance alone, ABC's `(max(d, 5 kb) + 1)^-1.024`), no data;
 //! - `corr`: Pearson correlation over the cells of the gene's expression
-//!   (`log1p` per 10^4) with the peak's counts; `z` is Fisher's
+//!   (on the run's `--expression` scale, `log1p` per 10^4 by default) with
+//!   the peak's counts; `z` is Fisher's
 //!   `atanh(r) sqrt(n - 3)`;
 //! - `corr-bg`: that correlation against a background, as Signac's
 //!   `LinkPeaks`: `z = (r - mean) / sd` of the gene's correlations with
@@ -374,13 +375,14 @@ pub enum Scorer<'a> {
     SnapAtac(f64),
 }
 
-/// One gene's data: for abc its ABC shares alone (`y_log` and `peaks`
+/// One gene's data: for abc its ABC shares alone (`y` and `peaks`
 /// empty).
 pub struct GeneData<'a> {
     /// Its index among the run's genes.
     pub gene: usize,
-    /// `log1p` expression per 10^4, per cell.
-    pub y_log: &'a [f64],
+    /// Expression per cell, on the run's scale (`--expression`; for
+    /// scarlink, `log1p` per 10^4).
+    pub y: &'a [f64],
     /// Its peaks' counts, and per peak its ABC share and, when `corr-bg`
     /// tests it, its features.
     pub peaks: &'a [&'a SparseCounts],
@@ -392,7 +394,7 @@ impl Scorer<'_> {
     /// The scores of one gene's pairs.
     #[must_use]
     pub fn score_gene(&self, data: &GeneData) -> PairScores {
-        let n = data.y_log.len();
+        let n = data.y.len();
         // one per pair: abc reads no counts, so its `peaks` are empty
         let nan = || vec![f64::NAN; data.abc.len()];
         let corr = |centered: &Centered| -> Vec<f64> {
@@ -404,7 +406,7 @@ impl Scorer<'_> {
         let (score, z, fit) = match self {
             Scorer::Abc => (data.abc.to_vec(), nan(), f64::NAN),
             Scorer::Corr => {
-                let r = corr(&Centered::new(data.y_log));
+                let r = corr(&Centered::new(data.y));
                 let z = r.iter().map(|&r| fisher_z(r, n)).collect();
                 (r, z, f64::NAN)
             }
@@ -413,11 +415,11 @@ impl Scorer<'_> {
                 min_cells,
                 seed,
             } => {
-                let centered = Centered::new(data.y_log);
+                let centered = Centered::new(data.y);
                 let r = corr(&centered);
                 // Signac tests a gene nonzero in more than min.cells cells
                 // with at least 2 tested peaks
-                let nonzero = data.y_log.iter().filter(|&&v| v != 0.0).count();
+                let nonzero = data.y.iter().filter(|&&v| v != 0.0).count();
                 let tested = data.features.iter().flatten().count();
                 let z = if nonzero > *min_cells && tested >= 2 {
                     let mut rng = StdRng::seed_from_u64(mix_seed(*seed, data.gene as u64));
@@ -445,7 +447,7 @@ impl Scorer<'_> {
                 (r, z, f64::NAN)
             }
             Scorer::Ols(basis) => {
-                let r_y = basis.residual(data.y_log);
+                let r_y = basis.residual(data.y);
                 let rss: f64 = r_y.iter().map(|v| v * v).sum();
                 let (theta, z) = data
                     .peaks
@@ -465,7 +467,7 @@ impl Scorer<'_> {
             }
             Scorer::Scarlink { split, atac_depth } => {
                 // counts per 10^4, back from log1p
-                let y: Vec<f64> = data.y_log.iter().map(|v| v.exp_m1()).collect();
+                let y: Vec<f64> = data.y.iter().map(|v| v.exp_m1()).collect();
                 let x = depth_scaled(data.peaks, atac_depth);
                 match scarlink_gene(&y, &x, split) {
                     Some(f) => (f.score, f.z, f.test_spearman),
@@ -473,7 +475,7 @@ impl Scorer<'_> {
                 }
             }
             Scorer::SnapAtac(cutoff) => {
-                let (beta, z) = snapatac_gene_scores(data.y_log, data.peaks, *cutoff);
+                let (beta, z) = snapatac_gene_scores(data.y, data.peaks, *cutoff);
                 (beta, z, f64::NAN)
             }
         };

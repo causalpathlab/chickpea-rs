@@ -12,7 +12,7 @@ use super::{
 use crate::peak_to_gene::pair_columns::{f32s, Rows};
 use crate::peak_to_gene::peak_exposures::SparseCounts;
 use crate::peak_to_gene::run::{
-    record_flags, with_prepared, ConfounderArgs, PeakToGeneArgs, Prepared,
+    record_flags, with_prepared, ConfounderArgs, Expression, PeakToGeneArgs, Prepared,
 };
 use crate::prelude::*;
 use crate::run_record::{run_record, write_run_record, RUN_JSON};
@@ -176,6 +176,18 @@ struct GeneScores {
 /// Run `method` as `args` say.
 pub fn run_scored(method: ScoredMethod, args: &impl ScoredMethodArgs) -> anyhow::Result<()> {
     let common = args.common();
+    anyhow::ensure!(
+        !matches!(method, ScoredMethod::Scarlink | ScoredMethod::Abc)
+            || common.shared.expression == Expression::LogCp10k,
+        "{}: --expression does not apply (scarlink reads counts per 10^4, abc no expression)",
+        method.stem()
+    );
+    // the run's scale; scarlink's Poisson model reads counts per 10^4
+    let scale = if method == ScoredMethod::Scarlink {
+        Expression::LogCp10k
+    } else {
+        common.shared.expression
+    };
     with_prepared(common, args.confounders(), 2, |p| {
         let setup = MethodSetup::new(
             method,
@@ -193,7 +205,7 @@ pub fn run_scored(method: ScoredMethod, args: &impl ScoredMethodArgs) -> anyhow:
             }
             let scorer = setup.for_chromosome(chr, w.as_ref().map(|(w, _)| w), p.counts)?;
             for block in chr_genes.chunks(common.block_genes) {
-                scored.extend(score_block(p, &setup, &scorer, block)?);
+                scored.extend(score_block(p, &setup, (&scorer, scale), block)?);
             }
             info!(
                 "{chr}: {} genes done ({} so far)",
@@ -223,7 +235,7 @@ pub fn run_scored(method: ScoredMethod, args: &impl ScoredMethodArgs) -> anyhow:
 fn score_block(
     p: &Prepared,
     setup: &MethodSetup,
-    scorer: &Scorer,
+    (scorer, scale): (&Scorer, Expression),
     block: &[usize],
 ) -> anyhow::Result<Vec<GeneScores>> {
     // Gene `g` with expression counts `expr` (None for abc).
@@ -244,10 +256,10 @@ fn score_block(
         let peak_counts: Vec<&SparseCounts> = peaks.iter().filter_map(|q| counts.get(q)).collect();
         let features: Vec<Option<PeakFeatures>> =
             peaks.iter().map(|&q| setup.features(q)).collect();
-        let y = expr.map_or_else(Vec::new, |c| p.counts.expression(&c));
+        let y = expr.map_or_else(Vec::new, |c| scale.of(p.counts, &c));
         let scores = scorer.score_gene(&GeneData {
             gene: g,
-            y_log: &y,
+            y: &y,
             peaks: &peak_counts,
             abc: &abc,
             features: &features,
