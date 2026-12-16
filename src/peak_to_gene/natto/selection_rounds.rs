@@ -60,6 +60,9 @@ use rayon::prelude::*;
 use statrs::distribution::{ContinuousCDF, Normal};
 use statrs::statistics::Statistics;
 
+/// `--null-weight`'s default.
+pub const NULL_WEIGHT: f64 = 0.98;
+
 /// How one gene is fine-mapped.
 #[derive(Debug, Clone)]
 pub struct FineMapParams {
@@ -104,7 +107,7 @@ impl Default for FineMapParams {
             outcome: OutcomeParams::default(),
             cutoff: None,
             prior_sd_ratio: 0.2,
-            null_weight: 0.9,
+            null_weight: NULL_WEIGHT,
             min_arm_cells: crate::peak_to_gene::MIN_ARM_CELLS,
             arm_min_pip: 0.1,
             logit: LogitParams::default(),

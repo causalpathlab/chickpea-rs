@@ -363,9 +363,9 @@ peak from its neighbours (pseudobulks would average it away).
   of an effect 0.2 of the gene's sd: past the cutoff, a noisy peak counts
   for less than a precise one with the same z), each with prior weight
   `(1 − π₀)/p`, beside
-  `π₀` for no effect on any peak (`--null-weight`, 0.9).
+  `π₀` for no effect on any peak (`--null-weight`, 0.98).
   `π₀` is the null prior: a larger one is sparser,
-  with fewer calls, each surer.
+  with fewer calls, each surer, so fewer pairs reach `--min-pip`.
   A sparser prior does not remove a confounded pair with overwhelming
   evidence; the confounders do that, not the prior. The
   PIPs then shrink by the evidence a round leaves for none, and the
