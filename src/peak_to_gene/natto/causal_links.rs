@@ -3,9 +3,11 @@
 //!
 //! - `causal_links`: per gene and cis peak, the effect adjusted for the lead
 //!   peak of every selected effect but one it leads itself (`theta`, `se`:
-//!   the overlap-weighted contrast the rounds select on), its joint Wald `z` (all three NaN for a peak with
-//!   no break point tested or none with a usable variance), `pip`, the
-//!   `effect` whose credible set holds it (the one of its largest `alpha`
+//!   the overlap-weighted contrast the rounds select on), its joint Wald
+//!   `z`, and its permutation test, which the cutoff and the PIPs read: the
+//!   two-sided `pvalue` (0 when too small for its type) and `z_test`, the z
+//!   of that p-value, with `theta`'s sign (all five NaN for a peak with no break point
+//!   tested or none with a usable variance), `pip`, the `effect` whose credible set holds it (the one of its largest `alpha`
 //!   when several do, -1 for none), and, for a peak in
 //!   a credible set with a PIP of at least 0.1, a check on the propensity:
 //!   the same overlap-weighted effect from an expected outcome per arm
@@ -22,14 +24,19 @@
 //!   (`fewest_in_overlap`), and the largest weighted
 //!   standardized mean difference of a confounder between the arms
 //!   (`smd`);
-//! - `causal_genes`: per gene, its peaks, effects, rounds, cutoff, and why
+//! - `causal_genes`: per gene, its peaks, effects, rounds, cutoff (a |z|:
+//!   a peak passes when its `|z_test|` is at least that), and why
 //!   it was skipped;
 //! - `causal_rounds` (with `--write-rounds`): every round's estimates.
 
+use super::permutation_tail::two_sided_p;
 use super::selection_rounds::{FineMap, RoundStats};
-use crate::peak_to_gene::pair_columns::{f32s, Rows};
+use crate::peak_to_gene::job_array::ensure_joined;
+use crate::peak_to_gene::pair_columns::Rows;
 use crate::run_record::RUN_JSON;
-use legume_numeric::matrix::parquet::{read_table_columns, write_table, Column};
+use legume_numeric::matrix::parquet::{
+    peek_parquet_field_names, read_table_columns, write_table, Column,
+};
 
 pub const LINKS: &str = "causal_links";
 pub const EFFECTS: &str = "causal_effects";
@@ -53,6 +60,16 @@ pub fn table(out: &str, stem: &str) -> String {
     format!("{out}.{stem}.parquet")
 }
 
+/// Every table of a run at `out`, the rounds among them if `rounds`.
+#[must_use]
+pub fn tables(out: &str, rounds: bool) -> Vec<String> {
+    OUTPUT_STEMS
+        .into_iter()
+        .chain(rounds.then_some(ROUNDS))
+        .map(|stem| table(out, stem))
+        .collect()
+}
+
 /// A run's out prefix, given it, one of its tables or its record.
 #[must_use]
 pub fn prefix_of(given: &str) -> &str {
@@ -73,7 +90,13 @@ pub struct CausalLinkColumns {
     pub distance: Vec<f64>,
     pub theta: Vec<f64>,
     pub se: Vec<f64>,
+    /// Joint Wald z: skewed where few cells carry the expression.
     pub z: Vec<f64>,
+    /// The permutation test's z, with `theta`'s sign, which the cutoff and
+    /// the PIPs read; `None` from a run before 0.8.35, as `pvalue`.
+    pub z_test: Option<Vec<f64>>,
+    /// `z_test`'s two-sided p-value, 0 when too small for the table.
+    pub pvalue: Option<Vec<f64>>,
     pub pip: Vec<f64>,
     /// The credible set holding the peak (the one of its largest `alpha` when
     /// several do), -1 for none.
@@ -87,12 +110,19 @@ pub struct CausalLinkColumns {
 /// A missing or malformed table.
 pub fn read_links(out: &str) -> anyhow::Result<CausalLinkColumns> {
     let path = table(prefix_of(out), LINKS);
-    let (s, n) = read_table_columns(
-        &path,
-        &["gene", "peak"],
-        &["distance", "theta", "se", "z", "pip", "effect"],
-    )
-    .map_err(|e| anyhow::anyhow!("{path}: {e:#}"))?;
+    ensure_joined(&path)?;
+    let mut numeric = vec!["distance", "theta", "se", "z", "pip", "effect"];
+    if peek_parquet_field_names(&path)
+        .map_err(|e| anyhow::anyhow!("{path}: {e:#}"))?
+        .iter()
+        .any(|c| &**c == "z_test")
+    {
+        numeric.extend(["pvalue", "z_test"]);
+    }
+    let (s, mut n) = read_table_columns(&path, &["gene", "peak"], &numeric)
+        .map_err(|e| anyhow::anyhow!("{path}: {e:#}"))?;
+    let mut tested = n.split_off(6).into_iter();
+    let (pvalue, z_test) = (tested.next(), tested.next());
     let (Ok([gene, peak]), Ok([distance, theta, se, z, pip, effect])) =
         (<[_; 2]>::try_from(s), <[_; 6]>::try_from(n))
     else {
@@ -105,6 +135,8 @@ pub fn read_links(out: &str) -> anyhow::Result<CausalLinkColumns> {
         theta,
         se,
         z,
+        z_test,
+        pvalue,
         pip,
         effect,
     })
@@ -155,15 +187,50 @@ pub fn write_tables(
     Ok(())
 }
 
-/// Peak `j`'s `(theta, se, z)` in a round, NaN for a peak with no break
-/// point tested or none with a usable variance: the rounds carry it as no
-/// effect (`theta` 0, `z` 0, infinite `se`), which a table would show as a
-/// tested null.
-fn reported(stats: &RoundStats, j: usize) -> (f64, f64, f64) {
-    if stats.se[j].is_finite() {
-        (stats.theta[j], stats.se[j], stats.z_wald[j])
-    } else {
-        (f64::NAN, f64::NAN, f64::NAN)
+/// The estimates every table of peaks gives, in this order.
+#[derive(Default)]
+struct Estimates([Vec<f32>; 5]);
+
+impl Estimates {
+    const NAMES: [&str; 5] = ["theta", "se", "z", "z_test", "pvalue"];
+
+    fn push(&mut self, theta: f64, se: f64, z: f64, z_test: f64) {
+        let row = [theta, se, z, z_test, two_sided_p(z_test)];
+        for (column, x) in self.0.iter_mut().zip(row) {
+            column.push(x as f32);
+        }
+    }
+
+    /// Peak `j`'s in a round, NaN for a peak with no break point tested or
+    /// none with a usable variance: the rounds carry it as no effect
+    /// (`theta` 0, `z` 0, infinite `se`), which a table would show as a
+    /// tested null.
+    fn push_peak(&mut self, stats: &RoundStats, j: usize) {
+        if stats.se[j].is_finite() {
+            self.push(
+                stats.theta[j],
+                stats.se[j],
+                stats.z_wald[j],
+                stats.z_test[j],
+            );
+        } else {
+            self.push(f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        }
+    }
+
+    /// The columns `before` them, theirs, and those `after`.
+    fn columns<'a>(
+        &'a self,
+        before: impl IntoIterator<Item = (&'a str, Column<'a>)>,
+        after: impl IntoIterator<Item = (&'a str, Column<'a>)>,
+    ) -> Vec<(Box<str>, Column<'a>)> {
+        let own = self.0.iter().map(|c| Column::F32(c));
+        before
+            .into_iter()
+            .chain(Self::NAMES.into_iter().zip(own))
+            .chain(after)
+            .map(|(name, column)| (name.into(), column))
+            .collect()
     }
 }
 
@@ -174,43 +241,31 @@ fn write_links<'a>(
     fits: impl Iterator<Item = (&'a GeneFit, &'a FineMap)>,
 ) -> anyhow::Result<()> {
     let mut rows = Rows::default();
-    let (mut distance, mut theta, mut se, mut z, mut pip, mut effect) =
-        (vec![], vec![], vec![], vec![], vec![], vec![]);
+    let mut estimates = Estimates::default();
+    let (mut distance, mut pip, mut effect) = (vec![], vec![], vec![]);
     let (mut arm_theta, mut arm_se) = (vec![], vec![]);
     for (f, fm) in fits {
-        let last = fm.last();
         for (j, &p) in f.peaks.iter().enumerate() {
             rows.push(genes, peaks, f.gene, p);
+            estimates.push_peak(fm.last(), j);
             distance.push(f.distance[j]);
-            let (t, s, zw) = reported(last, j);
-            theta.push(t);
-            se.push(s);
-            z.push(zw);
-            pip.push(fm.pip[j]);
-            arm_theta.push(fm.arm_theta[j]);
-            arm_se.push(fm.arm_se[j]);
+            pip.push(fm.pip[j] as f32);
             effect.push(fm.effect_of(j).map_or(-1, |l| l as i32));
+            arm_theta.push(fm.arm_theta[j] as f32);
+            arm_se.push(fm.arm_se[j] as f32);
         }
     }
-    let (theta, se, z, pip) = (
-        f32s(theta.into_iter()),
-        f32s(se.into_iter()),
-        f32s(z.into_iter()),
-        f32s(pip.into_iter()),
-    );
-    let (arm_theta, arm_se) = (f32s(arm_theta.into_iter()), f32s(arm_se.into_iter()));
     write_table(
         &table(out, LINKS),
-        &rows.columns(vec![
-            ("distance".into(), Column::I64(&distance)),
-            ("theta".into(), Column::F32(&theta)),
-            ("se".into(), Column::F32(&se)),
-            ("z".into(), Column::F32(&z)),
-            ("pip".into(), Column::F32(&pip)),
-            ("effect".into(), Column::I32(&effect)),
-            ("arm_theta".into(), Column::F32(&arm_theta)),
-            ("arm_se".into(), Column::F32(&arm_se)),
-        ]),
+        &rows.columns(estimates.columns(
+            [("distance", Column::I64(&distance))],
+            [
+                ("pip", Column::F32(&pip)),
+                ("effect", Column::I32(&effect)),
+                ("arm_theta", Column::F32(&arm_theta)),
+                ("arm_se", Column::F32(&arm_se)),
+            ],
+        )),
     )
 }
 
@@ -249,17 +304,15 @@ fn write_break_points<'a>(
     fits: impl Iterator<Item = (&'a GeneFit, &'a FineMap)>,
 ) -> anyhow::Result<()> {
     let mut rows = Rows::default();
-    let (mut tau, mut theta, mut se, mut z) = (vec![], vec![], vec![], vec![]);
-    let (mut weight, mut fewest_effective, mut smd) = (vec![], vec![], vec![]);
+    let mut estimates = Estimates::default();
+    let (mut tau, mut weight, mut fewest_effective, mut smd) = (vec![], vec![], vec![], vec![]);
     let (mut outside_overlap, mut left_overlap, mut fewest_in_overlap) = (vec![], vec![], vec![]);
     for (f, fm) in fits {
         for (j, cuts) in fm.last().break_points.iter().enumerate() {
             for (c, s) in cuts.iter().enumerate() {
                 rows.push(genes, peaks, f.gene, f.peaks[j]);
+                estimates.push(s.theta, s.se, s.z, s.z_test);
                 tau.push(f.break_points[j][c] as f32);
-                theta.push(s.theta as f32);
-                se.push(s.se as f32);
-                z.push(s.z as f32);
                 weight.push(s.weight as f32);
                 fewest_effective.push(s.fewest_effective as f32);
                 outside_overlap.push(s.outside_overlap as f32);
@@ -271,18 +324,17 @@ fn write_break_points<'a>(
     }
     write_table(
         &table(out, BREAK_POINTS),
-        &rows.columns(vec![
-            ("tau".into(), Column::F32(&tau)),
-            ("theta".into(), Column::F32(&theta)),
-            ("se".into(), Column::F32(&se)),
-            ("z".into(), Column::F32(&z)),
-            ("weight".into(), Column::F32(&weight)),
-            ("fewest_effective".into(), Column::F32(&fewest_effective)),
-            ("outside_overlap".into(), Column::F32(&outside_overlap)),
-            ("left_overlap".into(), Column::F32(&left_overlap)),
-            ("fewest_in_overlap".into(), Column::F32(&fewest_in_overlap)),
-            ("smd".into(), Column::F32(&smd)),
-        ]),
+        &rows.columns(estimates.columns(
+            [("tau", Column::F32(&tau))],
+            [
+                ("weight", Column::F32(&weight)),
+                ("fewest_effective", Column::F32(&fewest_effective)),
+                ("outside_overlap", Column::F32(&outside_overlap)),
+                ("left_overlap", Column::F32(&left_overlap)),
+                ("fewest_in_overlap", Column::F32(&fewest_in_overlap)),
+                ("smd", Column::F32(&smd)),
+            ],
+        )),
     )
 }
 
@@ -353,30 +405,24 @@ fn write_rounds<'a>(
     fits: impl Iterator<Item = (&'a GeneFit, &'a FineMap)>,
 ) -> anyhow::Result<()> {
     let mut rows = Rows::default();
-    let (mut round, mut theta, mut se, mut z, mut selectable) =
-        (vec![], vec![], vec![], vec![], vec![]);
+    let mut estimates = Estimates::default();
+    let (mut round, mut selectable) = (vec![], vec![]);
     for (f, fm) in fits {
         for (r, stats) in fm.history.iter().enumerate() {
             for (j, &p) in f.peaks.iter().enumerate() {
                 rows.push(genes, peaks, f.gene, p);
+                estimates.push_peak(stats, j);
                 round.push(r as i32);
-                let (t, s, zw) = reported(stats, j);
-                theta.push(t as f32);
-                se.push(s as f32);
-                z.push(zw as f32);
                 selectable.push(i32::from(stats.selectable[j]));
             }
         }
     }
     write_table(
         &table(out, ROUNDS),
-        &rows.columns(vec![
-            ("round".into(), Column::I32(&round)),
-            ("theta".into(), Column::F32(&theta)),
-            ("se".into(), Column::F32(&se)),
-            ("z".into(), Column::F32(&z)),
-            ("selectable".into(), Column::I32(&selectable)),
-        ]),
+        &rows.columns(estimates.columns(
+            [("round", Column::I32(&round))],
+            [("selectable", Column::I32(&selectable))],
+        )),
     )
 }
 

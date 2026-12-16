@@ -7,7 +7,7 @@
 //! fitted once, and every gene fine-mapped
 //! ([`super::selection_rounds::fine_map_gene`]).
 
-use super::causal_links::{self, write_tables, GeneFit, OUTPUT_STEMS, ROUNDS};
+use super::causal_links::{self, write_tables, GeneFit};
 use super::overlap_rule::OverlapRule;
 use super::selection_rounds::{fine_map_gene, FineMapParams, GeneInput, NULL_WEIGHT};
 use crate::peak_to_gene::expected_outcome::OutcomeParams;
@@ -16,7 +16,7 @@ use crate::peak_to_gene::run::{
     record_flags, with_prepared, ConfounderArgs, Expression, PeakToGeneArgs, Prepared,
 };
 use crate::prelude::*;
-use crate::run_record::{run_record, write_run_record};
+use crate::run_record::run_record;
 use rayon::prelude::*;
 
 #[derive(Args, Debug, serde::Serialize)]
@@ -75,7 +75,7 @@ pub struct FineMapArgs {
 
     #[arg(
         long,
-        help = "Stopping cutoff on |z| [default: Bonferroni at 0.05 over the gene's peaks]"
+        help = "Stopping cutoff on a peak's permutation p-value, given as the |z| with that two-sided normal p-value [default: Bonferroni at 0.05 over the gene's peaks]"
     )]
     pub cutoff: Option<f64>,
 
@@ -118,30 +118,25 @@ impl NattoArgs {
     /// holds them is taken for a new run.
     #[must_use]
     pub fn outputs_of(out: &str) -> Vec<std::path::PathBuf> {
-        let mut made = Self::always_of(out);
-        made.push(causal_links::table(out, ROUNDS).into());
-        made
+        Self::files(out, true)
     }
 
-    /// The files every run at `out` writes: its tables and its record.
-    fn always_of(out: &str) -> Vec<std::path::PathBuf> {
-        let mut made: Vec<std::path::PathBuf> = OUTPUT_STEMS
-            .iter()
-            .map(|s| causal_links::table(out, s).into())
-            .collect();
-        made.push(run_record(&causal_links::record_prefix(out)).into());
-        made
+    /// A run's tables at `out`, the rounds among them if `rounds`, and its
+    /// record.
+    fn files(out: &str, rounds: bool) -> Vec<std::path::PathBuf> {
+        let tables = causal_links::tables(out, rounds).into_iter();
+        tables
+            .chain([run_record(&causal_links::record_prefix(out))])
+            .map(Into::into)
+            .collect()
     }
 
     /// Every file the run is sure to write: its tables, its record, the
     /// rounds when asked, and the QC report when QC runs and one is asked
     /// for.
     pub fn outputs(&self) -> Vec<std::path::PathBuf> {
-        let mut made = Self::always_of(&self.common.out);
-        if self.fine_map.write_rounds {
-            made.push(causal_links::table(&self.common.out, ROUNDS).into());
-        }
-        made.extend(self.common.inputs.qc_report());
+        let mut made = Self::files(&self.common.prefix(), self.fine_map.write_rounds);
+        made.extend(self.common.qc_report());
         made
     }
 }
@@ -174,11 +169,12 @@ const SMD_FLAG: f64 = 0.1;
 pub fn run_natto(args: &NattoArgs) -> anyhow::Result<()> {
     let fm = &args.fine_map;
     anyhow::ensure!(fm.break_points >= 1, "--break-points must be at least 1");
-    let out = &args.common.out;
+    let out = &args.common.prefix();
     with_prepared(
         &args.common,
         Some(&args.confounders),
         2 * fm.num_folds,
+        (&causal_links::record_prefix(out), record_flags(args)),
         |p| {
             let ctx = BlockCtx {
                 p,
@@ -232,12 +228,7 @@ pub fn run_natto(args: &NattoArgs) -> anyhow::Result<()> {
                 fits.len() - n_ok,
                 causal_links::table(out, causal_links::LINKS)
             );
-            write_run_record(
-                &causal_links::record_prefix(out),
-                p.samples,
-                None,
-                record_flags(args),
-            )
+            Ok(())
         },
     )
 }

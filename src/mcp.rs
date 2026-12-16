@@ -8,12 +8,13 @@
 use crate::embed_peak_to_gene::link_tables::{prefix_of, read_links, table, trained_run, LINKS};
 use crate::embed_peak_to_gene::{EmbedPeakToGeneArgs, RegroupArgs};
 use crate::link::LinkArgs;
-use crate::peak_to_gene::pair_scores::{self, method_of};
+use crate::peak_to_gene::method_files::Method;
+use crate::peak_to_gene::pair_scores;
 use crate::peak_to_gene::{NattoArgs, ScoredMethod};
 use crate::run_record::tidy;
 use crate::steps::{
-    self, not_over, takes_path, Step, EMBED_P2G, LINK, P2G_ABC, P2G_CORR, P2G_CORR_BG, P2G_NATTO,
-    P2G_OLS, P2G_SCARLINK, P2G_SNAPATAC, REGROUP,
+    self, not_over, takes_path, Step, EMBED_P2G, LINK, P2G_ABC, P2G_CORR, P2G_CORR_BG, P2G_JOIN,
+    P2G_NATTO, P2G_OLS, P2G_SCARLINK, P2G_SNAPATAC, REGROUP,
 };
 use anyhow::Context;
 use legume_mcp::cli::{check, describe, find, settable, to_argv};
@@ -82,14 +83,18 @@ their links and `view_locus` shows one gene's cis peaks; `view_export` writes \
 either as PDF or PNG.\n\
 \n\
 Peak-to-gene links by one method each, on the same inputs: `p2g_natto_run` \
-fine-maps each gene's cis peaks on cells (causal links: theta, se, z, pip, \
-effect), and `p2g_scarlink_run`, `p2g_snapatac_run`, \
+fine-maps each gene's cis peaks on cells (causal links: theta, se, z, z_test, \
+pvalue, pip, effect), and `p2g_scarlink_run`, `p2g_snapatac_run`, \
 `p2g_ols_run`, `p2g_corr_run`, `p2g_corr_bg_run` and `p2g_abc_run` score every \
 cis pair by SCARlink's gene model, SnapATAC's logistic regression of the \
 binarized peak on expression, least squares (on the confounders with `adjust`), correlation, \
 correlation against matched background peaks, and the ABC contact share (score, z); each step's \
 flags from its `_flags` tool. `p2g_links` reads any of their links, the best \
-first. `link_run` runs peak-to-gene natto, then embed-peak-to-gene with its \
+first. A genome-wide run splits into jobs that need nothing of each other, for a \
+cluster: every job the same call or command and out, with the flag `job` (`--job K/N`, K \
+from 1), in a Slurm array of 50 `#SBATCH --array=1-50` and `--job \
+$SLURM_ARRAY_TASK_ID/50`; then `p2g_join` makes them the one run the other tools \
+read, and says which to run again if some have not finished. `link_run` runs peak-to-gene natto, then embed-peak-to-gene with its \
 causal links as the gate prior, under one out prefix (its flags from \
 `link_flags`); read its causal links with `p2g_links` and the embedding's \
 with `embed_p2g_links`.";
@@ -252,6 +257,7 @@ const EMBED_READERS: [&str; 2] = ["embed_p2g_links {out}", "view_open {out}"];
 pub struct Server {
     runs: Vec<(&'static Runnable, clap::Command)>,
     regroup: clap::Command,
+    join: clap::Command,
     viewer: viewer::Viewer,
 }
 
@@ -263,6 +269,7 @@ impl Default for Server {
         Server {
             runs: RUNNABLE.map(|r| (r, built(r.step))).into(),
             regroup: built(&REGROUP),
+            join: built(&P2G_JOIN),
             viewer: Default::default(),
         }
     }
@@ -363,6 +370,7 @@ impl Handler for Server {
         }
         let reply = match name {
             "p2g_links" => p2g_links(parse_args(args)?)?,
+            "p2g_join" => self.join(parse_args(args)?, cx)?,
             "embed_p2g_regroup" => self.regroup(parse_args(args)?, cx)?,
             "embed_p2g_links" => links(parse_args(args)?)?,
             _ => unreachable!("the server answers unknown tools itself"),
@@ -417,6 +425,12 @@ fn run(r: &Runnable, cli: &clap::Command, a: RunArgs, cx: &Call) -> anyhow::Resu
     {
         push_paths(&mut argv, flag, std::slice::from_ref(path));
     }
+    // a job of a split run, whose tables are read once joined
+    let job = flags.iter().any(|f| f.starts_with("--job="));
+    anyhow::ensure!(
+        !job || a.out.as_deref().is_some_and(|o| !o.trim().is_empty()),
+        "give out: the jobs of a run share it"
+    );
     let out = out_prefix(cx, a.out.as_deref(), r.tool, r.outputs_of)?;
     argv.extend(["--out".into(), out.clone()]);
     argv.extend(flags);
@@ -436,11 +450,42 @@ fn run(r: &Runnable, cli: &clap::Command, a: RunArgs, cx: &Call) -> anyhow::Resu
         &made,
         &summary,
         a.background,
-        r.read_with,
+        if job {
+            &["p2g_join {out} (once every job has ended)"]
+        } else {
+            r.read_with
+        },
     )
 }
 
 impl Server {
+    /// Join the jobs of a split run, waiting: it only copies their tables.
+    fn join(&self, a: JoinCall, cx: &Call) -> anyhow::Result<Value> {
+        let out = shown_path(Path::new(a.out.trim()));
+        let mut argv = vec!["--out".to_string(), out.clone()];
+        if let Some(method) = a.method {
+            argv.extend(["--method".into(), method]);
+        }
+        let made = checked_outputs(&P2G_JOIN, &self.join, &argv, "it may be joined already")?;
+        let read: Vec<String> = made
+            .iter()
+            .map(|file| file.to_string_lossy())
+            .filter(|file| file.ends_with("_links.parquet"))
+            .map(|file| format!("p2g_links {file}"))
+            .collect();
+        let read: Vec<&str> = read.iter().map(String::as_str).collect();
+        let summary = format!("the jobs of {out} joined");
+        launch(
+            cx,
+            &out,
+            &P2G_JOIN.line(&argv),
+            &made,
+            &summary,
+            false,
+            &read,
+        )
+    }
+
     fn regroup(&self, a: RegroupCall, cx: &Call) -> anyhow::Result<Value> {
         let mut argv: Vec<String> = Vec::new();
         let run = prefix_of(&shown_path(Path::new(&a.run)));
@@ -691,39 +736,27 @@ fn links(a: LinksArgs) -> anyhow::Result<Value> {
 /// genes', or those of `genes`. The method is the one its file names,
 /// else `method`, else natto; the two must agree.
 fn p2g_links(a: P2gLinksArgs) -> anyhow::Result<Value> {
-    use crate::peak_to_gene::natto::causal_links as causal;
     let given = shown_path(Path::new(&a.out));
-    // natto as None
-    let asked = match a.method.as_deref() {
-        None => None,
-        Some("natto") => Some(None),
-        Some(name) => Some(Some(ScoredMethod::named(name).with_context(|| {
-            let names: Vec<&str> = ScoredMethod::ALL.iter().map(|m| m.name()).collect();
-            format!(
-                "no peak-to-gene method {name:?}: natto, {}",
-                names.join(", ")
-            )
-        })?)),
+    let method = |name: &str| {
+        Method::named(name).with_context(|| {
+            let names = Method::names().join(", ");
+            format!("no peak-to-gene method {name:?}: {names}")
+        })
     };
-    let (found, prefix) = match method_of(&given) {
-        Some((m, prefix)) => (Some(Some(m)), prefix),
-        None => {
-            let prefix = causal::prefix_of(&given);
-            ((prefix != given).then_some(None), prefix)
-        }
-    };
+    let asked = a.method.as_deref().map(method).transpose()?;
+    let (found, prefix) =
+        Method::of_file(&given).map_or((None, &*given), |(m, prefix)| (Some(m), prefix));
     if let (Some(found), Some(asked)) = (found, asked) {
-        let name = |m: Option<ScoredMethod>| m.map_or("natto", ScoredMethod::name);
         anyhow::ensure!(
             found == asked,
             "{given} is a peak-to-gene {} run's, not {}'s",
-            name(found),
-            name(asked)
+            found.name(),
+            asked.name()
         );
     }
-    match found.or(asked).flatten() {
-        Some(m) => scored_links(m, prefix, &a.genes, a.top),
-        None => causal_links(prefix, &a.genes, a.top),
+    match found.or(asked).unwrap_or(Method::Natto) {
+        Method::Scored(m) => scored_links(m, prefix, &a.genes, a.top),
+        Method::Natto => causal_links(prefix, &a.genes, a.top),
     }
 }
 
@@ -763,6 +796,14 @@ fn scored_links(
     Ok(reply)
 }
 
+/// `p2g_join`'s arguments.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JoinCall {
+    out: String,
+    method: Option<String>,
+}
+
 /// A natto run's causal links, the highest PIP first.
 fn causal_links(prefix: &str, genes: &[String], top: usize) -> anyhow::Result<Value> {
     use crate::peak_to_gene::natto::causal_links as causal;
@@ -770,7 +811,7 @@ fn causal_links(prefix: &str, genes: &[String], top: usize) -> anyhow::Result<Va
     let file = shown_path(&tidy(Path::new(&file)));
     let l = causal::read_links(&file)?;
     Ok(links_reply(&file, &l.gene, &l.pip, genes, top, |i| {
-        json!({
+        let mut row = json!({
             "gene": l.gene[i],
             "peak": l.peak[i],
             "distance": l.distance[i] as i64,
@@ -779,7 +820,13 @@ fn causal_links(prefix: &str, genes: &[String], top: usize) -> anyhow::Result<Va
             "z": l.z[i],
             "pip": l.pip[i],
             "effect": l.effect[i] as i64,
-        })
+        });
+        for (name, of) in [("z_test", &l.z_test), ("pvalue", &l.pvalue)] {
+            if let Some(of) = of {
+                row[name] = json!(of[i]);
+            }
+        }
+        row
     }))
 }
 

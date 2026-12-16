@@ -1,24 +1,23 @@
-//! One peak's break-point effects merged into one effect and one z-score:
-//! approximate Bayes factor (Wakefield) weights for the effect, and the joint
-//! Wald test of every break point for the z.
+//! One peak's break-point effects merged into one effect and one test:
+//! approximate Bayes factor (Wakefield) weights for the effect, each ABF at
+//! the z of the break point's own test (`Contrast::z_test`), and the
+//! smallest of those tests' p-values, corrected for how many there are. The
+//! joint Wald z of the break points is reported beside them.
 //!
-//! The Wald z (`z_wald`) is not the ABF-weighted effect over its IJ se: the
-//! weights favour the break point with the larger |z|, so that ratio is
-//! inflated under the null (mean z^2 about 1.3 with two calibrated break
-//! points, in fqtl-rs NATTO's benchmark), while the Wald test has the right
-//! null distribution and the same recall. With one break point the two agree.
+//! The Wald z (`z_wald`) is not the merged effect over its se: the weights
+//! favour the break point with the larger |z|, which inflates that ratio
+//! under the null. With one break point the two agree.
 
 use super::effect_contrasts::{ij_cov, Contrast};
+use super::permutation_tail::{bonferroni_z, normal_upper_quantile_ln};
 use nalgebra::{DMatrix, DVector};
-use statrs::distribution::{ContinuousCDF, Normal};
 use statrs::function::gamma::{gamma_ur, ln_gamma};
 
-/// `log ABF` of effect vs no effect for estimate `theta` with variance `v`,
-/// under a `N(0, w0)` prior on the effect.
+/// `log ABF` of effect vs no effect for an estimate with variance `v` and
+/// test `z`, under a `N(0, w0)` prior on the effect.
 #[must_use]
-pub fn log_abf(theta: f64, v: f64, w0: f64) -> f64 {
-    let z2 = theta * theta / v;
-    0.5 * (v / (v + w0)).ln() + 0.5 * z2 * w0 / (v + w0)
+pub fn log_abf(z: f64, v: f64, w0: f64) -> f64 {
+    0.5 * (v / (v + w0)).ln() + 0.5 * z * z * w0 / (v + w0)
 }
 
 /// Weights `w_i ∝ exp(lw_i)`, summing to one; `None` when no weight is
@@ -41,6 +40,8 @@ pub struct Merged {
     pub theta: f64,
     pub var: f64,
     pub z_wald: f64,
+    /// The peak's test of no effect, as the normal z of its p-value.
+    pub z_test: f64,
     /// The peak's log ABF: the mean of its tested break points' ABFs (a
     /// uniform prior over them), `-inf` with none.
     pub log_bf: f64,
@@ -52,8 +53,10 @@ pub struct Merged {
 /// `w_c ∝ ABF_c`, held fixed; `theta = sum w_c theta_c`; merged influence
 /// function `psi = sum w_c psi_c`, so the IJ variance carries the break
 /// points' covariance. `z_wald` is the joint Wald z of the break points with
-/// a positive, finite variance, with the sign of `theta`. With none, the peak
-/// gets `theta = 0`, infinite variance and `z_wald = 0`.
+/// a positive, finite variance, and `z_test` the largest of their tests',
+/// corrected for how many the Wald test counts ([`bonferroni_z`]), both
+/// with the sign of `theta`. With none, the peak gets `theta = 0`, infinite variance and
+/// both 0.
 #[must_use]
 pub fn merge_break_points(cuts: &[Option<&Contrast>], w0: f64) -> Merged {
     let usable: Vec<Option<(&Contrast, f64)>> = cuts
@@ -65,19 +68,25 @@ pub fn merge_break_points(cuts: &[Option<&Contrast>], w0: f64) -> Merged {
         .collect();
     let labf: Vec<f64> = usable
         .iter()
-        .map(|u| u.map_or(f64::NEG_INFINITY, |(c, v)| log_abf(c.theta, v, w0)))
+        .map(|u| u.map_or(f64::NEG_INFINITY, |(c, v)| log_abf(c.z_test, v, w0)))
         .collect();
     let Some(weights) = normalize_log_weights(&labf) else {
         return Merged {
             theta: 0.0,
             var: f64::INFINITY,
             z_wald: 0.0,
+            z_test: 0.0,
             log_bf: f64::NEG_INFINITY,
             weights: vec![0.0; cuts.len()],
         };
     };
     let tested: Vec<(&Contrast, f64)> = usable.iter().flatten().copied().collect();
     let log_bf = log_mean_exp(labf.iter().copied().filter(|l| l.is_finite()));
+    let (z_wald, distinct) = wald_z(&tested);
+    let best = tested
+        .iter()
+        .map(|(c, _)| c.z_test.abs())
+        .fold(0.0, f64::max);
     let mut psi = vec![0.0; tested[0].0.psi.len()];
     let mut theta = 0.0;
     for (u, &w) in usable.iter().zip(&weights) {
@@ -89,7 +98,8 @@ pub fn merge_break_points(cuts: &[Option<&Contrast>], w0: f64) -> Merged {
     Merged {
         theta,
         var: ij_cov(&psi, &psi),
-        z_wald: wald_z(&tested).copysign(theta),
+        z_wald: z_wald.copysign(theta),
+        z_test: bonferroni_z(best, distinct).copysign(theta),
         log_bf,
         weights,
     }
@@ -110,8 +120,8 @@ fn log_mean_exp(l: impl Iterator<Item = f64>) -> f64 {
 /// from the influence functions. Break points are taken by increasing
 /// variance, and one nearly determined by those already taken (its variance
 /// left over below `1e-8` of its own) is left out, so collinear break points
-/// count once.
-fn wald_z(cuts: &[(&Contrast, f64)]) -> f64 {
+/// count once; also how many count.
+fn wald_z(cuts: &[(&Contrast, f64)]) -> (f64, usize) {
     let mut order: Vec<usize> = (0..cuts.len()).collect();
     order.sort_by(|&a, &b| cuts[a].1.total_cmp(&cuts[b].1));
     // the covariance, rows and columns in `order`
@@ -145,13 +155,12 @@ fn wald_z(cuts: &[(&Contrast, f64)]) -> f64 {
     let theta = DVector::from_iterator(kept.len(), kept.iter().map(|&k| cuts[order[k]].0.theta));
     let t = match sub.cholesky() {
         Some(ch) => theta.dot(&ch.solve(&theta)),
-        None => return 0.0,
+        None => 0.0,
     };
-    chi2_to_z(t, kept.len())
+    (chi2_to_z(t, kept.len()), kept.len())
 }
 
-/// The largest |z| reported: an overflowing statistic is capped here, where
-/// `z^2 / 2` (bounding the softmax's log ABF) is still finite.
+/// The largest |z| reported, so that an overflowing statistic stays finite.
 pub const Z_MAX: f64 = 1e150;
 
 /// `|z|` of the two-sided normal test with the same p-value as a chi-square
@@ -187,28 +196,6 @@ fn ln_chi2_upper(t: f64, df: usize) -> f64 {
     (a - 1.0) * x.ln() - x + series.ln() - ln_gamma(a)
 }
 
-/// `z` with `ln P(Z > z) = ln_tail`, `Z ~ N(0, 1)`, for `ln_tail <= ln 0.5`;
-/// valid far beyond the range of `f64` probabilities.
-fn normal_upper_quantile_ln(ln_tail: f64) -> f64 {
-    if ln_tail > -700.0 {
-        return -Normal::standard().inverse_cdf(ln_tail.exp());
-    }
-    // Newton on ln P(Z > z) = -z^2/2 - ln z - ln(2 pi)/2 + ln(1 - 1/z^2 + 3/z^4)
-    let ln_q = |z: f64| {
-        -0.5 * z * z - z.ln() - 0.5 * (2.0 * std::f64::consts::PI).ln()
-            + (1.0 - 1.0 / (z * z) + 3.0 / z.powi(4)).ln()
-    };
-    let mut z = (-2.0 * ln_tail).sqrt();
-    for _ in 0..50 {
-        let step = (ln_q(z) - ln_tail) / (z + 1.0 / z);
-        z += step;
-        if step.abs() < 1e-12 * z {
-            break;
-        }
-    }
-    z
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,7 +204,7 @@ mod tests {
     use rand::RngExt;
 
     fn contrast(theta: f64, psi: Vec<f64>) -> Contrast {
-        Contrast { theta, psi }
+        Contrast::wald(theta, psi)
     }
 
     /// The break-point overlap contrasts, as the rounds make them, at 1, 2
@@ -256,7 +243,8 @@ mod tests {
         assert!((m.theta - 0.5).abs() < 1e-12);
         assert!((m.var - c.ij_var()).abs() < 1e-12);
         assert!((m.z_wald - z_score(c.theta, c.ij_var())).abs() < 1e-9);
-        assert!((m.log_bf - log_abf(c.theta, c.ij_var(), 0.04)).abs() < 1e-12);
+        assert!((m.log_bf - log_abf(c.z_test, c.ij_var(), 0.04)).abs() < 1e-12);
+        assert_eq!(m.z_test, c.z_test);
     }
 
     /// A peak's ABF is the mean of its break points' ABFs; with none, -inf.
@@ -266,12 +254,31 @@ mod tests {
         let b = contrast(0.1, vec![2.0, -2.0, 1.0, -1.0]);
         let m = merge_break_points(&[Some(&a), Some(&b)], 0.04);
         let mean = 0.5
-            * (log_abf(a.theta, a.ij_var(), 0.04).exp() + log_abf(b.theta, b.ij_var(), 0.04).exp());
+            * (log_abf(a.z_test, a.ij_var(), 0.04).exp()
+                + log_abf(b.z_test, b.ij_var(), 0.04).exp());
         assert!((m.log_bf - mean.ln()).abs() < 1e-9);
         assert_eq!(
             merge_break_points(&[None, None], 0.04).log_bf,
             f64::NEG_INFINITY
         );
+    }
+
+    /// The evidence is the test's, not `theta` over its standard error; the
+    /// test of several is the best one's, its p-value times their number.
+    #[test]
+    fn the_evidence_and_the_cutoff_read_each_break_points_test() {
+        let tested = |z_test: f64| Contrast {
+            z_test,
+            ..contrast(0.5, vec![1.0, -1.0, 2.0, -2.0])
+        };
+        let (a, mut b) = (tested(-2.0), tested(3.0));
+        b.psi = vec![1.0, 2.0, -1.0, -2.0];
+        let one = merge_break_points(&[Some(&a)], 0.04);
+        assert_eq!(one.log_bf, log_abf(2.0, a.ij_var(), 0.04));
+        assert_eq!(one.z_test, 2.0);
+        let two = merge_break_points(&[Some(&a), Some(&b), None], 0.04);
+        assert_eq!(two.z_test, bonferroni_z(3.0, 2));
+        assert!(two.weights[1] > two.weights[0]);
     }
 
     #[test]
@@ -280,6 +287,7 @@ mod tests {
         let m = merge_break_points(&[Some(&c), Some(&c), Some(&c)], 0.04);
         let zc = z_score(c.theta, c.ij_var());
         assert!((m.z_wald - zc).abs() < 1e-6, "{} vs {zc}", m.z_wald);
+        assert_eq!(m.z_test, c.z_test);
     }
 
     #[test]
@@ -303,23 +311,27 @@ mod tests {
     }
 
     #[test]
-    fn the_wald_z_is_calibrated_under_the_null() {
-        let z: Vec<f64> = (0..400)
+    fn the_wald_z_and_the_test_are_calibrated_under_the_null() {
+        let (z, test): (Vec<f64>, Vec<f64>) = (0..400)
             .map(|r| {
                 let cs = count_contrasts(1_000, 0.35, |_| 0.0, 1_000 + r);
                 let refs: Vec<Option<&Contrast>> = cs.iter().map(Some).collect();
-                merge_break_points(&refs, 0.04).z_wald
+                let m = merge_break_points(&refs, 0.04);
+                (m.z_wald, m.z_test)
             })
-            .collect();
+            .unzip();
         let n = z.len() as f64;
         let mean_z2 = z.iter().map(|v| v * v).sum::<f64>() / n;
-        let tail = z.iter().filter(|v| v.abs() > 1.96).count() as f64 / n;
+        let past = |z: &[f64]| z.iter().filter(|v| v.abs() > 1.96).count() as f64 / n;
+        let (tail, test) = (past(&z), past(&test));
         assert!((0.85..1.15).contains(&mean_z2), "mean z^2 {mean_z2}");
         assert!((0.025..0.08).contains(&tail), "P(|z| > 1.96) {tail}");
+        // the correction for three correlated tests is cautious
+        assert!((0.01..0.06).contains(&test), "the test's {test}");
     }
 
     #[test]
-    fn the_wald_z_keeps_power_at_any_break_point() {
+    fn the_wald_z_and_the_test_keep_power_at_any_break_point() {
         for (what, effect) in [
             (
                 "first",
@@ -338,6 +350,11 @@ mod tests {
                 m.z_wald.abs() > 0.75 * best,
                 "{what}: wald {} best {best}",
                 m.z_wald
+            );
+            assert!(
+                m.z_test > 0.75 * best,
+                "{what}: test {} best {best}",
+                m.z_test
             );
             assert!(m.theta > 0.0 && m.z_wald > 0.0, "{what}: sign");
         }

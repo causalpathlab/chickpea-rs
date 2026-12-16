@@ -190,6 +190,7 @@ Protocol on stdio:
 | `embed_p2g_regroup` | a finished run's per-group tables for other cell groups, as `chickpea regroup` |
 | `p2g_{method}_flags`, `p2g_{method}_run` | the same for each peak-to-gene method (`natto`, `scarlink`, `snapatac`, `ols`, `corr`, `corr_bg`, `abc`) |
 | `p2g_links` | a peak-to-gene run's links, the best first: natto's by `pip`, the others' by `\|z\|` (`snapatac`: positive `z`; `abc`, `scarlink`: `\|score\|`); the method from the file given, or `method` |
+| `p2g_join` | the jobs of a split run (the flag `job`: `--job K/N`) joined into one run, or which have not finished |
 | `link_flags`, `link_run` | the same for `chickpea link` (read its links with `p2g_links` and `embed_p2g_links`) |
 | `view_open` | opens a run to look at: its genes, peaks and cell groups |
 | `view_genome` | the genes ranked genome-wide, as a figure (PNG or text) and a table; `summary: effect` for natto's or ols's effect sizes, `width` and `height` for the figure's size |
@@ -326,13 +327,26 @@ peak from its neighbours (pseudobulks would average it away).
   cells and expression is mostly zero, and the null z then skews negative.
   The variance under no effect leans it positive there instead: zeros hurt
   most, as the effect averages mostly zeros and a few large values over
-  the few exposed cells (see Overlap).
-  A peak's break points are merged by ABF weights into one effect and one
-  Wald z. As a check on the propensity, the peaks in a credible set with a
-  PIP of at least 0.1 also get the same overlap-weighted effect from an
-  expected outcome per arm (`arm_theta`, `arm_se` in `causal_links`): a
-  gap between it and `theta` points at a poor propensity. A peak with no break point to test (see Overlap),
-  or none with a usable variance, has `theta`, `se` and `z` empty (NaN).
+  the few exposed cells.
+- **Test.** z is skewed there, so it is reported, not tested. Each
+  effect is tested by permutation: redraw every cell's exposure from its
+  propensity, keep its residual `y − m`, and see how often `Σ (A − e)(y
+  − m)` gets as far out on its side; twice that is the `pvalue` in
+  `causal_links`, and `z_test` the z of that p-value. Redrawing exposures from `e` keeps the confounding and
+  breaks only the peak's own link. No draw is made: a saddlepoint
+  approximation gives the tail of all the redraws. Where a peak's
+  openness varies more about `e` than `e` says, as about a poor
+  propensity, the sum is scaled down to match, so a right `m` still
+  protects the test.
+- **Merging.** A peak's break points are merged by ABF weights into one
+  effect, with one joint Wald z. The peak's p-value is the smallest of
+  its break points', times how many distinct ones were tested. As a
+  check on the propensity, the peaks in a credible set with a PIP of at
+  least 0.1 also get the same overlap-weighted effect from an expected
+  outcome per arm (`arm_theta`, `arm_se` in `causal_links`): a gap
+  between it and `theta` points at a poor propensity. A peak with no
+  break point to test (see Overlap), or none with a usable variance, has
+  `theta`, `se`, `z`, `z_test` and `pvalue` empty (NaN).
 - **Expression.** The outcome is the gene on the run's scale
   (`--expression`, shared by every method; RNA depth is left to the
   confounders, log RNA depth always one). With scaled counts, `theta` is a
@@ -351,36 +365,34 @@ peak from its neighbours (pseudobulks would average it away).
   arm under the overlap weights), `outside_overlap`, `left_overlap` (the
   share of all cells in round 1's overlap and outside this round's,
   fqtl-rs NATTO's `max_trimmed`) and `smd`, the largest weighted
-  standardized mean difference of a confounder between its arms. Thin arms
-  lean the null z positive in mostly-zero genes: in pure-null simulations
-  of an 800-cell PBMC multiome, break points with at most 150 cells in the
-  overlap had about three null z above 3 for each one below −3. Since
+  standardized mean difference of a confounder between its arms. Since
   `--min-arm-cells` counts cells before the trim, a larger value does not
   bound the cells in the overlap: watch `fewest_in_overlap` and
   `fewest_effective`.
-- **Selection.** Effects are selected one at a time: each round weighs the
-  peaks by Wakefield's approximate Bayes factor of their effect (prior sd
-  of an effect 0.2 of the gene's sd: past the cutoff, a noisy peak counts
-  for less than a precise one with the same z), each with prior weight
-  `(1 − π₀)/p`, beside
-  `π₀` for no effect on any peak (`--null-weight`, 0.98).
-  `π₀` is the null prior: a larger one is sparser,
-  with fewer calls, each surer, so fewer pairs reach `--min-pip`.
-  A sparser prior does not remove a confounded pair with overwhelming
-  evidence; the confounders do that, not the prior. The
-  PIPs then shrink by the evidence a round leaves for none, and the
-  credible set (`--coverage`) is where the effect is given that there is
-  one. A round whose credible set holds no peak past the cutoff adds no
-  effect. An effect's lead peak, the one of its largest `alpha` past the
-  cutoff, then enters every other peak's propensities and expected outcome
-  by its own exposures (a factor: open or not at the default break point),
-  and the next round looks for an effect beyond it, until no peak passes the cutoff
-  (Bonferroni at 0.05 over the gene's peaks, or `--cutoff`). Only the lead
-  is not selected again: a second causal peak in the same credible set can
-  still be found, so credible sets can overlap. Backfitting
-  then redoes each effect with the others held fixed, which corrects a lead
-  chosen before the others were known, sweep by sweep until no lead
-  changes (at most `--backfit-sweeps`, 5). Each peak gets a PIP.
+- **Selection.** Effects are selected one at a time: each round weighs
+  the peaks by Wakefield's approximate Bayes factor of their effect, at
+  the z of its permutation p-value (prior sd of an effect 0.2 of the
+  gene's sd: past the cutoff, a noisy peak counts for less than a
+  precise one with the same p-value), each with prior weight
+  `(1 − π₀)/p`, beside `π₀` for no effect on any peak (`--null-weight`, 0.98).
+  `π₀` is the null prior: a larger one is sparser, with fewer calls,
+  each surer, so fewer pairs reach `--min-pip`. A sparser prior does not
+  remove a confounded pair with overwhelming evidence; the confounders
+  do that, not the prior. The PIPs then shrink by the evidence a round
+  leaves for none, and the credible set (`--coverage`) is where the
+  effect is given that there is one. A round whose credible set holds no
+  peak past the cutoff adds no effect. An effect's lead peak, the one of
+  its largest `alpha` past the cutoff, then enters every other peak's
+  propensities and expected outcome by its own exposures (a factor: open
+  or not at the default break point), and the next round looks for an
+  effect beyond it, until no peak passes the cutoff (its permutation
+  p-value, Bonferroni at 0.05 over the gene's peaks, or `--cutoff`).
+  Only the lead is not selected again: a second causal peak in the same
+  credible set can still be found, so credible sets can overlap.
+  Backfitting then redoes each effect with the others held fixed, which
+  corrects a lead chosen before the others were known, sweep by sweep
+  until no lead changes (at most `--backfit-sweeps`, 5). Each peak gets
+  a PIP.
 - **Confounders** (`natto`, and `ols --adjust`), per cell, never the embedding: log RNA and ATAC depth;
   batch; covariate shares (mito, ribo: `ln(1 + 10⁴ · share)` of the cell's
   whole expression); and, leaving the tested gene's chromosome out,
@@ -389,10 +401,11 @@ peak from its neighbours (pseudobulks would average it away).
   chromosome, standardized log1p) and accessibility LSI (`--num-lsi` over
   TF-IDF of the `--lsi-peaks-per-chr` peaks of each chromosome open in the
   most cells). Every column is standardized in the propensity fits.
-- **Jobs.** Genes are fine-mapped in blocks of `--block-genes` consecutive
-  genes, sharing their cis peaks' first propensities; counts stay sparse,
-  so `--region chr` or `chr:start-end` (one LD block) splits a genome into
-  jobs.
+- **Blocks.** Genes are fine-mapped in blocks of `--block-genes` consecutive
+  genes, sharing their cis peaks' first propensities, and counts stay
+  sparse, so memory does not grow with the genes taken. `--region chr` or
+  `chr:start-end` (one LD block) takes only the genes there; `--job K/N`
+  splits a genome into jobs ([On a cluster](#on-a-cluster)).
 
 ```bash
 chickpea peak-to-gene natto \
@@ -406,10 +419,10 @@ all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`:
 
 | File | Contents |
 |------|----------|
-| `causal_links` | per gene and cis peak: `distance`, `theta` and `se` (the overlap-weighted effect, adjusted for the lead peak of every selected effect but one it leads itself, so another peak of a credible set has its effect beyond the lead's, with the expected outcome shared by the arms; `se` is its standard error under no effect, the scale of the test, not an interval's; NaN when untested), joint Wald `z`, `pip`, `effect` (the credible set holding it, the one of its largest `alpha` when several do, -1 for none), and `arm_theta`, `arm_se` (a diagnostic, not the reported effect: the same effect from an expected outcome per arm, `arm_se` its sandwich standard error; peaks in a credible set with PIP ≥ 0.1, NaN elsewhere) |
+| `causal_links` | per gene and cis peak: `distance`, `theta` and `se` (the overlap-weighted effect, adjusted for the lead peak of every selected effect but one it leads itself, so another peak of a credible set has its effect beyond the lead's, with the expected outcome shared by the arms; `se` is its standard error under no effect, the scale of the test, not an interval's; NaN when untested), joint Wald `z`, `z_test` (the permutation test's z, with `theta`'s sign: what the cutoff and the PIPs read), `pvalue` (the same test's, two-sided; 0 when too small to write, so rank by `z_test`), `pip`, `effect` (the credible set holding it, the one of its largest `alpha` when several do, -1 for none), and `arm_theta`, `arm_se` (a diagnostic, not the reported effect: the same effect from an expected outcome per arm, `arm_se` its sandwich standard error; peaks in a credible set with PIP ≥ 0.1, NaN elsewhere) |
 | `causal_effects` | each effect's credible set, with `alpha` (a peak can be in several; the null's share taken out: the set covers `--coverage` of `alpha` over its sum), and `lead` (1 for the effect's lead peak, the one the gene's other peaks are adjusted for, else 0) |
-| `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, `fewest_effective` (effective cells of the thinner arm under the overlap weights), `outside_overlap` (share of cells outside the overlap), `left_overlap` (share of all cells in round 1's overlap and outside this one), `fewest_in_overlap` (fewest cells in the overlap in an arm of a training fold; no effect at 0), and `smd` (largest standardized mean difference of a confounder between the arms under the overlap weights) |
-| `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds` (every round run, backfitting's included), `backfit_sweeps` (0 with fewer than two effects), `backfit_settled` (1 when the last sweep changed no lead peak or there was nothing to backfit, 0 when the sweeps ran out first or the gene was skipped), `cutoff`, and why it was `skipped` |
+| `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, `z_test`, `pvalue`, ABF `weight`, `fewest_effective` (effective cells of the thinner arm under the overlap weights), `outside_overlap` (share of cells outside the overlap), `left_overlap` (share of all cells in round 1's overlap and outside this one), `fewest_in_overlap` (fewest cells in the overlap in an arm of a training fold; no effect at 0), and `smd` (largest standardized mean difference of a confounder between the arms under the overlap weights) |
+| `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds` (every round run, backfitting's included), `backfit_sweeps` (0 with fewer than two effects), `backfit_settled` (1 when the last sweep changed no lead peak or there was nothing to backfit, 0 when the sweeps ran out first or the gene was skipped), `cutoff` (a peak passes when its \|`z_test`\| is at least this), and why it was `skipped` |
 | `causal_rounds` | with `--write-rounds`: every round's estimates |
 
 ### Scored links: scarlink, snapatac, ols, corr, corr-bg, abc
@@ -502,6 +515,53 @@ chickpea link \
 
 `chickpea view out/link` shows natto's links as a row of each locus, above
 the embedding's rows by group.
+
+### On a cluster
+
+Any method's run splits into jobs that need nothing of each other: `--job
+K/N` takes the `K`th of `N` shares of the genes, consecutive along the
+genome and about even in cis pairs. Every job gets the same command and
+the same `-o`, and writes its own files, `{out}.job{K}of{N}.*`. As a Slurm
+array:
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=p2g
+#SBATCH --array=1-50
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
+#SBATCH --time=4:00:00
+#SBATCH --output=%x.%A_%a.log
+
+export RAYON_NUM_THREADS=$SLURM_CPUS_PER_TASK RUST_LOG=info
+chickpea peak-to-gene natto \
+  --rna sim.rna.zarr.zip --atac sim.atac.zarr.zip \
+  --gene-coords sim.gene_coords.tsv \
+  -o out/p2g --job "$SLURM_ARRAY_TASK_ID/50"
+```
+
+Then `join` writes the tables and the record one whole run would have
+written, the same rows in the same order, for `--links`, `view` and the
+MCP tools to read:
+
+```bash
+jobs=$(sbatch --parsable p2g.sh)
+sbatch --dependency=afterok:$jobs --wrap "chickpea peak-to-gene join -o out/p2g"
+```
+
+- The 50 in `--job` is the array's size, written out: with
+  `$SLURM_ARRAY_TASK_COUNT` in its place, tasks submitted again on their
+  own would split the genes otherwise (`join` refuses such a mix).
+- If a job failed, `join` names the ones to run again as `--array` takes
+  them: `sbatch --array=7,12-14 p2g.sh`, then `join`.
+- After a change to the input files themselves, remove the old jobs' files
+  before submitting again: `join` compares the jobs' flags, file names and
+  version of chickpea, not what is in the files.
+- Every job reads all the cells and prepares them first, so past some
+  point more jobs only repeat that. Each job's log says how many genes it
+  took (`RUST_LOG=info`).
+- To embed over the links afterwards, as `chickpea link` does in one go,
+  give `embed-peak-to-gene` the joined prefix: `--links out/p2g`.
 
 ## Installation
 

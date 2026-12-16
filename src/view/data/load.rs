@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::embed_peak_to_gene::link_tables::is_run;
+use crate::peak_to_gene::job_array::unjoined;
 use genomic_data::coordinates::parse_interval;
 
 /// The pairs of every run opened, each once, in the order first met: by
@@ -72,11 +73,15 @@ impl Run {
                 let links = read_links(&table(&trained, LINKS))?;
                 embedding = Some((prefix, trained, links));
             } else {
-                anyhow::ensure!(
-                    !methods.is_empty(),
-                    "{path}: no run there; give the out of an embed-peak-to-gene or a \
-                     peak-to-gene run"
-                );
+                if methods.is_empty() {
+                    let no_run = || {
+                        format!(
+                            "{path}: no run there; give the out of an embed-peak-to-gene or a \
+                             peak-to-gene run"
+                        )
+                    };
+                    anyhow::bail!(unjoined(path).unwrap_or_else(no_run));
+                }
             }
             found.extend(methods);
         }

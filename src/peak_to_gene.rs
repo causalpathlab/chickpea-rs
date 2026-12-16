@@ -14,8 +14,8 @@
 //!   spline basis of the confounders (`expected_outcome`,
 //!   `confounder_splines`), and estimated by overlap-weighted contrasts
 //!   (`natto::effect_contrasts`) at each of its break points, merged into
-//!   one effect and one Wald z (`natto::break_point_merge`); peaks are then
-//!   selected one effect at a time, each selection entering the other
+//!   one effect and one permutation test (`natto::break_point_merge`,
+//!   `natto::permutation_tail`); peaks are then selected one effect at a time, each selection entering the other
 //!   peaks' propensity models (`natto`'s `selection_rounds`). Entry point:
 //!   [`fine_map_gene`], with the confounders and folds shared by every gene in [`Confounders`], and
 //!   each peak's sparse counts and round-1 propensities shared by every
@@ -31,7 +31,9 @@
 mod cell_counts;
 mod confounder_splines;
 mod expected_outcome;
+pub mod job_array;
 mod loco_confounders;
+pub mod method_files;
 pub mod natto;
 mod pair_columns;
 pub(crate) mod pair_scores;

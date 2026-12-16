@@ -97,6 +97,8 @@ enum Commands {
                       \x20 corr-bg   that against matched background peaks (as Signac)\n\
                       \x20 abc       the ABC contact share (distance alone)\n\
                       \n\
+                      On a cluster, split any of them into jobs (--job K/N) and join them after (join).\n\
+                      \n\
                       Example:\n\
                       \x20 chickpea p2g natto --rna s.rna.zarr --atac s.atac.zarr \\\n\
                       \x20     --gene-coords s.gene_coords.tsv.gz -o out/p2g",

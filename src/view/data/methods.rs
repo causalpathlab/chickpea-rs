@@ -4,8 +4,9 @@
 //! or without an embedding's per-group rows.
 
 use crate::embed_peak_to_gene::link_tables;
+use crate::peak_to_gene::method_files;
 use crate::peak_to_gene::natto::causal_links;
-use crate::peak_to_gene::pair_scores::{self, links_table, method_of, LinkCalledBy};
+use crate::peak_to_gene::pair_scores::{self, links_table, LinkCalledBy};
 use crate::peak_to_gene::{bonferroni_cutoff, ScoredMethod};
 use std::path::Path;
 
@@ -105,12 +106,10 @@ pub(super) struct Found {
 /// method's run; an out prefix (or an embedding's table there), every
 /// method that wrote there.
 pub(super) fn find(path: &str) -> anyhow::Result<Vec<Found>> {
-    if let Some((m, out)) = method_of(path) {
-        return Ok(vec![scored(m, out)?]);
-    }
-    let causal = causal_links::prefix_of(path);
-    if causal != path {
-        return Ok(vec![natto(causal)?]);
+    match method_files::Method::of_file(path) {
+        Some((method_files::Method::Natto, out)) => return Ok(vec![natto(out)?]),
+        Some((method_files::Method::Scored(m), out)) => return Ok(vec![scored(m, out)?]),
+        None => {}
     }
     let embedding = link_tables::prefix_of(path);
     let path = if embedding != path && link_tables::is_run(&embedding) {

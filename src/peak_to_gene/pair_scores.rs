@@ -44,7 +44,7 @@ use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 pub use run::{
-    links_table, method_of, outputs_of, read_links, run_scored, CorrBgArgs, OlsArgs,
+    links_table, method_of, outputs_of, read_links, record_prefix, run_scored, CorrBgArgs, OlsArgs,
     ScoredMethodArgs,
 };
 use rustc_hash::FxHashMap;
@@ -56,7 +56,7 @@ use sparse_columns::SparseColumns;
 use statrs::statistics::Statistics;
 
 /// A method that scores pairs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ScoredMethod {
     Abc,
     Corr,
@@ -271,16 +271,19 @@ impl MethodSetup {
                     );
                 }
             }
-            let rows: Vec<usize> = tested.iter().map(|(_, s)| s.row).collect();
-            for ((p, s), c) in tested.iter().zip(counts.rows(&rows)?) {
-                pool_of[*p] = Some(pool.len() as u32);
-                let sums = sums(&c);
-                pool.push(SignacPeak {
-                    features: [sums.0, s.width],
-                    counts: c,
-                    sums,
-                    chr: s.chr.clone(),
-                });
+            // in blocks: reading takes several times what is kept
+            for block in tested.chunks(1000) {
+                let rows: Vec<usize> = block.iter().map(|(_, s)| s.row).collect();
+                for ((p, s), c) in block.iter().zip(counts.rows(&rows)?) {
+                    pool_of[*p] = Some(pool.len() as u32);
+                    let sums = sums(&c);
+                    pool.push(SignacPeak {
+                        features: [sums.0, s.width],
+                        counts: c,
+                        sums,
+                        chr: s.chr.clone(),
+                    });
+                }
             }
         }
         let split = (method == ScoredMethod::Scarlink).then(|| CellSplit::new(counts.len(), seed));

@@ -5,8 +5,8 @@
 //! `W2 W3`), and the expected outcome linear or not (fqtl-rs NATTO's check:
 //! a sine, a square and the interaction `W1 W3`, out of the additive spline
 //! basis), over cell counts and seeds.
-//! Each cell reports, under no effect, mean z² and the share of |z| > 1.96,
-//! and, under an effect, the bias:
+//! Each cell reports, under no effect, mean z² and the share of |z| > 1.96
+//! of each contrast's own test, and, under an effect, the bias:
 //!
 //! - `overlap`: the rounds' contrast, overlap-weighted with one expected
 //!   outcome for both arms and the variance under no effect;
@@ -23,9 +23,9 @@
 //! cell where the propensity and the expected outcome both miss the same
 //! interaction (`W2 W3`): no estimate built on them is right there, as the
 //! product of their errors does not shrink; it is reported, not asserted.
-//! The overlap contrast must in_overlap the null calibrated in every other cell.
+//! The overlap contrast must keep the null calibrated in every other cell.
 
-use super::effect_contrasts::{augmented_overlap_contrast, overlap_contrast, z_score, Contrast};
+use super::effect_contrasts::{augmented_overlap_contrast, overlap_contrast, Contrast};
 use super::overlap_rule::fewest_in_overlap;
 use super::selection_rounds::outcome_and_variance;
 use super::FineMapParams;
@@ -71,7 +71,7 @@ fn aipw_contrast(
             }
         })
         .collect();
-    Contrast { theta, psi }
+    Contrast::wald(theta, psi)
 }
 
 #[derive(Clone, Copy)]
@@ -174,7 +174,7 @@ fn draw(cell: Cell, n: usize, effect: f64, seed: u64) -> Option<[(f64, f64); 4]>
     let (m, v) = outcome_and_variance(&c.outcome, designs, &y, &response);
     let (mu1, mu0) = c.outcome.per_arm(&response, &a, designs);
     let zero = vec![0.0; n];
-    let z = |c: Contrast| (z_score(c.theta, c.ij_var()), c.theta);
+    let z = |c: Contrast| (c.z_test, c.theta);
     Some([
         z(overlap_contrast(&y, &a, &e, (&m, &v), &in_overlap)),
         z(aipw_contrast(&y, &a, &e, (&m, &m), &in_overlap)),
@@ -232,17 +232,19 @@ fn acceptance_grid() {
 /// through three Bernoulli draws (so the propensity of `D >= 1` is not
 /// logistic-linear in `w0`), one causal peak, and expression confounded by
 /// `w0`. With inverse-propensity weights alone, a strong drive (`a` 1.2)
-/// gave a null peak a PIP above 0.5 in most seeds; now at most 5% of seeds
-/// may, the per-gene level of the stopping cutoff.
+/// put an effect on a null peak in most seeds; now one leads an effect as
+/// often as the stopping cutoff's per-gene level, 5%, says: in at most 35
+/// of 400 seeds, the 99.9% point of that rate's binomial. Leads, not PIPs:
+/// a sparser null prior would hide a contrast gone wrong.
 #[test]
 #[ignore = "the acceptance grid: minutes in release"]
 fn null_peaks_stay_out_under_strong_confounding() {
     use crate::peak_to_gene::natto::{fine_map_gene, FineMapParams, GeneInput};
     use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures, SparseCounts};
-    let (n, p, seeds) = (3000, 12, 400);
+    let (n, p, seeds, most) = (3000, 12, 400, 35);
     let params = FineMapParams::default();
     let mut failures = Vec::new();
-    println!("drive | seeds with a null PIP > 0.5 | mean max null PIP | causal PIP > 0.9");
+    println!("drive | seeds with a null lead | mean max null PIP | causal PIP > 0.9");
     for a in [0.8, 1.2, 1.6, 2.0] {
         let (mut bad, mut max_sum, mut found) = (0, 0.0, 0);
         for seed in 0..seeds {
@@ -278,7 +280,7 @@ fn null_peaks_stay_out_under_strong_confounding() {
             )
             .unwrap();
             let max_null = fm.pip[1..].iter().copied().fold(0.0, f64::max);
-            bad += usize::from(max_null > 0.5);
+            bad += usize::from(fm.leads.iter().any(|&l| l != 0));
             max_sum += max_null;
             found += usize::from(fm.pip[0] > 0.9);
         }
@@ -286,10 +288,8 @@ fn null_peaks_stay_out_under_strong_confounding() {
             "{a} | {bad}/{seeds} | {:.3} | {found}/{seeds}",
             max_sum / f64::from(seeds as u32)
         );
-        if bad as u64 > seeds / 20 {
-            failures.push(format!(
-                "drive {a}: {bad}/{seeds} seeds with a null PIP > 0.5"
-            ));
+        if bad > most {
+            failures.push(format!("drive {a}: {bad}/{seeds} seeds with a null lead"));
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");

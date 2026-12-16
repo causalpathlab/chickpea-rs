@@ -10,8 +10,11 @@
 //! both arms, `m`, on those covariates: under no effect it
 //! is each arm's, so a poor propensity does not inflate the null z. The
 //! contrast's variance is the one under no effect, from expression's
-//! cross-fitted variance about each round's own `m`. A peak's exposures are
-//! merged by ABF weights and tested jointly by a Wald z. The peaks in a
+//! cross-fitted variance about each round's own `m`. Each exposure is tested
+//! by permutation ([`super::permutation_tail`]), which is right also where
+//! few cells carry the expression and the null z is skewed. A peak's
+//! exposures are merged by ABF weights and tested by their smallest
+//! p-value, corrected for how many there are. The peaks in a
 //! credible set with a PIP of at least `arm_min_pip` also get, as a check
 //! on the propensity, the same overlap-weighted effect from an expected
 //! outcome per arm (`augmented_overlap_contrast`), in the reported round;
@@ -30,7 +33,7 @@
 //! residualized. A lead is not selected again; the other peaks of its
 //! credible set are, so a second causal peak among them is found, and
 //! credible sets can overlap. Rounds stop
-//! when no selectable peak's |z| reaches the cutoff. Backfitting then
+//! when no selectable peak's test reaches the cutoff. Backfitting then
 //! redoes each effect in turn from a round adjusted for the others only
 //! (dropped when no peak passes the cutoff), so a lead picked before the
 //! other effects were known can change, sweep by sweep until no lead does:
@@ -74,8 +77,9 @@ pub struct FineMapParams {
     pub overlap: OverlapRule,
     /// How the expected outcome is fitted.
     pub outcome: OutcomeParams,
-    /// Stopping cutoff on |z|; `None` = Bonferroni at level 0.05 over the
-    /// gene's peaks. A genome-wide cutoff is
+    /// Stopping cutoff on the |z| of a peak's test ([`RoundStats::z_test`]);
+    /// `None` = Bonferroni at level 0.05 over the gene's peaks. A genome-wide
+    /// cutoff is
     /// `Some(bonferroni_cutoff(total_tests, level))`.
     pub cutoff: Option<f64>,
     /// ABF prior sd of an effect, as a fraction of `sd(Y)`.
@@ -130,6 +134,8 @@ pub struct BreakPointStats {
     pub theta: f64,
     pub se: f64,
     pub z: f64,
+    /// Its permutation test, as the normal z of its p-value.
+    pub z_test: f64,
     /// Its ABF weight in the peak's merged effect.
     pub weight: f64,
     /// Effective cells of its thinner arm under the overlap weights,
@@ -163,12 +169,11 @@ pub struct RoundStats {
     /// as `overlap_contrast` gives it).
     pub theta: Vec<f64>,
     pub se: Vec<f64>,
-    /// `theta / se` (0 where the variance is degenerate); anti-conservative
-    /// under the null with several break points.
-    pub z: Vec<f64>,
-    /// Joint Wald z of the break points, with the sign of `theta`: the
-    /// test a round's effect must pass.
+    /// Joint Wald z of the break points, with the sign of `theta`.
     pub z_wald: Vec<f64>,
+    /// The test a round's effect must pass, by permutation, as the normal z
+    /// of its p-value ([`Merged::z_test`]).
+    pub z_test: Vec<f64>,
     /// Each peak's log ABF ([`Merged::log_bf`]): what the selection weighs.
     pub log_bf: Vec<f64>,
     /// `[peak][break point]`.
@@ -256,7 +261,7 @@ struct Effect {
     /// Where the effect is given that there is one: `alpha_given` reaches
     /// the coverage on it.
     cs: Vec<usize>,
-    /// Its peak in `cs` of the largest `alpha` whose |z| passed the cutoff:
+    /// Its peak in `cs` of the largest `alpha` whose test passed the cutoff:
     /// with several break points the ABF and the test can rank peaks
     /// differently, and adjusting for a peak the test did not find leaves
     /// the effect to be selected again.
@@ -432,12 +437,7 @@ impl<'a> Ctx<'a> {
 
     /// The shared expected outcome of expression on `designs`, and
     /// expression's variance about it there: the round's own variance under
-    /// no effect. Under strong nonlinear confounding (the acceptance grid's
-    /// `null_peaks_stay_out_under_strong_confounding`) a null peak passed
-    /// PIP 0.5 in 5 to 13 of 400 seeds with it (1.3-3.3%), against 4 to 11
-    /// with the variance on `W` alone; an earlier 6%, measured before the
-    /// ABF null weight, no longer holds. Three others were tried and must
-    /// not be again:
+    /// no effect. Three others were tried and must not be again:
     /// - on `W` alone, about round 1's `m`, in every round (before 0.8.31):
     ///   it misses where the selected effects put the overlap. A null peak
     ///   open only where a selected peak is open is tested on those cells,
@@ -501,17 +501,18 @@ impl<'a> Ctx<'a> {
             .iter()
             .zip(&merged.weights)
             .map(|(f, &weight)| {
-                let (theta, se, z) = match &f.contrast {
+                let (theta, se, z, z_test) = match &f.contrast {
                     Some(c) => {
                         let v = c.ij_var();
-                        (c.theta, v.sqrt(), z_score(c.theta, v))
+                        (c.theta, v.sqrt(), z_score(c.theta, v), c.z_test)
                     }
-                    None => (f64::NAN, f64::NAN, f64::NAN),
+                    None => (f64::NAN, f64::NAN, f64::NAN, f64::NAN),
                 };
                 BreakPointStats {
                     theta,
                     se,
                     z,
+                    z_test,
                     weight,
                     fewest_effective: f.fewest_effective,
                     outside_overlap: f.outside_overlap,
@@ -616,7 +617,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// The round's effect, the one place that decides whether a round adds
-    /// one: `None` when its credible set holds no selectable peak whose |z|
+    /// one: `None` when its credible set holds no selectable peak whose test
     /// passed the cutoff (none passed, or the ABF puts the effect where the
     /// test found none).
     fn select(&self, stats: &RoundStats) -> Option<Effect> {
@@ -625,7 +626,7 @@ impl<'a> Ctx<'a> {
         let with_effect: f64 = alpha.iter().sum();
         let alpha_given: Vec<f64> = alpha.iter().map(|a| a / with_effect).collect();
         let cs = credible_set(&alpha_given, self.params.coverage);
-        let lead = *cs.iter().find(|&&j| stats.z_wald[j].abs() >= self.cutoff)?;
+        let lead = *cs.iter().find(|&&j| stats.z_test[j].abs() >= self.cutoff)?;
         Some(Effect {
             alpha,
             alpha_given,
@@ -789,17 +790,14 @@ fn round_stats(fits: Vec<PeakFit>, mut selectable: Vec<bool>) -> RoundStats {
     }
     let theta = fits.iter().map(|f| f.merged.theta).collect();
     let se = fits.iter().map(|f| f.merged.var.sqrt()).collect();
-    let z = fits
-        .iter()
-        .map(|f| z_score(f.merged.theta, f.merged.var))
-        .collect();
     let z_wald = fits.iter().map(|f| f.merged.z_wald).collect();
+    let z_test = fits.iter().map(|f| f.merged.z_test).collect();
     let log_bf = fits.iter().map(|f| f.merged.log_bf).collect();
     RoundStats {
         theta,
         se,
-        z,
         z_wald,
+        z_test,
         log_bf,
         break_points: fits.into_iter().map(|f| f.break_points).collect(),
         selectable,

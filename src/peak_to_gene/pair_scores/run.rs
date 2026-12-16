@@ -9,13 +9,14 @@ use super::{
     GeneData, MethodSetup, PairScores, PeakFeatures, ScoredMethod, Scorer, SignacParams,
     SIGNAC_BACKGROUND_PEAKS, SIGNAC_MIN_CELLS,
 };
+use crate::peak_to_gene::job_array::ensure_joined;
 use crate::peak_to_gene::pair_columns::{f32s, Rows};
 use crate::peak_to_gene::peak_exposures::SparseCounts;
 use crate::peak_to_gene::run::{
     record_flags, with_prepared, ConfounderArgs, Expression, PeakToGeneArgs, Prepared,
 };
 use crate::prelude::*;
-use crate::run_record::{run_record, write_run_record, RUN_JSON};
+use crate::run_record::{run_record, RUN_JSON};
 use legume_numeric::matrix::parquet::{
     peek_parquet_field_names, read_table_columns, write_table, Column,
 };
@@ -89,8 +90,8 @@ pub trait ScoredMethodArgs: serde::Serialize {
     /// Every file the run is sure to write as `method`: its table, its
     /// record, and the QC report when QC runs and one is asked for.
     fn outputs(&self, method: ScoredMethod) -> Vec<std::path::PathBuf> {
-        let mut made = outputs_of(method, &self.common().out);
-        made.extend(self.common().inputs.qc_report());
+        let mut made = outputs_of(method, &self.common().prefix());
+        made.extend(self.common().qc_report());
         made
     }
 }
@@ -142,13 +143,20 @@ pub fn links_table(method: ScoredMethod, out: &str) -> String {
     format!("{out}.{}_links.parquet", method.stem())
 }
 
+/// The prefix of the record of `method`'s run at output prefix `out`, apart
+/// from the other methods', so one prefix can hold every method's run.
+#[must_use]
+pub fn record_prefix(method: ScoredMethod, out: &str) -> String {
+    format!("{out}.{}", method.stem())
+}
+
 /// Every file a run of `method` at output prefix `out` writes: its table
 /// and its record.
 #[must_use]
 pub fn outputs_of(method: ScoredMethod, out: &str) -> Vec<std::path::PathBuf> {
     vec![
         links_table(method, out).into(),
-        run_record(&format!("{out}.{}", method.stem())).into(),
+        run_record(&record_prefix(method, out)).into(),
     ]
 }
 
@@ -188,7 +196,9 @@ pub fn run_scored(method: ScoredMethod, args: &impl ScoredMethodArgs) -> anyhow:
     } else {
         common.shared.expression
     };
-    with_prepared(common, args.confounders(), 2, |p| {
+    let out = &common.prefix();
+    let record = (&*record_prefix(method, out), args.record());
+    with_prepared(common, args.confounders(), 2, record, |p| {
         let setup = MethodSetup::new(
             method,
             p.counts,
@@ -213,7 +223,6 @@ pub fn run_scored(method: ScoredMethod, args: &impl ScoredMethodArgs) -> anyhow:
                 scored.len()
             );
         }
-        let out = &common.out;
         write_links(method, out, p, &scored)?;
         let pairs: usize = scored.iter().map(|s| s.peaks.len()).sum();
         info!(
@@ -221,12 +230,7 @@ pub fn run_scored(method: ScoredMethod, args: &impl ScoredMethodArgs) -> anyhow:
             scored.len(),
             links_table(method, out)
         );
-        write_run_record(
-            &format!("{out}.{}", method.stem()),
-            p.samples,
-            None,
-            args.record(),
-        )
+        Ok(())
     })
 }
 
@@ -337,6 +341,7 @@ pub struct ScoredLinkColumns {
 /// # Errors
 /// A missing or malformed table.
 pub fn read_links(file: &str) -> anyhow::Result<ScoredLinkColumns> {
+    ensure_joined(file)?;
     let read = || -> anyhow::Result<ScoredLinkColumns> {
         let has_fit = peek_parquet_field_names(file)?
             .iter()

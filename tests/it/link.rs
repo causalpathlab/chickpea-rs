@@ -1,6 +1,7 @@
 //! `chickpea link` as a user runs it, on the shared fixture.
 
 use crate::common::{assert_ok, chickpea, small, write_fixture, write_gene_coords};
+use legume_numeric::matrix::parquet::read_table_columns;
 
 #[test]
 fn link_runs_both_steps_under_one_prefix() {
@@ -33,6 +34,43 @@ fn link_runs_both_steps_under_one_prefix() {
 
     // The embedding's links carry each pair's PIP, as peak-to-gene wrote it.
     let causal = chickpea::peak_to_gene::natto::causal_links::read_links(&out).unwrap();
+    let pvalue = causal.pvalue.expect("a pvalue column");
+    assert!(pvalue.iter().all(|p| p.is_nan() || (0.0..=1.0).contains(p)));
+    // the same test on the scale of its z, which no p-value is too small for
+    let z_test = causal.z_test.expect("a z_test column");
+    for ((p, z), theta) in pvalue.iter().zip(&z_test).zip(&causal.theta) {
+        assert_eq!(p.is_nan(), z.is_nan());
+        if z.abs() < 5.0 {
+            let of_z = statrs::function::erf::erfc(z.abs() / std::f64::consts::SQRT_2);
+            assert!((p - of_z).abs() <= 1e-4 * of_z, "p {p} of z {z}");
+        }
+        assert!(
+            z.is_nan() || z * theta >= 0.0,
+            "z_test {z} of theta {theta}"
+        );
+    }
+    // and an effect's lead passes its gene's cutoff by it
+    let (gene, n) = read_table_columns(
+        &format!("{out}.causal_effects.parquet"),
+        &["gene", "peak"],
+        &["lead"],
+    )
+    .unwrap();
+    let (of, cutoff) = read_table_columns(
+        &format!("{out}.causal_genes.parquet"),
+        &["gene"],
+        &["cutoff"],
+    )
+    .unwrap();
+    let mut leads = 0;
+    for i in (0..n[0].len()).filter(|&i| n[0][i] == 1.0) {
+        let pair = |k: &usize| causal.gene[*k] == gene[0][i] && causal.peak[*k] == gene[1][i];
+        let k = (0..z_test.len()).find(pair).unwrap();
+        let g = of[0].iter().position(|g| *g == gene[0][i]).unwrap();
+        assert!(z_test[k].abs() >= cutoff[0][g] - 1e-5, "{}", gene[0][i]);
+        leads += 1;
+    }
+    assert!(leads > 0, "no effect to check");
     let pip_of: std::collections::HashMap<(&str, &str), f64> = (0..causal.gene.len())
         .map(|i| ((&*causal.gene[i], &*causal.peak[i]), causal.pip[i]))
         .collect();
