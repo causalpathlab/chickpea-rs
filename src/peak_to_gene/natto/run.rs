@@ -9,7 +9,7 @@
 
 use super::causal_links::{self, write_tables, GeneFit, OUTPUT_STEMS, ROUNDS};
 use super::overlap_rule::OverlapRule;
-use super::selection_rounds::{fine_map_gene, FineMapParams, GeneInput};
+use super::selection_rounds::{fine_map_gene, FineMapParams, GeneInput, NULL_WEIGHT};
 use crate::peak_to_gene::expected_outcome::OutcomeParams;
 use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures};
 use crate::peak_to_gene::run::{
@@ -58,16 +58,18 @@ pub struct FineMapArgs {
 
     #[arg(
         long,
-        default_value_t = 0.9,
+        default_value_t = NULL_WEIGHT,
         help = "Null prior pi0: a round's effect is on none of the peaks, in [0, 1); larger is sparser",
         long_help = "Null prior pi0: the prior probability that a round's effect is on none of the gene's peaks, in [0, 1).\n\
                      Each round weighs the peaks by Wakefield's ABF with prior (1 - pi0) / p each, beside pi0 for none,\n\
                      so the PIPs shrink by the evidence a round leaves for no effect.\n\
-                     A larger pi0 is a sparser prior: fewer calls, each surer.\n\
+                     A larger pi0 is a sparser prior: fewer calls, each surer,\n\
+                     so fewer pairs with PIP at least --min-pip (link, embed-peak-to-gene).\n\
                      A smaller one calls more, and PIPs near 0.5 then promise more than they hold.\n\
                      A sparser prior does not remove a confounded pair with overwhelming evidence:\n\
                      that is the confounders' work (--covariate), not the prior's.\n\
-                     Credible sets are where the effect is, given that there is one."
+                     Credible sets and leads are where the effect is, given that there is one:\n\
+                     an effect just past the stopping cutoff keeps both, even with a PIP near 0."
     )]
     pub null_weight: f64,
 

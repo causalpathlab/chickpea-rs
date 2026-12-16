@@ -459,8 +459,9 @@ fn a_null_nested_in_a_selected_peaks_cells_keeps_its_variance() {
 /// A second causal peak open mostly inside a selected one's open cells:
 /// each round's variance is about its own expected outcome, so the
 /// selected effect's shift is not counted as noise there, and the second
-/// peak is found (in 15 of 100 genes with the variance on `W` alone, and
-/// 7 about round 1's expected outcome, at this effect size).
+/// peak is found (in 62 of 100 genes, against 16 with the variance on `W`
+/// alone and 7 about round 1's expected outcome, at this effect size).
+/// Found: it leads an effect, which the null weight does not change.
 #[test]
 fn a_second_causal_peak_inside_a_selected_ones_cells_is_found() {
     let (n, p, reps) = (2000, 4, 16);
@@ -483,10 +484,10 @@ fn a_second_causal_peak_inside_a_selected_ones_cells_is_found() {
             .collect();
         let fm = run(&y, &d, &w, &vec![vec![1.0]; p], &FineMapParams::default()).expect("fine-map");
         assert!(fm.pip[0] >= 0.5, "first causal peak missed: {:?}", fm.pip);
-        found += u64::from(fm.pip[2] >= 0.5);
+        found += u64::from(fm.leads.contains(&2));
     }
     assert!(
-        found >= reps / 3,
+        found >= reps / 2,
         "second causal peak found in {found} of {reps}"
     );
 }
