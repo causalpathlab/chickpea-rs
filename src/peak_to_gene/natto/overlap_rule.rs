@@ -11,7 +11,7 @@
 //! The rest is reported, not acted on: the share of cells outside the
 //! overlap, the share of all cells that were in round 1's overlap and are
 //! outside a later round's (fqtl-rs NATTO's `max_trimmed`: they leave once
-//! the selected effects, `eta`, enter the propensity), the fewest cells in
+//! the selected effects enter the propensity), the fewest cells in
 //! the overlap in an arm of a training fold, and the effective cells of the
 //! thinner arm. Round 1's overlap comes from the propensity the peak was
 //! made with, so nothing is carried from round to round.

@@ -99,7 +99,7 @@ pub struct FineMapArgs {
         long,
         default_value_t = 5,
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..),
-        help = "At most this many backfitting sweeps after the forward rounds (at least 1); they stop early when no credible set changes"
+        help = "At most this many backfitting sweeps after the forward rounds (at least 1); they stop early when no effect's lead peak changes"
     )]
     pub backfit_sweeps: usize,
 

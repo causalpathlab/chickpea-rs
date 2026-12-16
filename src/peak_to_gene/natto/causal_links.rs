@@ -1,16 +1,19 @@
 //! peak-to-gene's tables, all `{out}.causal_*.parquet` (apart from
 //! embed-peak-to-gene's, so one prefix can hold both):
 //!
-//! - `causal_links`: per gene and cis peak, the effect adjusted for every
-//!   selected effect (`theta`, `se`: the overlap-weighted contrast the
-//!   rounds select on), its joint Wald `z` (all three NaN for a peak with
+//! - `causal_links`: per gene and cis peak, the effect adjusted for the lead
+//!   peak of every selected effect but one it leads itself (`theta`, `se`:
+//!   the overlap-weighted contrast the rounds select on), its joint Wald `z` (all three NaN for a peak with
 //!   no break point tested or none with a usable variance), `pip`, the
-//!   `effect` whose credible set holds it (-1 for none), and, for a peak in
+//!   `effect` whose credible set holds it (the one of its largest `alpha`
+//!   when several do, -1 for none), and, for a peak in
 //!   a credible set with a PIP of at least 0.1, a check on the propensity:
 //!   the same overlap-weighted effect from an expected outcome per arm
 //!   (`arm_theta`, `arm_se`; NaN elsewhere), which a poor propensity pulls
 //!   away from `theta`;
-//! - `causal_effects`: each selected effect's credible set, with `alpha`;
+//! - `causal_effects`: each selected effect's credible set, with `alpha` (a
+//!   peak can be in several), and its `lead` (1 for the one peak the others
+//!   are adjusted for, else 0);
 //! - `causal_break_points`: each peak's break points, with their effects,
 //!   ABF weights, the effective cells of the thinner arm
 //!   (`fewest_effective`), the share of cells outside the overlap (`outside_overlap`), the share of
@@ -72,7 +75,8 @@ pub struct CausalLinkColumns {
     pub se: Vec<f64>,
     pub z: Vec<f64>,
     pub pip: Vec<f64>,
-    /// The credible set holding the peak, -1 for none.
+    /// The credible set holding the peak (the one of its largest `alpha` when
+    /// several do), -1 for none.
     pub effect: Vec<f64>,
 }
 
@@ -185,12 +189,7 @@ fn write_links<'a>(
             pip.push(fm.pip[j]);
             arm_theta.push(fm.arm_theta[j]);
             arm_se.push(fm.arm_se[j]);
-            effect.push(
-                fm.credible_sets
-                    .iter()
-                    .position(|cs| cs.contains(&j))
-                    .map_or(-1, |l| l as i32),
-            );
+            effect.push(fm.effect_of(j).map_or(-1, |l| l as i32));
         }
     }
     let (theta, se, z, pip) = (
@@ -222,13 +221,14 @@ fn write_effects<'a>(
     fits: impl Iterator<Item = (&'a GeneFit, &'a FineMap)>,
 ) -> anyhow::Result<()> {
     let mut rows = Rows::default();
-    let (mut effect, mut alpha) = (vec![], vec![]);
+    let (mut effect, mut alpha, mut lead) = (vec![], vec![], vec![]);
     for (f, fm) in fits {
         for (l, cs) in fm.credible_sets.iter().enumerate() {
             for &j in cs {
                 rows.push(genes, peaks, f.gene, f.peaks[j]);
                 effect.push(l as i32);
                 alpha.push(fm.alpha[l][j] as f32);
+                lead.push(i32::from(fm.leads[l] == j));
             }
         }
     }
@@ -237,6 +237,7 @@ fn write_effects<'a>(
         &rows.columns(vec![
             ("effect".into(), Column::I32(&effect)),
             ("alpha".into(), Column::F32(&alpha)),
+            ("lead".into(), Column::I32(&lead)),
         ]),
     )
 }
@@ -394,5 +395,41 @@ mod tests {
         ] {
             assert_eq!(prefix_of(given), "out/r", "{given}");
         }
+    }
+
+    /// Each effect has one lead, wherever it is in the credible set; a peak
+    /// in two sets leads only its own.
+    #[test]
+    fn the_effects_table_marks_each_effects_lead() {
+        let fm = FineMap {
+            history: vec![],
+            alpha: vec![vec![0.5, 0.4, 0.0], vec![0.0, 0.3, 0.6]],
+            credible_sets: vec![vec![0, 1], vec![2, 1]],
+            leads: vec![1, 2],
+            pip: vec![],
+            arm_theta: vec![],
+            arm_se: vec![],
+            cutoff: 3.0,
+            backfit_sweeps_run: 1,
+            backfit_settled: true,
+        };
+        let fit = GeneFit {
+            gene: 0,
+            peaks: vec![0, 1, 2],
+            distance: vec![],
+            break_points: vec![],
+            n_rounds: 0,
+            outcome: Ok(fm),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("r").to_string_lossy().into_owned();
+        let peaks = ["P0", "P1", "P2"].map(Box::from);
+        let fits = std::iter::once((&fit, fit.outcome.as_ref().unwrap()));
+        write_effects(&out, &["GENE1".into()], &peaks, fits).unwrap();
+        let columns = ["effect", "peak_idx", "lead"];
+        let (_, n) = read_table_columns(&table(&out, EFFECTS), &[], &columns).unwrap();
+        assert_eq!(n[0], [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(n[1], [0.0, 1.0, 2.0, 1.0]);
+        assert_eq!(n[2], [0.0, 1.0, 1.0, 0.0]);
     }
 }

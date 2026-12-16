@@ -302,6 +302,23 @@ impl PeakExposures {
     pub fn break_points(&self) -> &[f64] {
         &self.break_points
     }
+
+    /// Its exposures as one factor: per cell, how many of its tested break
+    /// points the count reaches.
+    #[must_use]
+    pub(super) fn levels(&self) -> Vec<u32> {
+        let tested: Vec<f64> = self
+            .break_points
+            .iter()
+            .zip(&self.usable)
+            .filter_map(|(&tau, &ok)| ok.then_some(tau))
+            .collect();
+        let mut levels = vec![0; self.counts.n];
+        for (i, d) in self.counts.nonzeros() {
+            levels[i] = tested.iter().filter(|&&tau| d >= tau).count() as u32;
+        }
+        levels
+    }
 }
 
 #[cfg(test)]
@@ -397,5 +414,33 @@ mod tests {
             .collect();
         assert!(c.imbalance(&a, &w) < 0.05);
         assert!(c.imbalance(&a, &vec![0.5; n]) > 0.5);
+    }
+
+    /// A cell's level is how many tested break points its count reaches: one
+    /// too rare to test adds none.
+    #[test]
+    fn levels_count_the_tested_break_points_a_cell_reaches() {
+        let confounders =
+            Confounders::random_folds(&DMatrix::zeros(40, 0), 2, 1, OutcomeParams::default())
+                .unwrap();
+        // ten cells at each of 0..=3, then one of them at 5
+        let mut d: Vec<f64> = (0..40).map(|i| f64::from(i % 4)).collect();
+        d[3] = 5.0;
+        let params = FineMapParams {
+            min_arm_cells: 5,
+            ..FineMapParams::default()
+        };
+        let peak = confounders
+            .peak(
+                SparseCounts::from_dense(&d).unwrap(),
+                vec![1.0, 3.0, 5.0],
+                &params,
+            )
+            .unwrap();
+        assert_eq!(peak.usable, [true, true, false]);
+        let levels = peak.levels();
+        for (i, &l) in levels.iter().enumerate() {
+            assert_eq!(l, [0, 1, 1, 2][i % 4], "cell {i}");
+        }
     }
 }

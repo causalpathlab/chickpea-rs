@@ -124,8 +124,9 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             "p2g_links",
             "A finished peak-to-gene run's links, the best first. natto's (causal), highest \
              PIP first: gene, peak, distance (bp, peak midpoint to TSS), theta and se (the \
-             peak's effect on the gene's expression, adjusted for every selected effect), z \
-             (joint Wald), pip, and effect (the credible set holding the peak, -1 for none). \
+             peak's effect on the gene's expression, adjusted for the lead peak of every \
+             selected effect but one it leads), z (joint Wald), pip, and effect (the credible \
+             set holding the peak, its largest alpha's when several do, -1 for none). \
              The other methods': gene, peak, distance, score and z (scarlink's fit \
              too), highest |z| first (snapatac: highest positive z, its test one-sided; abc and \
              scarlink: highest |score|). With genes, only theirs. \
