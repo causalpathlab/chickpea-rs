@@ -138,6 +138,22 @@ pub fn embed_p2g_cmd_on(
     (cmd, out)
 }
 
+/// `chickpea peak-to-gene {method}` on the counts `(rna, atac)` in `dir`
+/// with output prefix `out`, its window each gene's own peaks and its rule
+/// for a pair to fit the fixture's few cells.
+pub fn p2g_cmd(
+    dir: &std::path::Path,
+    (rna, atac): &(String, String),
+    method: &str,
+    out: &str,
+) -> std::process::Command {
+    let mut cmd = chickpea();
+    cmd.args(["peak-to-gene", method, "--rna", rna, "--atac", atac])
+        .args(["--gene-coords", &write_gene_coords(dir)])
+        .args(["--cis-window", "10000", "--min-arm-cells", "5", "-o", out]);
+    cmd
+}
+
 pub const N_GENES: usize = 24;
 pub const N_CELLS: usize = 120;
 /// Two peaks per gene: one at the TSS, one 3 kb upstream.

@@ -24,21 +24,13 @@ pub fn run_p2g(dir: &std::path::Path, extra: &[&str]) -> String {
 /// written to `dir`, with that window, then `extra`; the out prefix.
 fn run_method(
     dir: &std::path::Path,
-    (rna, atac): (String, String),
+    fixture: (String, String),
     method: &str,
     extra: &[&str],
 ) -> String {
-    let genes = write_gene_coords(dir);
     let out = dir.join("run").to_string_lossy().into_owned();
-    let st = chickpea()
-        .args(["peak-to-gene", method, "--rna", &rna, "--atac", &atac])
-        .args(["--gene-coords", &genes, "--cis-window", "10000", "-o", &out])
-        // the fixture's few cells: every method the same rule
-        .args(["--min-arm-cells", "5"])
-        .args(extra)
-        .output()
-        .unwrap();
-    assert_ok(&st);
+    let mut cmd = common::p2g_cmd(dir, &fixture, method, &out);
+    assert_ok(&cmd.args(extra).output().unwrap());
     out
 }
 

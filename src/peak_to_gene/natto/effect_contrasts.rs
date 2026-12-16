@@ -17,6 +17,8 @@
 //! [`overlap_weights`] are the cells' weights in either, for the
 //! diagnostics (effective cells, balance) to describe the same estimate.
 
+use super::permutation_tail::permutation_z;
+
 /// Effect estimate of one binary exposure with its influence function.
 #[derive(Debug, Clone)]
 pub struct Contrast {
@@ -26,9 +28,21 @@ pub struct Contrast {
     /// IJ or sandwich variance), or for [`overlap_contrast`] its scale under
     /// no effect.
     pub psi: Vec<f64>,
+    /// The test of no effect, as the normal z of its p-value: for
+    /// [`overlap_contrast`] the permutation test's ([`permutation_z`]),
+    /// right also where `theta` over its standard error is skewed; that
+    /// ratio for the others.
+    pub z_test: f64,
 }
 
 impl Contrast {
+    /// An estimate tested by `theta` over its standard error.
+    #[must_use]
+    pub fn wald(theta: f64, psi: Vec<f64>) -> Self {
+        let z_test = z_score(theta, ij_cov(&psi, &psi));
+        Self { theta, psi, z_test }
+    }
+
     /// The estimate's variance `n^-2 sum psi_i^2` (infinitesimal jackknife when
     /// `psi` is an influence function).
     #[must_use]
@@ -96,7 +110,12 @@ pub fn overlap_weights(a: &[bool], e: &[f64], in_overlap: &[bool]) -> Vec<f64> {
 /// `v` says in either arm: `psi_i = (A - e) sqrt(v) / J`, `J = sum_overlap
 /// (A - e)^2 / n`. A variance from each cell's own residual (the sandwich)
 /// ties the error to the estimate when the exposed cells are few and the
-/// outcome mostly zero, and the null z skews negative.
+/// outcome mostly zero, and the null z skews negative. With this one the z
+/// skews positive there, so `z_test` is the permutation test's. Its redraws
+/// vary as the propensities say, `e (1 - e)`; where the exposure varies more
+/// about them, as about a poor propensity, the sum is scaled down by the two
+/// variances' ratio, so the test keeps its level when `m` is right and `e`
+/// is not. It is never scaled up: that would only add the ratio's noise.
 ///
 /// `theta` and `psi` are NaN when no cell in the overlap varies in `A - e`.
 #[must_use]
@@ -111,14 +130,23 @@ pub fn overlap_contrast(
     assert_cells(n, &[a.len(), e.len(), m.len(), v.len(), in_overlap.len()]);
     let ra = |i: usize| f64::from(a[i]) - e[i];
     let (mut num, mut den) = (0.0, 0.0);
+    let (mut observed, mut redrawn) = (0.0, 0.0);
+    let (mut kept_e, mut kept_r) = (Vec::with_capacity(n), Vec::with_capacity(n));
     for i in (0..n).filter(|&i| in_overlap[i]) {
-        num += ra(i) * (y[i] - m[i]);
+        let r = y[i] - m[i];
+        num += ra(i) * r;
         den += ra(i) * ra(i);
+        observed += ra(i) * ra(i) * v[i];
+        redrawn += e[i] * (1.0 - e[i]) * v[i];
+        kept_e.push(e[i]);
+        kept_r.push(r);
     }
     let psi = overlap_psi(in_overlap, n as f64 / den, |i| ra(i) * v[i].sqrt());
+    let as_redrawn = num * (redrawn / observed).sqrt().min(1.0);
     Contrast {
         theta: num / den,
         psi,
+        z_test: permutation_z(as_redrawn, &kept_e, &kept_r),
     }
 }
 
@@ -171,7 +199,7 @@ pub fn augmented_overlap_contrast(
     let theta = phi.iter().sum::<f64>() / total;
     let scale = n as f64 / total;
     let psi = (0..n).map(|i| scale * (phi[i] - h[i] * theta)).collect();
-    Contrast { theta, psi }
+    Contrast::wald(theta, psi)
 }
 
 #[cfg(test)]
@@ -301,6 +329,33 @@ mod tests {
         }
         let mean_z2 = z2 / reps as f64;
         assert!((0.8..1.2).contains(&mean_z2), "mean z^2 {mean_z2}");
+    }
+
+    /// Openness and expression both rise with `w^2`, which the propensity
+    /// misses and the expected outcome has: the exposure varies more than
+    /// the propensity says, and the test must not take that for an effect.
+    #[test]
+    fn a_poor_propensity_keeps_the_tests_level_when_the_outcome_is_right() {
+        let (n, reps) = (1500, 1500);
+        let mut g = rng(50);
+        let w: Vec<f64> = (0..n).map(|_| normal(&mut g)).collect();
+        let open: Vec<f64> = w
+            .iter()
+            .map(|w| sigmoid(-1.8 + 0.6 * (w * w - 1.0)))
+            .collect();
+        let m: Vec<f64> = w.iter().map(|w| 0.3 + 0.3 * w * w).collect();
+        let e = vec![open.iter().mean(); n];
+        let v: Vec<f64> = m.iter().map(|m| m * m).collect();
+        let (mut z2, mut past) = (0.0, 0);
+        for _ in 0..reps {
+            let a: Vec<bool> = open.iter().map(|p| g.random::<f64>() < *p).collect();
+            let y: Vec<f64> = (0..n).map(|i| m[i] * (1.0 + normal(&mut g))).collect();
+            let z = overlap_contrast(&y, &a, &e, (&m, &v), &all(n)).z_test;
+            z2 += z * z / f64::from(reps);
+            past += u32::from(z.abs() > 3.0);
+        }
+        assert!((0.8..1.2).contains(&z2), "mean z^2 {z2}");
+        assert!(past <= 12, "{past} of {reps} past 3, 4 expected");
     }
 
     #[test]

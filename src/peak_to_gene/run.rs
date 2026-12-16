@@ -9,6 +9,7 @@
 //! module scores leave the chromosome out.
 
 use super::cell_counts::CellCounts;
+use super::job_array::{begin, run_join, Job, JoinArgs};
 use super::loco_confounders::{with_columns, ConfounderBase, LocoPanel};
 use super::natto::{run_natto, NattoArgs};
 use super::pair_scores::{run_scored, CorrBgArgs, OlsArgs};
@@ -18,8 +19,10 @@ use crate::cell_qc::qc_passing_cells;
 use crate::cis_candidates::{build_cis_pairs, AbcKernel, CisPairs};
 use crate::paired_counts::{load_paired_counts, FeatureRows};
 use crate::paired_inputs::{PairedInputArgs, CIS_WINDOW};
-use crate::paired_samples::{same_rows, Sample, Side};
+use crate::paired_samples::{same_rows, Side};
 use crate::prelude::*;
+use crate::run_record::{run_record, write_run_record};
+use data_beans::qc_lib::QcArgs;
 use genomic_data::coordinates::{
     chr_stripped, parse_peak_coordinates, parse_region, GeneTss, PeakCoord,
 };
@@ -43,7 +46,7 @@ pub enum PeakToGeneMethod {
                       Peaks are selected one effect at a time,\n\
                       each round weighing them by Wakefield's ABF beside a weight for no effect (--null-weight),\n\
                       each effect's lead peak entering the other peaks' propensities and expected outcomes,\n\
-                      until no peak passes the cutoff; each effect gets a credible set and each peak a PIP.\n\
+                      until no peak passes the cutoff by its permutation test; each effect gets a credible set and each peak a PIP.\n\
                       \n\
                       Each cell that passes QC is a unit: within a cell state,\n\
                       a peak's accessibility varies from cell to cell,\n\
@@ -52,7 +55,8 @@ pub enum PeakToGeneMethod {
                       Genes are taken in blocks of --block-genes consecutive genes;\n\
                       each peak's first propensities are fitted once per block and shared by the block's genes in cis of it.\n\
                       \n\
-                      {out}.causal_links.parquet has gene, peak, distance, theta, se (under no effect), z, pip,\n\
+                      {out}.causal_links.parquet has gene, peak, distance, theta, se (under no effect), z,\n\
+                      z_test and pvalue (the permutation test's: judge a pair by these, not by z), pip,\n\
                       effect (the credible set holding the peak, its largest alpha's when several do, -1 for none)\n\
                       and, for a peak in a credible set with PIP >= 0.1, a check on the propensity:\n\
                       the same overlap-weighted effect from an expected outcome per arm (arm_theta, arm_se);\n\
@@ -114,6 +118,14 @@ pub enum PeakToGeneMethod {
         Writes {out}.abc_links.parquet."
     )]
     Abc(Box<PeakToGeneArgs>),
+    /// Join the jobs of a split run (--job K/N) into the whole run's tables
+    #[command(
+        long_about = "Join the jobs of a run split by --job K/N, every method's at the prefix, into the tables\n\
+        and the record one whole run would have written.\n\
+        Refused while a job has not finished (which ones is said, as Slurm's --array takes them),\n\
+        or when the jobs were split or set differently."
+    )]
+    Join(JoinArgs),
 }
 
 /// Run the method `method` names.
@@ -127,6 +139,7 @@ pub fn run_peak_to_gene(method: &PeakToGeneMethod) -> anyhow::Result<()> {
         PeakToGeneMethod::Corr(a) => run_scored(M::Corr, &**a),
         PeakToGeneMethod::CorrBg(a) => run_scored(M::CorrBg, &**a),
         PeakToGeneMethod::Abc(a) => run_scored(M::Abc, &**a),
+        PeakToGeneMethod::Join(a) => run_join(a),
     }
 }
 
@@ -233,10 +246,24 @@ pub struct PeakToGeneArgs {
         help = "Only the genes whose TSS lie here: chr or chr:start-end",
         long_help = "Only the genes whose TSS lie in this region:\n\
                      a chromosome (chr1) or an interval (chr1:1000000-5000000), such as one LD block.\n\
-                     Their cis peaks may lie outside it. Split a genome into jobs this way;\n\
-                     each writes its own tables."
+                     Their cis peaks may lie outside it."
     )]
     pub region: Option<Box<str>>,
+
+    #[arg(
+        long,
+        value_name = "K/N",
+        help = "Only job K of the N the run is split into, for a job array; join them with peak-to-gene join",
+        long_help = "Only job K (from 1) of the N the run is split into:\n\
+                     consecutive genes, about as many cis pairs in each job.\n\
+                     Give every job the same flags and -o; each writes its own tables, {out}.job{K}of{N}.*,\n\
+                     and needs no other, so they run at once on any machines.\n\
+                     When all are done, chickpea peak-to-gene join -o {out} writes the whole run's tables.\n\
+                     In a Slurm array of 50 (#SBATCH --array=1-50): --job $SLURM_ARRAY_TASK_ID/50.\n\
+                     Write N out: $SLURM_ARRAY_TASK_COUNT is smaller when only some tasks are submitted again."
+    )]
+    #[serde(skip)]
+    pub job: Option<Job>,
 
     #[arg(
         long,
@@ -253,8 +280,37 @@ pub struct PeakToGeneArgs {
     pub out: Box<str>,
 }
 
+impl PeakToGeneArgs {
+    /// The prefix its tables are written at: `out`, or its job's at it.
+    #[must_use]
+    pub fn prefix(&self) -> Box<str> {
+        match self.job {
+            Some(job) => job.prefix(&self.out).into(),
+            None => self.out.clone(),
+        }
+    }
+
+    /// Its cell QC; of the jobs of one run, the first alone writes the
+    /// report, the same from each.
+    fn qc(&self) -> QcArgs {
+        let mut qc = self.inputs.qc.clone();
+        if !self.job.is_none_or(Job::is_first) {
+            qc.qc_report = None;
+        }
+        qc
+    }
+
+    /// The QC report it writes, if any.
+    #[must_use]
+    pub fn qc_report(&self) -> Option<std::path::PathBuf> {
+        self.inputs
+            .qc_report()
+            .filter(|_| self.job.is_none_or(Job::is_first))
+    }
+}
+
 /// The flags a run's record keeps of `args` (a method's whole arguments):
-/// not its files or out.
+/// not its files, its out or its job.
 pub(super) fn record_flags(args: &(impl serde::Serialize + ?Sized)) -> serde_json::Value {
     let mut v = serde_json::to_value(args).expect("plain fields");
     PairedInputArgs::without_reports(&mut v);
@@ -326,7 +382,6 @@ impl Region {
 
 /// What every method reads, made once per run.
 pub(super) struct Prepared<'a> {
-    pub samples: &'a [Sample],
     pub genes: &'a [Box<str>],
     pub peaks: &'a [Box<str>],
     pub positions: &'a [Option<GeneTss>],
@@ -453,11 +508,13 @@ fn testable_pairs(
 
 /// Read what every method reads, as `args` say, then run `method` on it:
 /// on at least `min_cells` cells that pass QC, with the confounders when
-/// `confounders` are given.
+/// `confounders` are given. The run's record, of its `flags` at the prefix
+/// `record`, is written last.
 pub(super) fn with_prepared<T>(
     args: &PeakToGeneArgs,
     confounders: Option<&ConfounderArgs>,
     min_cells: usize,
+    (record, flags): (&str, serde_json::Value),
     method: impl FnOnce(&Prepared) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     anyhow::ensure!(args.block_genes >= 1, "--block-genes must be at least 1");
@@ -467,11 +524,12 @@ pub(super) fn with_prepared<T>(
     );
     mkdir_parent(&args.out)?;
     let region = args.region.as_deref().map(Region::parse).transpose()?;
+    begin(args.job, &run_record(record))?;
     let samples = args.inputs.samples()?;
     let genes = same_rows(&samples, Side::Rna)?;
     let peaks = same_rows(&samples, Side::Atac)?;
     let positions = args.inputs.positions(&genes)?;
-    let passing = qc_passing_cells(&samples, &args.inputs.qc)?;
+    let passing = qc_passing_cells(&samples, &args.qc())?;
 
     let cells = load_paired_counts(&samples, &genes, &peaks, args.inputs.batch.as_deref())?;
     let rows = FeatureRows::new(&cells.feature_names)?;
@@ -536,14 +594,16 @@ pub(super) fn with_prepared<T>(
     for v in by_chr.values_mut() {
         v.sort_by_key(|&g| positions[g].as_ref().map(|p| p.tss));
     }
+    if let Some(job) = args.job {
+        take_share(&mut by_chr, job, |g| pairs.gene(g).len());
+    }
     info!(
         "Genes with cis peaks: {} on {} chromosomes, in blocks of {}",
         by_chr.values().map(Vec::len).sum::<usize>(),
         by_chr.len(),
         args.block_genes
     );
-    method(&Prepared {
-        samples: &samples,
+    let done = method(&Prepared {
         genes: &genes,
         peaks: &peaks,
         positions: &positions,
@@ -555,7 +615,21 @@ pub(super) fn with_prepared<T>(
         by_chr,
         data,
         confounders,
-    })
+    })?;
+    write_run_record(record, &samples, None, flags)?;
+    Ok(done)
+}
+
+/// Keep `job`'s share of the genes in `by_chr`, by the `cost` of each.
+fn take_share(by_chr: &mut BTreeMap<&str, Vec<usize>>, job: Job, cost: impl Fn(usize) -> usize) {
+    let costs: Vec<usize> = by_chr.values().flatten().map(|&g| cost(g)).collect();
+    let share = job.share(&costs);
+    info!("Job {job}: {} of {} genes", share.len(), costs.len());
+    let mut i = 0..;
+    by_chr.retain(|_, genes| {
+        genes.retain(|_| i.next().is_some_and(|i| share.contains(&i)));
+        !genes.is_empty()
+    });
 }
 
 /// The covariates each chromosome scores again without its own genes, for

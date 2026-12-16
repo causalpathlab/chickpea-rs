@@ -176,7 +176,7 @@ fn a_rescaled_outcome_leaves_z_and_pips_unchanged() {
         assert!((a - b).abs() < 1e-9, "pip {a} vs {b}");
     }
     let (s, t) = (other.last(), base.last());
-    for (a, b) in s.z.iter().zip(&t.z).filter(|(a, _)| a.is_finite()) {
+    for (a, b) in s.z_test.iter().zip(&t.z_test) {
         assert!((a - b).abs() < 1e-8 * b.abs().max(1.0), "z {a} vs {b}");
     }
     for (a, b) in s.theta.iter().zip(&t.theta).filter(|(a, _)| a.is_finite()) {
@@ -287,7 +287,7 @@ fn a_clear_effect_takes_nearly_all() {
 #[test]
 fn past_the_cutoff_a_precise_peak_outweighs_a_noisy_one() {
     let (z, se) = (4.0, [0.1_f64, 10.0]);
-    let lbf = se.map(|s| log_abf(z * s, s * s, 4.0));
+    let lbf = se.map(|s| log_abf(z, s * s, 4.0));
     let a = abf_alpha_with_null(&lbf, &[true, true], 0.0);
     assert!(a[0] > a[1], "{a:?}");
 }
@@ -450,7 +450,7 @@ fn a_null_nested_in_a_selected_peaks_cells_keeps_its_variance() {
             .collect();
         let fm = run(&y, &d, &w, &vec![vec![1.0]; p], &FineMapParams::default()).expect("fine-map");
         assert!(fm.pip[0] >= 0.5, "causal peak missed: {:?}", fm.pip);
-        assert!(fm.pip[1] < 0.5, "nested null called: {:?}", fm.pip);
+        assert!(!fm.leads.contains(&1), "nested null leads an effect");
         z2 += fm.last().z_wald[1].powi(2) / reps as f64;
     }
     assert!(z2 < 1.5, "nested null mean z² {z2}");
@@ -528,7 +528,7 @@ fn a_second_causal_peak_in_the_first_credible_set_is_found() {
         }
         shared += 1;
         let fm = run(&y, &d, &w, &bp, &params).unwrap();
-        found += usize::from(fm.pip[0] >= 0.5 && fm.pip[1] >= 0.5);
+        found += usize::from(fm.leads.contains(&0) && fm.leads.contains(&1));
         // the reported effects are estimates, the selected peaks' too
         assert!(fm.last().se.iter().all(|s| s.is_finite()), "seed {seed}");
     }
@@ -572,8 +572,8 @@ fn an_effect_is_led_by_a_peak_past_the_cutoff() {
     };
     let ctx = Ctx::new(&input, &confounders, &params);
     let (first, _) = ctx.round(&[], &[]);
-    let round = |z_wald: [f64; 3]| RoundStats {
-        z_wald: z_wald.to_vec(),
+    let round = |z_test: [f64; 3]| RoundStats {
+        z_test: z_test.to_vec(),
         log_bf: vec![6.0, 5.5, 5.0],
         ..first.clone()
     };
@@ -581,4 +581,48 @@ fn an_effect_is_led_by_a_peak_past_the_cutoff() {
     assert_eq!(effect.cs, [0, 1, 2]);
     assert_eq!(effect.lead, 1);
     assert!(ctx.select(&round([2.9, -2.9, 2.0])).is_none());
+}
+
+/// Rarely open peaks and mostly-zero genes with no effect: expression's few
+/// large values skew the null z, so |z| against a normal passes a far
+/// cutoff several times too often. The test of a round's effect passes it
+/// as often as the cutoff says.
+#[test]
+fn sparse_null_pairs_pass_a_far_cutoff_at_its_level() {
+    let (n, p, genes, cutoff) = (1000, 40, 500, 4.0);
+    let mut r = rng(77);
+    let w = DMatrix::from_fn(n, 1, |_, _| normal(&mut r));
+    let d = DMatrix::from_fn(n, p, |i, _| {
+        f64::from(r.random::<f64>() < sigmoid(0.3 * w[(i, 0)] - 2.5))
+    });
+    let params = FineMapParams::default();
+    let confounders = Confounders::random_folds(&w, 5, 42, OutcomeParams::default()).unwrap();
+    let peaks = peaks_of(&d, &vec![vec![1.0]; p], &confounders, &params).unwrap();
+    let refs: Vec<&PeakExposures> = peaks.iter().collect();
+    let (mut normal_past, mut past, mut past_3) = (0, 0, 0);
+    for _ in 0..genes {
+        let y: Vec<f64> = (0..n)
+            .map(|i| {
+                let expressed = r.random::<f64>() < 0.05 * (0.3 * w[(i, 0)]).exp();
+                f64::from(expressed) * normal(&mut r).exp()
+            })
+            .collect();
+        let input = GeneInput {
+            y: &y,
+            peaks: &refs,
+        };
+        let (round, _) = Ctx::new(&input, &confounders, &params).round(&[], &[]);
+        assert!(round.selectable.iter().all(|&s| s), "a peak is not tested");
+        let count = |z: &[f64], cutoff| z.iter().filter(|z| z.abs() >= cutoff).count();
+        normal_past += count(&round.z_wald, cutoff);
+        past += count(&round.z_test, cutoff);
+        past_3 += count(&round.z_test, 3.0);
+    }
+    let expected = (genes * p) as f64 * 2.0 * Normal::standard().sf(cutoff);
+    assert!(expected < 2.0, "{expected}");
+    assert!(normal_past > 10, "not skewed: {normal_past} pass");
+    assert!(past <= 5, "{past} pass, {expected:.1} expected");
+    // and not for passing nothing
+    println!("past 3: {past_3}");
+    assert!((20..75).contains(&past_3), "{past_3} pass 3, 54 expected");
 }

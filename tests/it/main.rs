@@ -5,6 +5,7 @@ mod cell_covariates;
 mod cis_candidates;
 mod cli;
 mod common;
+mod job_array;
 mod joint_embedding;
 mod link;
 mod link_tables;

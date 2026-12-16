@@ -148,6 +148,7 @@ fn lists_its_tools() {
         "p2g_corr_run",
         "p2g_corr_bg_run",
         "p2g_abc_run",
+        "p2g_join",
         "p2g_links",
         "link_flags",
         "link_run",
@@ -515,6 +516,60 @@ fn paths_given_as_flags_are_from_the_project_and_inputs_must_exist() {
     let state = s.wait(ran["job"].as_str().unwrap());
     assert_eq!(state["state"], "done", "{state}");
     assert!(report.exists());
+}
+
+#[test]
+fn a_run_split_into_jobs_is_joined_then_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rna, atac) = write_fixture(dir.path());
+    let genes = write_gene_coords(dir.path());
+    let mut s = Session::start(dir.path());
+    let flags = s.call("p2g_natto_flags", json!({})).unwrap();
+    let listed = flags["flags"].as_array().unwrap();
+    assert!(listed.iter().any(|f| f["flag"] == "--job"), "{flags}");
+
+    let job = |k: usize, out: Value| {
+        json!({
+            "rna": rna, "atac": atac, "gene_coords": genes, "out": out, "background": false,
+            "flags": {
+                "cis-window": 10000, "num-pcs": 2, "min-arm-cells": 5, "job": format!("{k}/2"),
+            },
+        })
+    };
+    // jobs with no out would each be a run of its own
+    let err = s.call("p2g_natto_run", job(1, Value::Null)).unwrap_err();
+    assert!(err.contains("give out"), "{err}");
+    // also by the name its flags tool lists it under
+    let mut dashed = job(1, Value::Null);
+    dashed["flags"]["--job"] = dashed["flags"]["job"].take();
+    dashed["flags"].as_object_mut().unwrap().remove("job");
+    let err = s.call("p2g_natto_run", dashed).unwrap_err();
+    assert!(err.contains("give out"), "{err}");
+    let done = s.call("p2g_natto_run", job(1, json!("run"))).unwrap();
+    let (note, file) = (done["note"].as_str(), done["written"][0].as_str());
+    assert!(note.unwrap().contains("p2g_join"), "{done}");
+    assert!(file.unwrap().contains(".job1of2."), "{done}");
+    // never over a finished job, whose files are named and not another out
+    let err = s.call("p2g_natto_run", job(1, json!("run"))).unwrap_err();
+    assert!(err.contains("run.job1of2."), "{err}");
+    assert!(!err.contains("another out"), "{err}");
+    // but one that died, without its record, runs again over what it left
+    std::fs::remove_file(dir.path().join("run.job1of2.causal.run.json")).unwrap();
+    s.call("p2g_natto_run", job(1, json!("run"))).unwrap();
+
+    // not while one is to come, which is said here and where links are read
+    let err = s.call("p2g_join", json!({"out": "run"})).unwrap_err();
+    assert!(err.contains("--array=2"), "{err}");
+    let err = s.call("p2g_links", json!({"out": "run"})).unwrap_err();
+    assert!(err.contains("join"), "{err}");
+    s.call("p2g_natto_run", job(2, json!("run"))).unwrap();
+    let joined = s.call("p2g_join", json!({"out": "run"})).unwrap();
+    let note = joined["note"].as_str().unwrap();
+    assert!(note.contains("p2g_links"), "{joined}");
+    let links = s.call("p2g_links", json!({"out": "run"})).unwrap();
+    assert_eq!(links["pairs"], common::N_GENES * common::PEAKS_PER_GENE);
+    let err = s.call("p2g_join", json!({"out": "run"})).unwrap_err();
+    assert!(err.contains("exists"), "{err}");
 }
 
 #[test]

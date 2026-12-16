@@ -1,7 +1,7 @@
 //! The tools `chickpea mcp` lists, with their arguments.
 
 use super::{Runnable, RUNNABLE};
-use crate::peak_to_gene::ScoredMethod;
+use crate::peak_to_gene::method_files::Method;
 use legume_mcp::ToolSpec;
 use serde_json::{json, Value};
 
@@ -66,13 +66,6 @@ fn run_tools(r: &Runnable) -> [ToolSpec; 2] {
     [flags, run]
 }
 
-/// The peak-to-gene methods by name: natto, then those that score pairs.
-fn p2g_methods() -> Vec<&'static str> {
-    std::iter::once("natto")
-        .chain(ScoredMethod::ALL.map(ScoredMethod::name))
-        .collect()
-}
-
 /// Every tool but the viewer's.
 pub(super) fn specs() -> Vec<ToolSpec> {
     let mut specs = Vec::new();
@@ -121,11 +114,30 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             }),
         ),
         ToolSpec::new(
+            "p2g_join",
+            "Join the jobs of a peak-to-gene run split by the flag job (--job K/N) into the \
+             tables and record one whole run would have written, for p2g_links and \
+             embed_p2g_run's links to read. Refused while a job has not finished (naming \
+             those to run again, as Slurm's --array takes them) or when the jobs were split \
+             or set differently. Seconds: it copies the jobs' tables, and leaves them there.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "out": path("The out the jobs were given, without their .job{K}of{N}"),
+                    "method": {"type": "string", "enum": Method::names(), "description": "Join this method's jobs alone [default: every method's at out]"},
+                },
+                "required": ["out"],
+                "additionalProperties": false,
+            }),
+        ),
+        ToolSpec::new(
             "p2g_links",
             "A finished peak-to-gene run's links, the best first. natto's (causal), highest \
              PIP first: gene, peak, distance (bp, peak midpoint to TSS), theta and se (the \
              peak's effect on the gene's expression, adjusted for the lead peak of every \
-             selected effect but one it leads), z (joint Wald), pip, and effect (the credible \
+             selected effect but one it leads), z (joint Wald), z_test and \
+             pvalue (its permutation test's, pvalue 0 when too small to write: judge a pair \
+             by them, not by z, which is skewed where few cells express the gene), pip, and effect (the credible \
              set holding the peak, its largest alpha's when several do, -1 for none). \
              The other methods': gene, peak, distance, score and z (scarlink's fit \
              too), highest |z| first (snapatac: highest positive z, its test one-sided; abc and \
@@ -135,7 +147,7 @@ pub(super) fn specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "out": path("The run's out prefix, or one of its links tables (.causal_links.parquet, .scarlink_links.parquet, ...)"),
-                    "method": {"type": "string", "enum": p2g_methods(), "description": "The method whose run out is, when out is a prefix [default: natto]"},
+                    "method": {"type": "string", "enum": Method::names(), "description": "The method whose run out is, when out is a prefix [default: natto]"},
                     "genes": {"type": "array", "items": {"type": "string"}, "description": "Only these genes' links"},
                     "top": {"type": "integer", "minimum": 1, "description": "Links to return [default: 20]"},
                 },

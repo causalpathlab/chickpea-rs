@@ -61,6 +61,7 @@ impl LinkArgs {
                 shared: self.shared.clone(),
                 // Every gene: the embedding is genome-wide.
                 region: None,
+                job: None,
                 block_genes: self.block_genes,
                 seed: self.seed,
                 out: self.out.clone(),

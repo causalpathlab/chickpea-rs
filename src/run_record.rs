@@ -137,7 +137,8 @@ pub fn samples_json(samples: &[Sample], dir: &Path) -> Value {
         .collect()
 }
 
-/// Write `out`'s run record: `samples`, `groups` and `flags`.
+/// Write `out`'s run record: `samples`, `groups` and `flags`, and the
+/// version of chickpea that ran.
 pub fn write_run_record(
     out: &str,
     samples: &[Sample],
@@ -148,6 +149,7 @@ pub fn write_run_record(
     let dir = folder(&record);
     let groups = groups.map(|g| recorded(g, dir));
     let v = json!({
+        "chickpea": env!("CARGO_PKG_VERSION"),
         "samples": samples_json(samples, dir),
         "groups": groups.as_ref().map(|g| &g.0),
         "groups_abs": groups.as_ref().map(|g| &g.1),
