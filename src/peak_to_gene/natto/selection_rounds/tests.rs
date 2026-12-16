@@ -102,7 +102,7 @@ fn recovers_causal_peaks_among_correlated_ones_under_confounding() {
         .map(|j| fm.pip[j])
         .fold(0.0, f64::max);
     assert!(max_null < 0.2, "max null PIP {max_null}");
-    // the reported round is adjusted for every effect: the causal effects
+    // the reported round: each causal effect, adjusted for the others,
     // within 4 se
     let last = fm.last();
     for (j, b) in effects {
@@ -153,9 +153,9 @@ fn backfitting_keeps_a_correct_selection() {
     let sim = simulate(3000, 20, 10, &[(2, 0.5), (15, -0.5)], false, 16);
     let fm = fine_map(&sim, &FineMapParams::default());
     assert!(fm.backfit_sweeps_run >= 1 && fm.backfit_settled);
-    let mut lead: Vec<usize> = fm.credible_sets.iter().map(|cs| cs[0]).collect();
-    lead.sort_unstable();
-    assert_eq!(lead, vec![2, 15]);
+    let mut leads = fm.leads;
+    leads.sort_unstable();
+    assert_eq!(leads, [2, 15]);
 }
 
 /// natto is linear in the outcome (the expected outcome a ridge fit, the
@@ -206,85 +206,12 @@ fn a_lone_effect_skips_backfitting() {
     assert_eq!(again.last().theta, fm.last().theta);
 }
 
-/// A round's statistics with these `(theta, weight)` per break point of
-/// each peak, and nothing else.
-fn round_with(break_points: &[&[(f64, f64)]]) -> RoundStats {
-    let stats = |&(theta, weight): &(f64, f64)| BreakPointStats {
-        theta,
-        se: f64::NAN,
-        z: f64::NAN,
-        weight,
-        fewest_effective: f64::NAN,
-        outside_overlap: f64::NAN,
-        left_overlap: f64::NAN,
-        fewest_in_overlap: f64::NAN,
-        smd: f64::NAN,
-    };
-    let p = break_points.len();
-    RoundStats {
-        theta: vec![f64::NAN; p],
-        se: vec![f64::NAN; p],
-        z: vec![f64::NAN; p],
-        z_wald: vec![f64::NAN; p],
-        log_bf: vec![f64::NAN; p],
-        break_points: break_points
-            .iter()
-            .map(|b| b.iter().map(stats).collect())
-            .collect(),
-        selectable: vec![true; p],
-    }
-}
-
-/// `eta` is each selected peak's predicted effect, in the units of its
-/// exposures' effect sizes: `theta` where the peak is open, whatever its
-/// count, and each break point's weighted share at and above it.
+/// A rarely open causal peak with several break points, and a proxy that
+/// shares its open cells 85% of the time: once the causal peak is selected,
+/// the adjustment for it must reach the proxy, so the proxy is not selected
+/// as a second effect.
 #[test]
-fn eta_is_the_predicted_effect_without_the_peaks_own_term() {
-    // two cells: D = (1, 2) and (0, 0)
-    let d = DMatrix::from_row_slice(2, 2, &[1.0, 2.0, 0.0, 0.0]);
-    let c =
-        Confounders::random_folds(&DMatrix::zeros(2, 0), 2, 1, OutcomeParams::default()).unwrap();
-    let params = FineMapParams::default();
-    let peaks = peaks_of(&d, &[vec![1.0], vec![1.0]], &c, &params).unwrap();
-    let refs: Vec<&PeakExposures> = peaks.iter().collect();
-    let one = round_with(&[&[(0.5, 1.0)], &[(2.0, 1.0)]]);
-    let pr = Prediction::new(&refs, 2, &[1.0, 1.0], &one);
-    assert_eq!(pr.total, vec![2.5, 0.0]);
-    assert_eq!(pr.without(0, refs[0]), vec![2.0, 0.0]);
-    assert_eq!(pr.vanishes, vec![false, false]);
-    // a term negligible beside another vanishes, as does an unselected one;
-    // a lone term does not, however small: eta's precision is relative to
-    // it, so the levels do not depend on the outcome's scale
-    let tiny = Prediction::new(
-        &refs,
-        2,
-        &[1.0, 1.0],
-        &round_with(&[&[(1e-9, 1.0)], &[(2.0, 1.0)]]),
-    );
-    assert_eq!(tiny.vanishes, vec![true, false]);
-    let lone = Prediction::new(
-        &refs,
-        2,
-        &[1.0, 0.0],
-        &round_with(&[&[(1e-9, 1.0)], &[(2.0, 1.0)]]),
-    );
-    assert_eq!(lone.vanishes, vec![false, true]);
-    // break points 1 and 2 weighted 1/4 and 3/4: a count of 2 passes both
-    let peaks = peaks_of(&d, &[vec![1.0], vec![1.0, 2.0]], &c, &params).unwrap();
-    let refs: Vec<&PeakExposures> = peaks.iter().collect();
-    let two = round_with(&[&[(0.0, 1.0)], &[(1.0, 0.25), (2.0, 0.75)]]);
-    let pr = Prediction::new(&refs, 2, &[0.0, 0.5], &two);
-    assert_eq!(pr.total, vec![0.5 * (0.25 + 1.5), 0.0]);
-}
-
-/// A rarely open causal peak whose counts spread over 1..=9, and a proxy
-/// that shares its open cells 85% of the time: once the causal peak is
-/// selected, the adjustment for it must reach the proxy, so the proxy is
-/// not selected as a second effect. (With `eta` the count times the
-/// effect, its many values once fell into one quantile bin, and the proxy
-/// was selected.)
-#[test]
-fn a_selected_peak_with_spread_counts_still_adjusts_its_proxy() {
+fn a_selected_peak_with_several_break_points_adjusts_its_proxy() {
     for seed in 0..3 {
         let n = 2000;
         let mut r = rng(100 + seed);
@@ -307,11 +234,13 @@ fn a_selected_peak_with_spread_counts_still_adjusts_its_proxy() {
             }
             y[i] = 0.6 * f64::from(u8::from(open)) + 0.3 * w[(i, 0)] + normal(&mut r);
         }
-        let bp = vec![vec![1.0]; 5];
+        let mut bp = vec![vec![1.0]; 5];
+        bp[0] = vec![1.0, 4.0, 7.0];
         let fm = run(&y, &d, &w, &bp, &FineMapParams::default()).unwrap();
-        // one effect holds the causal peak or its proxy, the first
+        // one effect is led by the causal peak or its proxy, the first (a
+        // chance effect's wide credible set can list them too)
         let theirs: Vec<usize> = (0..fm.credible_sets.len())
-            .filter(|&l| fm.credible_sets[l].iter().any(|&j| j < 2))
+            .filter(|&l| fm.leads[l] < 2)
             .collect();
         assert_eq!(theirs, [0], "seed {seed}: {:?}", fm.credible_sets);
         assert!(
@@ -463,11 +392,11 @@ fn a_break_point_with_too_few_cells_on_a_side_is_not_tested() {
 
 /// fqtl-rs NATTO's `max_trimmed`, reported only: peak 1 is open wherever
 /// the causal peak 0 is, and elsewhere with `W0`. Once peak 0 is selected,
-/// peak 1's propensity on `eta` is near 1 where peak 0 is open, so those
+/// peak 1's propensity on it is near 1 where peak 0 is open, so those
 /// cells, in round 1's overlap, leave it; the share is reported, and the
 /// proxy is still estimated. Round 1 is its own overlap.
 #[test]
-fn a_proxy_whose_cells_leave_the_overlap_with_eta_is_reported() {
+fn a_proxy_whose_cells_leave_the_overlap_is_reported() {
     let n = 4000;
     let mut r = rng(21);
     let w = DMatrix::from_fn(n, 2, |_, _| normal(&mut r));
@@ -494,10 +423,10 @@ fn a_proxy_whose_cells_leave_the_overlap_with_eta_is_reported() {
 }
 
 /// A null peak open only where a selected causal peak is open, with
-/// Poisson expression whose variance follows the causal peak: once `eta`
-/// holds the causal peak, the null's overlap is the causal peak's open
-/// cells, where expression varies tenfold more than on average. Each
-/// round's own variance follows `eta`, so the null stays out (with the
+/// Poisson expression whose variance follows the causal peak: adjusted for
+/// the causal peak, the null's overlap is the causal peak's open cells,
+/// where expression varies tenfold more than on average. Each round's own
+/// variance is on its own covariates, so the null stays out (with the
 /// variance on `W` alone, before 0.8.31, its mean z² was 3.7 and its PIP
 /// passed 0.5 in a fifth of genes).
 #[test]
@@ -560,4 +489,95 @@ fn a_second_causal_peak_inside_a_selected_ones_cells_is_found() {
         found >= reps / 3,
         "second causal peak found in {found} of {reps}"
     );
+}
+
+/// Two close causal peaks of equal effect often share the first effect's
+/// credible set: the second must still be found, as an effect of its own.
+#[test]
+fn a_second_causal_peak_in_the_first_credible_set_is_found() {
+    let (n, p) = (2000, 6);
+    let (mut shared, mut found) = (0, 0);
+    for seed in 0..40 {
+        let mut r = rng(9000 + seed);
+        let w = DMatrix::from_fn(n, 2, |_, _| normal(&mut r));
+        let mut d = DMatrix::zeros(n, p);
+        for i in 0..n {
+            let rate = sigmoid(0.5 * w[(i, 0)] - 1.1);
+            for j in 0..p {
+                let copies = j == 1 && r.random::<f64>() < 0.6;
+                d[(i, j)] = if copies {
+                    d[(i, 0)]
+                } else {
+                    f64::from(r.random::<f64>() < rate)
+                };
+            }
+        }
+        let y: Vec<f64> = (0..n)
+            .map(|i| 0.35 * (d[(i, 0)] + d[(i, 1)]) + 0.5 * w[(i, 0)] + normal(&mut r))
+            .collect();
+        let params = FineMapParams::default();
+        let one = FineMapParams {
+            max_effects: 1,
+            ..params.clone()
+        };
+        let bp = vec![vec![1.0]; p];
+        let first = run(&y, &d, &w, &bp, &one).unwrap();
+        if !(first.credible_sets[0].contains(&0) && first.credible_sets[0].contains(&1)) {
+            continue;
+        }
+        shared += 1;
+        let fm = run(&y, &d, &w, &bp, &params).unwrap();
+        found += usize::from(fm.pip[0] >= 0.5 && fm.pip[1] >= 0.5);
+        // the reported effects are estimates, the selected peaks' too
+        assert!(fm.last().se.iter().all(|s| s.is_finite()), "seed {seed}");
+    }
+    assert!(shared >= 5, "only {shared} genes test it");
+    assert!(
+        2 * found > shared,
+        "both causal peaks found in {found} of {shared}"
+    );
+}
+
+/// Credible sets can overlap: a peak's effect is the one it has the largest
+/// `alpha` in, of those whose credible set holds it.
+#[test]
+fn a_peak_in_two_credible_sets_belongs_to_the_one_of_its_largest_alpha() {
+    let sim = simulate(500, 4, 2, &[], false, 1);
+    let fm = FineMap {
+        alpha: vec![vec![0.7, 0.28, 0.0, 0.02], vec![0.0, 0.6, 0.3, 0.1]],
+        credible_sets: vec![vec![0, 1], vec![1, 2]],
+        ..fine_map(&sim, &FineMapParams::default())
+    };
+    let effects: Vec<Option<usize>> = (0..4).map(|j| fm.effect_of(j)).collect();
+    assert_eq!(effects, [Some(0), Some(1), Some(1), None]);
+}
+
+/// The other peaks are adjusted for a peak the test found: a peak of larger
+/// `alpha` that missed the cutoff does not lead, though it stays in the
+/// credible set. A set where none passed adds no effect.
+#[test]
+fn an_effect_is_led_by_a_peak_past_the_cutoff() {
+    let sim = simulate(500, 3, 3, &[], false, 1);
+    let params = FineMapParams {
+        cutoff: Some(3.0),
+        ..FineMapParams::default()
+    };
+    let confounders = Confounders::random_folds(&sim.w, 5, 42, OutcomeParams::default()).unwrap();
+    let peaks = peaks_of(&sim.d, &vec![vec![1.0]; 3], &confounders, &params).unwrap();
+    let refs: Vec<&PeakExposures> = peaks.iter().collect();
+    let input = GeneInput {
+        y: &sim.y,
+        peaks: &refs,
+    };
+    let ctx = Ctx::new(&input, &confounders, &params);
+    let (first, _) = ctx.round(&[], &[]);
+    let round = |z_wald: [f64; 3]| RoundStats {
+        z_wald: z_wald.to_vec(),
+        log_bf: vec![6.0, 5.5, 5.0],
+        ..first.clone()
+    };
+    let effect = ctx.select(&round([2.9, -3.1, 3.2])).expect("two passed");
+    assert_eq!(effect.cs, [0, 1, 2]);
+    assert_eq!(effect.lead, 1);
+    assert!(ctx.select(&round([2.9, -2.9, 2.0])).is_none());
 }

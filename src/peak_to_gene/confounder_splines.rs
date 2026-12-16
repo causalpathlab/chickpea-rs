@@ -5,8 +5,8 @@
 //! terms of a natural cubic spline, with `K` knots at fixed quantiles of `x`
 //! (cubic between the knots, linear beyond them; Hastie, Tibshirani and
 //! Friedman, *Elements of Statistical Learning*, eq. 5.4–5.5). The knots
-//! come from `W` alone, over every cell, never from an exposure, an outcome
-//! or `eta`, so cross-fitting holds conditionally on the `W`s.
+//! come from `W` alone, over every cell, never from an exposure or an
+//! outcome, so cross-fitting holds conditionally on the `W`s.
 //!
 //! A column with few distinct values (a batch indicator, say) stays as it
 //! is, as does every column when `K < 3`.

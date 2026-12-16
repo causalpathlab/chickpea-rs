@@ -42,7 +42,7 @@ pub enum PeakToGeneMethod {
                       module scores, PCs and LSI over the other chromosomes' genes and peaks only (never the embedding).\n\
                       Peaks are selected one effect at a time,\n\
                       each round weighing them by Wakefield's ABF beside a weight for no effect (--null-weight),\n\
-                      each selection entering the other peaks' propensities,\n\
+                      each effect's lead peak entering the other peaks' propensities and expected outcomes,\n\
                       until no peak passes the cutoff; each effect gets a credible set and each peak a PIP.\n\
                       \n\
                       Each cell that passes QC is a unit: within a cell state,\n\
@@ -53,7 +53,7 @@ pub enum PeakToGeneMethod {
                       each peak's first propensities are fitted once per block and shared by the block's genes in cis of it.\n\
                       \n\
                       {out}.causal_links.parquet has gene, peak, distance, theta, se (under no effect), z, pip,\n\
-                      effect (the credible set holding the peak, -1 for none)\n\
+                      effect (the credible set holding the peak, its largest alpha's when several do, -1 for none)\n\
                       and, for a peak in a credible set with PIP >= 0.1, a check on the propensity:\n\
                       the same overlap-weighted effect from an expected outcome per arm (arm_theta, arm_se);\n\
                       causal_effects, causal_break_points and causal_genes hold the credible sets, break points and genes,\n\

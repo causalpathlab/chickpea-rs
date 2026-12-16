@@ -313,8 +313,8 @@ peak from its neighbours (pseudobulks would average it away).
   `theta = Σ (A − e)(y − m) / Σ (A − e)²`, with cross-fitted ridge-logistic
   propensities `e` and one expected outcome `m = E[Y | confounders]` for
   both arms (a ridge regression on a natural spline basis of the
-  confounders, `--outcome-knots` knots each, penalty `--outcome-ridge`; a
-  round's other effects enter as factors). It weights each cell by
+  confounders, `--outcome-knots` knots each, penalty `--outcome-ridge`; the
+  lead peaks of a round's other effects enter as factors). It weights each cell by
   `e (1 − e)`, so it never divides by a propensity, and estimates the
   effect averaged with those weights. Under no effect `m` is each arm's
   expected outcome, so a poor propensity does not inflate the null z. Its
@@ -337,9 +337,7 @@ peak from its neighbours (pseudobulks would average it away).
   (`--expression`, shared by every method; RNA depth is left to the
   confounders, log RNA depth always one). With scaled counts, `theta` is a
   difference in the gene's standard deviations; z and the PIPs are those
-  of raw counts, since natto is linear in the outcome (its selected
-  effects' `eta` is coded at a precision relative to each effect, so its
-  levels do not depend on the scale either).
+  of raw counts, since natto is linear in the outcome.
 - **Overlap** (`--trim`). natto tests a break point when at least
   `--min-arm-cells` cells are at or above it and as many below it (the
   run's one rule; at the default break point, open or closed), and each
@@ -373,15 +371,16 @@ peak from its neighbours (pseudobulks would average it away).
   PIPs then shrink by the evidence a round leaves for none, and the
   credible set (`--coverage`) is where the effect is given that there is
   one. A round whose credible set holds no peak past the cutoff adds no
-  effect. The selected effects enter every other peak's
-  propensities and expected outcome, until no peak passes the cutoff
-  (Bonferroni at 0.05 over the gene's peaks, or `--cutoff`). Backfitting
-  then redoes each effect with the others held fixed, sweep by sweep
-  until no credible set changes (at most `--backfit-sweeps`, 5). Each peak
-  gets a PIP. An effect enters as its predicted effect on expression
-  (each peak's effect sizes where it is open, weighted by its `alpha`),
-  a factor of up to 8 levels, the cells where none of its peaks is open
-  one of them.
+  effect. An effect's lead peak, the one of its largest `alpha` past the
+  cutoff, then enters every other peak's propensities and expected outcome
+  by its own exposures (a factor: open or not at the default break point),
+  and the next round looks for an effect beyond it, until no peak passes the cutoff
+  (Bonferroni at 0.05 over the gene's peaks, or `--cutoff`). Only the lead
+  is not selected again: a second causal peak in the same credible set can
+  still be found, so credible sets can overlap. Backfitting
+  then redoes each effect with the others held fixed, which corrects a lead
+  chosen before the others were known, sweep by sweep until no lead
+  changes (at most `--backfit-sweeps`, 5). Each peak gets a PIP.
 - **Confounders** (`natto`, and `ols --adjust`), per cell, never the embedding: log RNA and ATAC depth;
   batch; covariate shares (mito, ribo: `ln(1 + 10⁴ · share)` of the cell's
   whole expression); and, leaving the tested gene's chromosome out,
@@ -407,10 +406,10 @@ all `{out}.causal_*.parquet`, and the run's record `{out}.causal.run.json`:
 
 | File | Contents |
 |------|----------|
-| `causal_links` | per gene and cis peak: `distance`, `theta` and `se` (the overlap-weighted effect, adjusted for every selected effect, with the expected outcome shared by the arms; `se` is its standard error under no effect, the scale of the test, not an interval's; NaN when untested), joint Wald `z`, `pip`, `effect` (the credible set holding it, -1 for none), and `arm_theta`, `arm_se` (a diagnostic, not the reported effect: the same effect from an expected outcome per arm, `arm_se` its sandwich standard error; peaks in a credible set with PIP ≥ 0.1, NaN elsewhere) |
-| `causal_effects` | each effect's credible set, with `alpha` (the null's share taken out: the set covers `--coverage` of `alpha` over its sum) |
+| `causal_links` | per gene and cis peak: `distance`, `theta` and `se` (the overlap-weighted effect, adjusted for the lead peak of every selected effect but one it leads itself, so another peak of a credible set has its effect beyond the lead's, with the expected outcome shared by the arms; `se` is its standard error under no effect, the scale of the test, not an interval's; NaN when untested), joint Wald `z`, `pip`, `effect` (the credible set holding it, the one of its largest `alpha` when several do, -1 for none), and `arm_theta`, `arm_se` (a diagnostic, not the reported effect: the same effect from an expected outcome per arm, `arm_se` its sandwich standard error; peaks in a credible set with PIP ≥ 0.1, NaN elsewhere) |
+| `causal_effects` | each effect's credible set, with `alpha` (a peak can be in several; the null's share taken out: the set covers `--coverage` of `alpha` over its sum), and `lead` (1 for the effect's lead peak, the one the gene's other peaks are adjusted for, else 0) |
 | `causal_break_points` | each peak's break points `tau`, with `theta`, `se`, `z`, ABF `weight`, `fewest_effective` (effective cells of the thinner arm under the overlap weights), `outside_overlap` (share of cells outside the overlap), `left_overlap` (share of all cells in round 1's overlap and outside this one), `fewest_in_overlap` (fewest cells in the overlap in an arm of a training fold; no effect at 0), and `smd` (largest standardized mean difference of a confounder between the arms under the overlap weights) |
-| `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds` (every round run, backfitting's included), `backfit_sweeps` (0 with fewer than two effects), `backfit_settled` (1 when the last sweep changed no credible set or there was nothing to backfit, 0 when the sweeps ran out first or the gene was skipped), `cutoff`, and why it was `skipped` |
+| `causal_genes` | per gene: `chr`, `n_peaks`, `n_effects`, `n_rounds` (every round run, backfitting's included), `backfit_sweeps` (0 with fewer than two effects), `backfit_settled` (1 when the last sweep changed no lead peak or there was nothing to backfit, 0 when the sweeps ran out first or the gene was skipped), `cutoff`, and why it was `skipped` |
 | `causal_rounds` | with `--write-rounds`: every round's estimates |
 
 ### Scored links: scarlink, snapatac, ols, corr, corr-bg, abc

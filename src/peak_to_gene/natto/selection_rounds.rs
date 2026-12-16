@@ -6,7 +6,8 @@
 //! cross-fitted logistic propensity on the confounders `W` and the expected
 //! outcome on the same covariates, over the cells in its overlap (the
 //! overlap rule, [`super::overlap_rule`]: the cells in the overlap, and
-//! when a break point is set aside). The rounds use one expected outcome for both arms, `m = E[Y | W, eta]`: under no effect it
+//! when a break point is set aside). The rounds use one expected outcome for
+//! both arms, `m`, on those covariates: under no effect it
 //! is each arm's, so a poor propensity does not inflate the null z. The
 //! contrast's variance is the one under no effect, from expression's
 //! cross-fitted variance about each round's own `m`. A peak's exposures are
@@ -21,22 +22,26 @@
 //! so `alpha` and the PIPs shrink by the evidence a round leaves for none;
 //! its credible set is where the effect is given that there is one, and a
 //! round whose set holds no peak past the cutoff adds no effect. The
-//! selection enters the other peaks' propensity models and expected
-//! outcome, as the
-//! confounder `eta_j = sum_{k != j} alpha_k sum_c w_kc theta_kc A_kc`, the
-//! effect's predicted effect on expression (a factor of at most
-//! `max_eta_levels` levels). Expression is never residualized. Peaks
-//! in a credible set are not selected again; rounds stop
+//! effect's lead peak, the one of the largest `alpha` in its set past the
+//! cutoff, enters the other peaks' propensity models and expected outcome by
+//! its own exposures (a factor, one level per tested break point its count
+//! reaches), as a confounder; the lead itself is adjusted for the other effects only, as
+//! its own exposures would leave it no overlap. Expression is never
+//! residualized. A lead is not selected again; the other peaks of its
+//! credible set are, so a second causal peak among them is found, and
+//! credible sets can overlap. Rounds stop
 //! when no selectable peak's |z| reaches the cutoff. Backfitting then
 //! redoes each effect in turn from a round adjusted for the others only
-//! (dropped when no peak passes the cutoff), sweep by sweep until no
-//! credible set changes, and a last round's estimates, adjusted for every
-//! effect, are the ones reported.
+//! (dropped when no peak passes the cutoff), so a lead picked before the
+//! other effects were known can change, sweep by sweep until no lead does:
+//! a round depends on the other effects by their leads alone, so another
+//! sweep would repeat the last. A last round's estimates, adjusted for
+//! every effect (a lead for every one but its own), are the ones reported.
 //!
 //! Round 1 refits nothing: each peak's propensities on `[1, W]` are fitted
 //! once per [`PeakExposures`] ([`Confounders::peak`]) and shared by every
 //! gene given it (a run's block of genes in cis of the peak). Only a
-//! gene with a selection refits, with `eta`. Accessibility stays sparse.
+//! gene with a selection refits, with the leads. Accessibility stays sparse.
 //!
 //! This is fqtl-rs NATTO's algorithm (there for 0/1/2 dosages and two cuts),
 //! for any break points.
@@ -47,7 +52,7 @@ use super::overlap_rule::{Overlap, OverlapRule};
 use crate::peak_to_gene::expected_outcome::{ExpectedOutcome, OutcomeParams, Response};
 use crate::peak_to_gene::peak_exposures::{Confounders, PeakExposures, Starts};
 use crate::peak_to_gene::propensity_logistic::{
-    crossfit_predict, crossfit_propensity, eta_unit, on_grid, FoldDesigns, LogitParams,
+    crossfit_predict, crossfit_propensity, FoldDesigns, LogitParams,
 };
 use anyhow::{ensure, Result};
 use nalgebra::DVector;
@@ -79,9 +84,6 @@ pub struct FineMapParams {
     /// above it and as many below it (the run's `--min-arm-cells`, every
     /// method's one rule), and each arm keeps a cell in every training fold.
     pub min_arm_cells: usize,
-    /// `eta` enters as a factor of at most this many levels (with more
-    /// values, groups of about equal cells; see `FactorCoding::learn`).
-    pub max_eta_levels: usize,
     /// A peak in a credible set gets its effect with an expected outcome per
     /// arm when its PIP is at least this: a fit per arm costs more than the
     /// rounds' shared one, and a wide credible set holds many peaks of
@@ -89,8 +91,7 @@ pub struct FineMapParams {
     pub arm_min_pip: f64,
     pub logit: LogitParams,
     /// At most this many backfitting sweeps after the forward rounds (at
-    /// least 1; they stop early when no credible set changes), as fqtl-rs
-    /// NATTO's.
+    /// least 1; they stop early when no effect's lead peak changes).
     pub backfit_sweeps: usize,
 }
 
@@ -105,7 +106,6 @@ impl Default for FineMapParams {
             prior_sd_ratio: 0.2,
             null_weight: 0.9,
             min_arm_cells: crate::peak_to_gene::MIN_ARM_CELLS,
-            max_eta_levels: 8,
             arm_min_pip: 0.1,
             logit: LogitParams::default(),
             backfit_sweeps: 5,
@@ -171,8 +171,7 @@ pub struct RoundStats {
     /// `[peak][break point]`.
     pub break_points: Vec<Vec<BreakPointStats>>,
     /// Tested (a break point with a usable variance, so a finite `log_bf`)
-    /// and not in an earlier
-    /// effect's credible set at the start of the round.
+    /// and not the lead of an effect the round adjusts for.
     pub selectable: Vec<bool>,
 }
 
@@ -186,7 +185,11 @@ pub struct FineMap {
     /// `coverage` of the row over that sum.
     pub alpha: Vec<Vec<f64>>,
     /// Credible set of each effect (peak indices, by decreasing alpha).
+    /// A peak can be in several.
     pub credible_sets: Vec<Vec<usize>>,
+    /// Each effect's lead peak, which the other peaks are adjusted for: in
+    /// its credible set, the one of the largest alpha past the cutoff.
+    pub leads: Vec<usize>,
     pub pip: Vec<f64>,
     /// Per peak in a credible set with a PIP of at least `arm_min_pip`, its
     /// overlap-weighted effect in the reported round from an expected
@@ -199,16 +202,27 @@ pub struct FineMap {
     /// Backfitting sweeps run (0 with fewer than two effects: nothing to
     /// redo).
     pub backfit_sweeps_run: usize,
-    /// The last sweep changed no credible set (true with fewer than two
-    /// effects); false when the sweeps ran out first.
+    /// The last sweep changed no effect's lead peak and dropped none, so
+    /// another would repeat it (true with fewer than two effects); false
+    /// when the sweeps ran out first.
     pub backfit_settled: bool,
 }
 
 impl FineMap {
-    /// The reported round: every peak adjusted for every selected effect.
+    /// The reported round: every peak adjusted for every selected effect but
+    /// one it leads.
     #[must_use]
     pub fn last(&self) -> &RoundStats {
         self.history.last().expect("at least one round")
+    }
+
+    /// The effect whose credible set holds peak `j`, the one of its largest
+    /// `alpha` when several do.
+    #[must_use]
+    pub fn effect_of(&self, j: usize) -> Option<usize> {
+        (0..self.credible_sets.len())
+            .filter(|&l| self.credible_sets[l].contains(&j))
+            .max_by(|&a, &b| self.alpha[a][j].total_cmp(&self.alpha[b][j]))
     }
 }
 
@@ -230,89 +244,7 @@ pub fn fine_map_gene(
     Ok(Ctx::new(input, confounders, params).run())
 }
 
-/// One selected effect, as it enters later propensity models: its
-/// predicted effect on expression, in the units of the exposures' effect
-/// sizes.
-struct Prediction {
-    /// Per peak: each usable break point `tau_kc` and its term
-    /// `alpha_k w_kc theta_kc` (`w_kc` its ABF weight), so the peak's term
-    /// in a cell of count `d` is the sum of those with `d >= tau_kc`.
-    steps: Vec<Vec<(f64, f64)>>,
-    /// The summed terms per cell.
-    total: Vec<f64>,
-    /// Per peak: leaving its own term out changes no value at the precision
-    /// `eta` is coded at, so its designs are the full prediction's.
-    vanishes: Vec<bool>,
-    /// The precision `eta` is coded at: [`eta_unit`] of `total`, for every
-    /// peak's `eta` too, so the rounding of `total - term` is no value.
-    unit: f64,
-}
-
-impl Prediction {
-    fn new(peaks: &[&PeakExposures], n: usize, alpha: &[f64], stats: &RoundStats) -> Self {
-        let steps: Vec<Vec<(f64, f64)>> = peaks
-            .iter()
-            .zip(alpha)
-            .zip(&stats.break_points)
-            .map(|((peak, &a), bps)| {
-                peak.break_points
-                    .iter()
-                    .zip(bps)
-                    .map(|(&tau, b)| (tau, a * b.weight * b.theta))
-                    .filter(|&(_, t)| t.is_finite() && t != 0.0)
-                    .collect()
-            })
-            .collect();
-        let mut total = vec![0.0; n];
-        for (peak, st) in peaks.iter().zip(&steps) {
-            if !st.is_empty() {
-                for (i, d) in peak.counts.nonzeros() {
-                    total[i] += term(st, d);
-                }
-            }
-        }
-        // only a peak's nonzero cells change when its term is left out; told
-        // apart at the unit `eta` is coded at, the full prediction's
-        let unit = eta_unit(total.iter().copied());
-        let vanishes = peaks
-            .iter()
-            .zip(&steps)
-            .map(|(peak, st)| {
-                st.is_empty()
-                    || peak.counts.nonzeros().all(|(i, d)| {
-                        on_grid(total[i] - term(st, d), unit) == on_grid(total[i], unit)
-                    })
-            })
-            .collect();
-        Self {
-            steps,
-            total,
-            vanishes,
-            unit,
-        }
-    }
-
-    /// `eta_j`: the prediction without peak `j`'s own term, which would reveal
-    /// `D_j` and leave its exposures no overlap.
-    fn without(&self, j: usize, peak: &PeakExposures) -> Vec<f64> {
-        let mut eta = self.total.clone();
-        for (i, d) in peak.counts.nonzeros() {
-            eta[i] -= term(&self.steps[j], d);
-        }
-        eta
-    }
-}
-
-/// A peak's predicted effect in a cell of count `d`: the terms of its break
-/// points at or below `d`.
-fn term(steps: &[(f64, f64)], d: f64) -> f64 {
-    steps
-        .iter()
-        .filter(|&&(tau, _)| d >= tau)
-        .map(|&(_, t)| t)
-        .sum()
-}
-
+/// One selected effect.
 struct Effect {
     /// Per peak, with the null's share taken out.
     alpha: Vec<f64>,
@@ -321,7 +253,29 @@ struct Effect {
     /// Where the effect is given that there is one: `alpha_given` reaches
     /// the coverage on it.
     cs: Vec<usize>,
-    pred: Prediction,
+    /// Its peak in `cs` of the largest `alpha` whose |z| passed the cutoff:
+    /// with several break points the ABF and the test can rank peaks
+    /// differently, and adjusting for a peak the test did not find leaves
+    /// the effect to be selected again.
+    lead: usize,
+}
+
+/// What a round adjusts a peak for: the designs with the other effects'
+/// leads, and on them the expected outcome and expression's variance about it.
+struct Adjusted {
+    designs: FoldDesigns,
+    m: Vec<f64>,
+    v: Vec<f64>,
+}
+
+/// Each effect's lead peak, all different: a lead is not selected again.
+fn leads_of(effects: &[Effect]) -> Vec<usize> {
+    effects.iter().map(|e| e.lead).collect()
+}
+
+/// The leads but `j`: what peak `j` is adjusted for.
+fn without(leads: &[usize], j: usize) -> Vec<usize> {
+    leads.iter().copied().filter(|&l| l != j).collect()
 }
 
 /// One break point's fit in a round: its contrast (`None` when dropped),
@@ -339,7 +293,7 @@ struct BreakPointFit {
 /// Where a break point's propensity in a round comes from.
 #[derive(Clone, Copy)]
 enum Propensity<'d> {
-    /// Round 1: the one the peak was made with.
+    /// Nothing to adjust for, as in round 1: the one the peak was made with.
     First,
     /// Fitted on these designs, started from these coefficients.
     Refit(&'d FoldDesigns, Option<&'d [DVector<f64>]>),
@@ -386,11 +340,6 @@ pub(super) fn outcome_and_variance(
         .map(|v| if v.is_finite() { v.max(floor) } else { floor })
         .collect();
     (m, v)
-}
-
-/// Each effect's precision of `eta` ([`Prediction::unit`]).
-fn units_of(effects: &[&Effect]) -> Vec<f64> {
-    effects.iter().map(|e| e.pred.unit).collect()
 }
 
 /// Everything a gene's rounds share.
@@ -487,9 +436,9 @@ impl<'a> Ctx<'a> {
     /// ABF null weight, no longer holds. Three others were tried and must
     /// not be again:
     /// - on `W` alone, about round 1's `m`, in every round (before 0.8.31):
-    ///   it misses where `eta` puts the overlap. A null peak open only where
-    ///   a selected peak is open is tested on those cells, which can vary
-    ///   tenfold more than the average; its mean z² was 3.7.
+    ///   it misses where the selected effects put the overlap. A null peak
+    ///   open only where a selected peak is open is tested on those cells,
+    ///   which can vary tenfold more than the average; its mean z² was 3.7.
     /// - about round 1's `m`, on the round's covariates: it counts the
     ///   selected effects' shift as noise, and found a second causal peak
     ///   inside a selected one's open cells in 54 of 100 genes, not 94.
@@ -502,23 +451,16 @@ impl<'a> Ctx<'a> {
     }
 
     /// Peak `j`'s break points: their contrasts merged, and their propensity
-    /// coefficients. On `designs`, with expected outcome `m` on them and
-    /// expression's variance `v` about it, each fit started from `starts`;
-    /// with no designs (round 1), the
-    /// propensities the peak was made with.
-    fn fit_peak(
-        &self,
-        j: usize,
-        designs: Option<&FoldDesigns>,
-        starts: Option<&Starts>,
-        (m, v): (&[f64], &[f64]),
-    ) -> (PeakFit, Starts) {
+    /// coefficients, each fit started from the given ones; with nothing to
+    /// adjust for, on the propensities the peak was made with.
+    fn fit_peak(&self, j: usize, adjusted: Option<(&Adjusted, &Starts)>) -> (PeakFit, Starts) {
         let peak = self.input.peaks[j];
+        let (m, v) = adjusted.map_or((&self.m_base, &self.v_base), |(a, _)| (&a.m, &a.v));
         let fitted: Vec<BreakPointFit> = (0..peak.break_points.len())
             .map(|c| {
-                let propensity = match designs {
+                let propensity = match adjusted {
                     None => Propensity::First,
-                    Some(d) => Propensity::Refit(d, starts.and_then(|s| s[c].as_deref())),
+                    Some((a, starts)) => Propensity::Refit(&a.designs, starts[c].as_deref()),
                 };
                 let Some(x) = self.exposure(j, c, propensity) else {
                     return BreakPointFit {
@@ -586,75 +528,55 @@ impl<'a> Ctx<'a> {
         )
     }
 
-    /// Every peak with the given effects' predictions (own term left out) as
-    /// extra propensity covariates, each fit started from `starts`; also the
-    /// fits' coefficients. With no effects, nothing is refitted. The peaks
-    /// whose own term vanishes at the coding's precision share the full
-    /// predictions' designs, built once.
-    fn round(&self, effects: &[&Effect], starts: &[Starts]) -> (RoundStats, Vec<Starts>) {
+    /// Every peak adjusted for the peaks `leads` but itself, each fit started
+    /// from `starts`; also the fits' coefficients. With nothing to adjust
+    /// for, nothing is refitted.
+    fn round(&self, leads: &[usize], starts: &[Starts]) -> (RoundStats, Vec<Starts>) {
         let p = self.p();
-        let vanishes = |j: usize| own_term_vanishes(effects, j);
-        let full = (!effects.is_empty() && (0..p).any(vanishes)).then(|| {
-            let designs = self.full_designs(effects);
-            let outcome = self.outcome_on(&designs);
-            (designs, outcome)
-        });
+        // every peak's but the leads'
+        let shared = self.adjusted_for(leads);
         let (fits, coefs): (Vec<PeakFit>, Vec<Starts>) = (0..p)
             .into_par_iter()
             .map(|j| {
-                if effects.is_empty() {
-                    return self.fit_peak(j, None, None, (&self.m_base, &self.v_base));
-                }
                 let own;
-                let (designs, (m, v)) = if vanishes(j) {
-                    full.as_ref().expect("built when a term vanishes")
-                } else {
-                    let d = self.own_designs(j, effects);
-                    let outcome = self.outcome_on(&d);
-                    own = (d, outcome);
+                let adjusted = if leads.contains(&j) {
+                    own = self.adjusted_for(&without(leads, j));
                     &own
+                } else {
+                    &shared
                 };
-                self.fit_peak(j, Some(designs), Some(&starts[j]), (m, v))
+                self.fit_peak(j, adjusted.as_ref().map(|a| (a, &starts[j])))
             })
             .unzip();
-        let mut selectable = vec![true; p];
-        for e in effects {
-            for &j in &e.cs {
-                selectable[j] = false;
-            }
-        }
+        let selectable = (0..p).map(|j| !leads.contains(&j)).collect();
         (round_stats(fits, selectable), coefs)
     }
 
-    /// The designs with every effect's full prediction as a factor.
-    fn full_designs(&self, effects: &[&Effect]) -> FoldDesigns {
-        let totals: Vec<&[f64]> = effects.iter().map(|e| e.pred.total.as_slice()).collect();
-        self.base
-            .with_etas(&totals, &units_of(effects), self.params.max_eta_levels)
+    /// The designs with each of the peaks `leads` as a factor; `None` without
+    /// any (they are then [`Ctx::base`]).
+    fn designs(&self, leads: &[usize]) -> Option<FoldDesigns> {
+        (!leads.is_empty()).then(|| {
+            let levels: Vec<Vec<u32>> = leads
+                .iter()
+                .map(|&l| self.input.peaks[l].levels())
+                .collect();
+            self.base.with_factors(&levels)
+        })
     }
 
-    /// The designs of peak `j`: every effect's prediction without its own
-    /// term as a factor.
-    fn own_designs(&self, j: usize, effects: &[&Effect]) -> FoldDesigns {
-        let peak = self.input.peaks[j];
-        let etas: Vec<Vec<f64>> = effects.iter().map(|e| e.pred.without(j, peak)).collect();
-        let etas: Vec<&[f64]> = etas.iter().map(Vec::as_slice).collect();
-        self.base
-            .with_etas(&etas, &units_of(effects), self.params.max_eta_levels)
+    /// [`Ctx::designs`], with the outcome's fits on them.
+    fn adjusted_for(&self, leads: &[usize]) -> Option<Adjusted> {
+        let designs = self.designs(leads)?;
+        let (m, v) = self.outcome_on(&designs);
+        Some(Adjusted { designs, m, v })
     }
 
-    /// Peak `j`'s effect in the reported round (adjusted for `effects`, with
+    /// Peak `j`'s effect in the reported round (adjusted for `leads`, with
     /// the propensity coefficients `coefs` it fitted) with an expected
     /// outcome per arm: its break points' augmented overlap contrasts merged,
     /// `(theta, se)`.
-    fn arm_effect(&self, j: usize, effects: &[&Effect], coefs: &Starts) -> (f64, f64) {
-        let designs = (!effects.is_empty()).then(|| {
-            if own_term_vanishes(effects, j) {
-                self.full_designs(effects)
-            } else {
-                self.own_designs(j, effects)
-            }
-        });
+    fn arm_effect(&self, j: usize, leads: &[usize], coefs: &Starts) -> (f64, f64) {
+        let designs = self.designs(&without(leads, j));
         let contrasts: Vec<Option<Contrast>> = (0..self.input.peaks[j].break_points.len())
             .map(|c| {
                 let propensity = match (&designs, coefs[c].as_deref()) {
@@ -700,15 +622,12 @@ impl<'a> Ctx<'a> {
         let with_effect: f64 = alpha.iter().sum();
         let alpha_given: Vec<f64> = alpha.iter().map(|a| a / with_effect).collect();
         let cs = credible_set(&alpha_given, self.params.coverage);
-        if !cs.iter().any(|&j| stats.z_wald[j].abs() >= self.cutoff) {
-            return None;
-        }
-        let pred = Prediction::new(self.input.peaks, self.input.y.len(), &alpha, stats);
+        let lead = *cs.iter().find(|&&j| stats.z_wald[j].abs() >= self.cutoff)?;
         Some(Effect {
             alpha,
             alpha_given,
             cs,
-            pred,
+            lead,
         })
     }
 
@@ -728,8 +647,7 @@ impl<'a> Ctx<'a> {
                 break;
             };
             effects.push(eff);
-            let refs: Vec<&Effect> = effects.iter().collect();
-            let (stats, next) = self.round(&refs, &starts);
+            let (stats, next) = self.round(&leads_of(&effects), &starts);
             history.push(stats);
             starts = next;
         }
@@ -750,12 +668,7 @@ impl<'a> Ctx<'a> {
                 let mut changed = false;
                 let mut r = 0;
                 while r < effects.len() {
-                    let others: Vec<&Effect> = effects
-                        .iter()
-                        .enumerate()
-                        .filter(|&(l, _)| l != r)
-                        .map(|(_, e)| e)
-                        .collect();
+                    let others = without(&leads_of(&effects), effects[r].lead);
                     let (stats, coefs) = self.round(&others, &first_starts);
                     last_coefs = coefs;
                     let Some(eff) = self.select(&stats) else {
@@ -764,7 +677,7 @@ impl<'a> Ctx<'a> {
                         changed = true;
                         continue;
                     };
-                    changed |= sorted(&eff.cs) != sorted(&effects[r].cs);
+                    changed |= eff.lead != effects[r].lead;
                     effects[r] = eff;
                     history.push(stats);
                     r += 1;
@@ -775,8 +688,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             // the reported round: every peak adjusted for every effect
-            let refs: Vec<&Effect> = effects.iter().collect();
-            let (stats, coefs) = self.round(&refs, &last_coefs);
+            let (stats, coefs) = self.round(&leads_of(&effects), &last_coefs);
             history.push(stats);
             starts = coefs;
         }
@@ -793,11 +705,11 @@ impl<'a> Ctx<'a> {
         let selected: Vec<usize> = (0..p)
             .filter(|j| pip_given[*j] >= self.params.arm_min_pip && in_cs(j))
             .collect();
-        let refs: Vec<&Effect> = effects.iter().collect();
+        let leads = leads_of(&effects);
         let (mut arm_theta, mut arm_se) = (vec![f64::NAN; p], vec![f64::NAN; p]);
         let arm: Vec<(f64, f64)> = selected
             .par_iter()
-            .map(|&j| self.arm_effect(j, &refs, &starts[j]))
+            .map(|&j| self.arm_effect(j, &leads, &starts[j]))
             .collect();
         for (&j, (t, s)) in selected.iter().zip(arm) {
             arm_theta[j] = t;
@@ -813,17 +725,12 @@ impl<'a> Ctx<'a> {
             arm_se,
             alpha,
             credible_sets,
+            leads,
             cutoff: self.cutoff,
             backfit_sweeps_run: sweeps_run,
             backfit_settled: settled,
         }
     }
-}
-
-/// Whether every effect's term of peak `j` vanishes at the coding's
-/// precision: its designs are then the full predictions'.
-fn own_term_vanishes(effects: &[&Effect], j: usize) -> bool {
-    effects.iter().all(|e| e.pred.vanishes[j])
 }
 
 /// A round's `alpha`: each selectable peak's ABF (`log_bf`) with prior
@@ -869,12 +776,6 @@ fn pip(alpha: &[&[f64]], p: usize) -> Vec<f64> {
             1.0 - log_excl.exp()
         })
         .collect()
-}
-
-fn sorted(v: &[usize]) -> Vec<usize> {
-    let mut s = v.to_vec();
-    s.sort_unstable();
-    s
 }
 
 /// A round's estimates; a peak with no break point tested is not
@@ -939,10 +840,6 @@ fn validate(input: &GeneInput, confounders: &Confounders, params: &FineMapParams
     ensure!(
         (0.0..1.0).contains(&params.null_weight),
         "null_weight must be in [0, 1)"
-    );
-    ensure!(
-        params.max_eta_levels >= 2,
-        "max_eta_levels must be at least 2"
     );
     Ok(())
 }

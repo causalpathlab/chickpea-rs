@@ -3,18 +3,19 @@
 //! `logit Pr(A = 1) = X beta`, fitted by Newton with a small ridge on every
 //! coefficient but the intercept. Each break point `1[D >= tau]` gets its own
 //! logit: a single ordinal model of `D` would tie the break points together,
-//! and once a round's covariates reveal a correlated neighbour (through `eta`)
+//! and once a round's covariates reveal a correlated neighbour (a selected peak)
 //! such a model is misspecified and leaves proxies confounded.
 //!
 //! A design is the dense columns `[1, W]` (shared by every exposure on the
-//! same samples) and the selected effects' predictions `eta`, each a factor
-//! stored as each row's column. Newton's Hessian fills the factor blocks from
+//! same samples) and any factors a caller adds, each stored as each row's
+//! column. Newton's Hessian fills the factor blocks from
 //! per-level sums and its dense block in f32: the Hessian only steers the
 //! steps, while the predictor, gradient and likelihood stay f64, so the fit's
 //! fixed point is the f64 optimum.
 
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Logistic function, stable for large `|x|`.
@@ -33,7 +34,7 @@ pub fn sigmoid(x: f64) -> f64 {
 /// intercept, and Newton's iteration limit and stopping tolerance (a fit stops
 /// once a step changes the penalized log-likelihood by at most `tol` times
 /// `1 + |log-likelihood|`; later rounds' designs have near-flat directions
-/// from sparse `eta` levels, where 1e-8 stopped up to 0.1 in z short).
+/// from sparse factor levels, where 1e-8 stopped up to 0.1 in z short).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LogitParams {
     pub ridge: f64,
@@ -63,24 +64,24 @@ pub struct Design {
 }
 
 impl Design {
-    /// The `dense` block, then a factor per `eta` column coded by its
-    /// `codings`, on the samples `rows` (the dense block's rows, in order).
+    /// The `dense` block, then each of `factors` coded by its `codings`, on
+    /// the samples `rows` (the dense block's rows, in order).
     #[must_use]
     pub fn new(
         dense: Arc<DMatrix<f64>>,
         codings: &[FactorCoding],
-        etas: &[&[f64]],
+        factors: &[Vec<u32>],
         rows: &[usize],
     ) -> Self {
         let mut c = dense.ncols();
         let levels = codings
             .iter()
-            .zip(etas)
-            .map(|(f, e)| {
+            .zip(factors)
+            .map(|(f, x)| {
                 let off = c - 1;
                 c += f.ncols();
                 rows.iter()
-                    .map(|&i| match f.level(e[i]) {
+                    .map(|&i| match f.level(x[i]) {
                         0 => 0,
                         l => (off + l) as u32,
                     })
@@ -282,109 +283,22 @@ pub fn fit_logit(
     beta
 }
 
-/// The unit `eta` values are told apart at: 1e-6 of the largest finite
-/// |value| (1 when all are 0). Floating-point ties merge, and so do the
-/// negligible terms of peaks of little weight; the levels do not depend on
-/// the outcome's scale, as `eta` scales with it.
-#[must_use]
-pub fn eta_unit(values: impl Iterator<Item = f64>) -> f64 {
-    let largest = values
-        .filter(|v| v.is_finite())
-        .map(f64::abs)
-        .fold(0.0, f64::max);
-    // a positive unit, even when the largest is subnormal
-    let unit = largest * 1e-6;
-    if unit > 0.0 {
-        unit
-    } else {
-        1.0
-    }
-}
-
-/// `x` on the grid of `unit` (see [`eta_unit`]): the nearest whole number of
-/// units, an integer held exactly, so values on the grid compare exactly
-/// whatever their scale.
-#[inline]
-#[must_use]
-pub fn on_grid(x: f64, unit: f64) -> f64 {
-    (x / unit).round()
-}
-
-/// `runs` (distinct values, increasing, with their counts, `n` in all)
-/// grouped as [`FactorCoding::learn`] groups them: at most `k` groups
-/// `(lowest, highest, cells)`, in order.
-fn equal_cell_groups(runs: &[(f64, usize)], n: usize, k: usize) -> Vec<(f64, f64, usize)> {
-    let heavy = |c: usize| c * k > n;
-    let num_heavy = runs.iter().filter(|r| heavy(r.1)).count();
-    let light: usize = runs.iter().filter(|r| !heavy(r.1)).map(|r| r.1).sum();
-    // each heavy value holds more than n / k cells, so fewer than k are
-    let target = light as f64 / (k - num_heavy) as f64;
-    let mut groups: Vec<(f64, f64, usize)> = Vec::new();
-    let mut open: Option<(f64, f64, usize)> = None;
-    for &(x, c) in runs {
-        // a heavy value holds more than n / k >= target cells
-        if c as f64 >= target {
-            groups.extend(open.take());
-            groups.push((x, x, c));
-            continue;
-        }
-        let g = open.get_or_insert((x, x, 0));
-        g.1 = x;
-        g.2 += c;
-        if g.2 as f64 >= target {
-            groups.extend(open.take());
-        }
-    }
-    groups.extend(open);
-    while groups.len() > k {
-        let i = (0..groups.len() - 1)
-            .min_by_key(|&i| groups[i].2 + groups[i + 1].2)
-            .expect("more than k >= 2 groups");
-        let next = groups.remove(i + 1);
-        groups[i].1 = next.1;
-        groups[i].2 += next.2;
-    }
-    groups
-}
-
-/// How one `eta` column enters a design: a factor whose levels are the
-/// intervals between `cuts` (sorted). A value falls in level
-/// `#{cuts < value}`; level 0 is the reference and gets no column.
+/// How one factor enters a design: each level the training rows have is one
+/// of its own, and one they lack takes the nearest, so no level is empty.
+/// The lowest is the reference and gets no column.
 #[derive(Debug, Clone)]
 pub struct FactorCoding {
-    /// On the grid of `unit`: half-integers or integers, held exactly.
-    cuts: Vec<f64>,
-    /// The unit values are told apart at.
-    unit: f64,
+    /// Between neighbouring training levels, the last value that takes the
+    /// lower one (their midpoint, rounded down); increasing.
+    cuts: Vec<u32>,
 }
 
 impl FactorCoding {
-    /// Levels learned from the training values, told apart at `unit` (an
-    /// effect's, [`eta_unit`] of its full prediction: a peak's `eta` without
-    /// its own term is a difference, and its rounding must not count as a
-    /// value). With at
-    /// most `max_levels` distinct values, each value is its own level.
-    /// Otherwise a value held by more than `1 / max_levels` of the cells (the
-    /// cells where no selected peak is open, say) is a level of its own, and
-    /// the other values are grouped into runs of about equal cells over the
-    /// levels left, a value holding a run's worth standing alone; adjacent
-    /// groups are then merged, the smallest pair first, down to
-    /// `max_levels`. The cut points are the midpoints between the groups, so
-    /// no level is empty and an unseen test value maps to the nearest seen
-    /// one.
-    pub fn learn(train: impl Iterator<Item = f64>, max_levels: usize, unit: f64) -> Self {
-        let k = max_levels.max(2);
-        let mut v: Vec<f64> = train.map(|x| on_grid(x, unit)).collect();
-        v.sort_by(f64::total_cmp);
-        // distinct values and their counts
-        let runs: Vec<(f64, usize)> = v.chunk_by(|a, b| a == b).map(|c| (c[0], c.len())).collect();
-        let groups: Vec<(f64, f64, usize)> = if runs.len() <= k {
-            runs.iter().map(|&(x, c)| (x, x, c)).collect()
-        } else {
-            equal_cell_groups(&runs, v.len(), k)
-        };
-        let cuts = groups.windows(2).map(|g| 0.5 * (g[0].1 + g[1].0)).collect();
-        Self { cuts, unit }
+    /// The levels of the training values `train`.
+    pub fn learn(train: impl Iterator<Item = u32>) -> Self {
+        let seen: Vec<u32> = train.collect::<BTreeSet<u32>>().into_iter().collect();
+        let cuts = seen.windows(2).map(|w| (w[0] + w[1]) / 2).collect();
+        Self { cuts }
     }
 
     /// Number of indicator columns (levels minus the reference).
@@ -395,8 +309,7 @@ impl FactorCoding {
 
     /// Level index of one value.
     #[must_use]
-    pub fn level(&self, x: f64) -> usize {
-        let x = on_grid(x, self.unit);
+    pub fn level(&self, x: u32) -> usize {
         self.cuts.partition_point(|&c| c < x)
     }
 }
@@ -501,25 +414,24 @@ impl FoldDesigns {
         Self { folds, designs }
     }
 
-    /// These designs with each `eta` column added as a factor, coded on each
-    /// fold's training rows. The dense blocks are shared, not copied.
+    /// These designs with each of `factors` (a value per sample) added,
+    /// coded on each fold's training rows. The dense blocks are shared, not
+    /// copied.
     #[must_use]
-    pub fn with_etas(&self, etas: &[&[f64]], units: &[f64], max_levels: usize) -> Self {
-        assert_eq!(etas.len(), units.len(), "one unit per eta");
+    pub fn with_factors(&self, factors: &[Vec<u32>]) -> Self {
         let designs = self
             .designs
             .iter()
             .zip(&self.folds.train)
             .zip(&self.folds.test)
             .map(|(((xtr, xte), train), test)| {
-                let codings: Vec<FactorCoding> = etas
+                let codings: Vec<FactorCoding> = factors
                     .iter()
-                    .zip(units)
-                    .map(|(e, &u)| FactorCoding::learn(train.iter().map(|&i| e[i]), max_levels, u))
+                    .map(|x| FactorCoding::learn(train.iter().map(|&i| x[i])))
                     .collect();
                 (
-                    Design::new(xtr.dense.clone(), &codings, etas, train),
-                    Design::new(xte.dense.clone(), &codings, etas, test),
+                    Design::new(xtr.dense.clone(), &codings, factors, train),
+                    Design::new(xte.dense.clone(), &codings, factors, test),
                 )
             })
             .collect();
@@ -535,7 +447,7 @@ impl FoldDesigns {
         &self.folds
     }
 
-    /// Fold `f`'s factor columns (`eta`), as the expected outcome takes
+    /// Fold `f`'s factor columns, as the expected outcome takes
     /// them: on its training rows and on its test rows, each factor's
     /// column per row as an index from 1 among the factor columns (0 the
     /// reference level), and how many factor columns there are.
@@ -617,22 +529,14 @@ mod tests {
     use crate::peak_to_gene::test_data::{normal, rng};
     use rand::RngExt;
 
-    /// `FactorCoding` learned from `train` at its own unit.
-    fn learned(train: impl Iterator<Item = f64>, k: usize) -> FactorCoding {
-        let v: Vec<f64> = train.collect();
-        let unit = eta_unit(v.iter().copied());
-        FactorCoding::learn(v.into_iter(), k, unit)
-    }
-
     /// One design on `rows`, its codings learned from the same rows.
-    fn design(w: &DMatrix<f64>, etas: &[Vec<f64>], rows: &[usize]) -> Design {
+    fn design(w: &DMatrix<f64>, factors: &[Vec<u32>], rows: &[usize]) -> Design {
         let dense = Arc::new(DenseCoding::learn(w, rows).build(w, rows));
-        let codings: Vec<FactorCoding> = etas
+        let codings: Vec<FactorCoding> = factors
             .iter()
-            .map(|e| learned(rows.iter().map(|&i| e[i]), 8))
+            .map(|x| FactorCoding::learn(rows.iter().map(|&i| x[i])))
             .collect();
-        let etas: Vec<&[f64]> = etas.iter().map(Vec::as_slice).collect();
-        Design::new(dense, &codings, &etas, rows)
+        Design::new(dense, &codings, factors, rows)
     }
 
     /// The design as one dense matrix.
@@ -651,7 +555,7 @@ mod tests {
 
     #[test]
     fn a_saturated_factor_matches_group_frequencies() {
-        let groups = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let groups = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2];
         let a = [0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
         let w = DMatrix::<f64>::zeros(12, 0);
         let all: Vec<usize> = (0..12).collect();
@@ -670,12 +574,12 @@ mod tests {
 
     /// Two covariates, two factors (as two selected effects enter), with
     /// propensities from about 0.03 to 0.9.
-    fn two_factor_data(n: usize, seed: u64) -> (DMatrix<f64>, Vec<Vec<f64>>, Vec<f64>) {
+    fn two_factor_data(n: usize, seed: u64) -> (DMatrix<f64>, Vec<Vec<u32>>, Vec<f64>) {
         let mut r = rng(seed);
         let w = DMatrix::from_fn(n, 2, |_, _| normal(&mut r));
-        let etas = vec![
-            (0..n).map(|i| (i % 4) as f64 * 0.25).collect::<Vec<f64>>(),
-            (0..n).map(|i| ((i / 4) % 3) as f64 * -0.1).collect(),
+        let factors = vec![
+            (0..n).map(|i| (i % 4) as u32).collect::<Vec<u32>>(),
+            (0..n).map(|i| ((i / 4) % 3) as u32).collect(),
         ];
         let y = (0..n)
             .map(|i| {
@@ -685,15 +589,15 @@ mod tests {
                 f64::from(r.random::<f64>() < sigmoid(t))
             })
             .collect();
-        (w, etas, y)
+        (w, factors, y)
     }
 
     #[test]
     fn factor_columns_fit_as_dense_one_hot_columns() {
         let n = 1500;
-        let (w, etas, y) = two_factor_data(n, 3);
+        let (w, factors, y) = two_factor_data(n, 3);
         let all: Vec<usize> = (0..n).collect();
-        let x = design(&w, &etas, &all);
+        let x = design(&w, &factors, &all);
         assert_eq!(x.ncols(), 3 + 3 + 2);
         let dense = Design::new(Arc::new(to_dense(&x)), &[], &[], &all);
         let structured = fit_logit(&x, &y, &LogitParams::default(), None);
@@ -706,10 +610,10 @@ mod tests {
     #[test]
     fn a_warm_start_from_a_narrower_design_reaches_the_cold_optimum() {
         let n = 1200;
-        let (w, etas, y) = two_factor_data(n, 5);
+        let (w, factors, y) = two_factor_data(n, 5);
         let all: Vec<usize> = (0..n).collect();
         let narrow = design(&w, &[], &all);
-        let wide = design(&w, &etas, &all);
+        let wide = design(&w, &factors, &all);
         let start = fit_logit(&narrow, &y, &LogitParams::default(), None);
         let warm = fit_logit(&wide, &y, &LogitParams::default(), Some(&start));
         let cold = fit_logit(&wide, &y, &LogitParams::default(), None);
@@ -726,85 +630,16 @@ mod tests {
         assert_eq!(dense.ncols(), 2);
     }
 
-    /// `eta` scales with the outcome: its levels must not. Values 3e-7
-    /// apart (a small effect on counts) are as distinct as the same values
-    /// scaled up a millionfold, and floating-point ties still merge.
+    /// Each training value is a level of its own; a value no training cell
+    /// has takes the nearest one's, so no level is empty.
     #[test]
-    fn eta_levels_do_not_depend_on_its_scale() {
-        let small: Vec<f64> = (0..40).map(|i| f64::from(i % 5) * 3e-7).collect();
-        for c in [1.0, 1e6, 1e-3] {
-            let v: Vec<f64> = small.iter().map(|x| x * c).collect();
-            let f = learned(v.iter().copied(), 8);
-            assert_eq!(f.ncols(), 4, "five distinct values at scale {c}");
-            let levels: Vec<usize> = v.iter().map(|&x| f.level(x)).collect();
-            let expect: Vec<usize> = (0..40).map(|i| i % 5).collect();
-            assert_eq!(levels, expect, "scale {c}");
-        }
-        let tied = [0.1 + 0.2, 0.3, 0.7];
-        assert_eq!(learned(tied.into_iter(), 8).ncols(), 1);
-    }
-
-    #[test]
-    fn many_eta_values_fall_into_groups_of_equal_cells() {
-        let f = learned((0..100).map(f64::from), 4);
-        assert_eq!(f.ncols(), 3);
-        assert_eq!(f.level(0.0), 0);
-        assert_eq!(f.level(99.0), 3);
-        // few values: one level each, unseen values to the nearest
-        let g = learned([0.0, 0.5, 0.5, 1.0].into_iter(), 8);
-        assert_eq!(g.ncols(), 2);
-        assert_eq!((g.level(0.1), g.level(0.6), g.level(2.0)), (0, 1, 2));
-    }
-
-    /// Cells per level of `f` over `train`.
-    fn level_sizes(f: &FactorCoding, train: &[f64]) -> Vec<usize> {
-        let mut n = vec![0; f.ncols() + 1];
-        for &x in train {
-            n[f.level(x)] += 1;
-        }
-        n
-    }
-
-    /// Most cells closed: the closed cells' `eta` (0) is a level of its own,
-    /// and the open cells' values fill the other levels, whatever the sign
-    /// of the effect, a tied value among them alone too, and no level empty.
-    #[test]
-    fn a_mass_point_is_a_level_of_its_own() {
-        for sign in [1.0, -1.0] {
-            // 900 closed, 30 at one value, 9 others
-            let open = std::iter::repeat_n(0.1, 30).chain((2..=10).map(|v| f64::from(v) / 10.0));
-            let train: Vec<f64> = std::iter::repeat_n(0.0, 900)
-                .chain(open.map(|v| sign * v))
-                .collect();
-            let f = learned(train.iter().copied(), 8);
-            let sizes = level_sizes(&f, &train);
-            assert!(
-                sizes.len() <= 8 && sizes.iter().all(|&c| c > 0),
-                "{sizes:?}"
-            );
-            assert!(sizes.contains(&900) && sizes.contains(&30), "{sizes:?}");
-            assert_ne!(f.level(sign * 0.2), f.level(sign * 1.0));
-        }
-        // a peak open in most cells: the closed cells still stand alone
-        let train: Vec<f64> = std::iter::repeat_n(1.0, 600)
-            .chain(std::iter::repeat_n(0.0, 300))
-            .chain((0..100).map(|i| 0.205 + f64::from(i) / 100.0))
-            .collect();
-        let f = learned(train.iter().copied(), 8);
-        let sizes = level_sizes(&f, &train);
-        assert!(sizes.contains(&600) && sizes.contains(&300), "{sizes:?}");
-        // never more levels than asked for
-        let train: Vec<f64> = std::iter::repeat_n(0.0, 900)
-            .chain((1..=20).map(f64::from))
-            .chain((1..=20).map(|v| -f64::from(v)))
-            .collect();
-        for k in [2, 3, 8] {
-            let sizes = level_sizes(&learned(train.iter().copied(), k), &train);
-            assert!(
-                sizes.len() <= k && sizes.iter().all(|&c| c > 0),
-                "{k}: {sizes:?}"
-            );
-        }
+    fn each_training_value_is_a_level_and_an_unseen_one_takes_the_nearest() {
+        let f = FactorCoding::learn([0, 0, 4, 1, 4, 0].into_iter());
+        assert_eq!(f.ncols(), 2);
+        assert_eq!([0, 1, 2, 3, 4, 9].map(|x| f.level(x)), [0, 1, 1, 2, 2, 2]);
+        // a factor the same in every training cell has no column
+        let g = FactorCoding::learn([1, 1, 1].into_iter());
+        assert_eq!((g.ncols(), g.level(0), g.level(1)), (0, 0, 0));
     }
 
     #[test]
