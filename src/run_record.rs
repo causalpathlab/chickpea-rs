@@ -138,11 +138,12 @@ pub fn samples_json(samples: &[Sample], dir: &Path) -> Value {
 }
 
 /// Write `out`'s run record: `samples`, `groups` and `flags`, and the
-/// version of chickpea that ran.
+/// version of chickpea that ran; `inputs`, a hash of the data read, if given.
 pub fn write_run_record(
     out: &str,
     samples: &[Sample],
     groups: Option<&str>,
+    inputs: Option<&str>,
     flags: Value,
 ) -> anyhow::Result<()> {
     let record = run_record(out);
@@ -153,6 +154,7 @@ pub fn write_run_record(
         "samples": samples_json(samples, dir),
         "groups": groups.as_ref().map(|g| &g.0),
         "groups_abs": groups.as_ref().map(|g| &g.1),
+        "inputs": inputs,
         "flags": flags,
     });
     write_json(&record, &v)
@@ -324,7 +326,7 @@ mod tests {
         let out = at("runs/p2g");
         std::fs::create_dir_all(at("runs")).unwrap();
         let s = [sample(None, &at("d/r.zarr"), &at("d/a.zarr"))];
-        write_run_record(&out, &s, None, json!({})).unwrap();
+        write_run_record(&out, &s, None, None, json!({})).unwrap();
         let read = read_samples(&out, &out).unwrap().unwrap();
         assert_eq!(read[0].atac, s[0].atac);
 

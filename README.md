@@ -213,9 +213,9 @@ keep the reference's cell types, depths and sparsity, and plants the
 causal links:
 
 ```bash
-chickpea simulate --reference pbmc_3k_multiome.zarr.zip \
+chickpea simulate --reference multiome.zarr.zip \
   --gene-coords gene_coords.tsv.gz --chromosomes chr17,chr19,chr20,chr22 \
-  -o ./results/pbmc_sim
+  -o ./results/sim
 ```
 
 - **Fit.** Each feature's counts in each cell group (k-means on the
@@ -554,9 +554,13 @@ sbatch --dependency=afterok:$jobs --wrap "chickpea peak-to-gene join -o out/p2g"
   own would split the genes otherwise (`join` refuses such a mix).
 - If a job failed, `join` names the ones to run again as `--array` takes
   them: `sbatch --array=7,12-14 p2g.sh`, then `join`.
-- After a change to the input files themselves, remove the old jobs' files
-  before submitting again: `join` compares the jobs' flags, file names and
-  version of chickpea, not what is in the files.
+- `join` compares the jobs' flags, their version of chickpea and the data
+  they read (names, gene positions and every count, as a hash in each
+  record), not where the files were: jobs can read copies on each node's
+  own disk. Jobs from before and after a change to the data do not join.
+- With `--qc-report`, the first job alone writes it. The MCP tools and
+  `chickpea run` do not write over a report: to run that job again there,
+  remove it first.
 - Every job reads all the cells and prepares them first, so past some
   point more jobs only repeat that. Each job's log says how many genes it
   took (`RUST_LOG=info`).

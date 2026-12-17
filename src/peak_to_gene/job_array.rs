@@ -15,6 +15,7 @@
 use super::method_files::Method;
 use super::natto::causal_links;
 use super::pair_scores::links_table;
+use crate::paired_inputs::PairedInputArgs;
 use crate::prelude::*;
 use crate::run_record::{folder, read_json, run_record, write_json, RUN_JSON};
 use parquet::column::writer::ColumnCloseResult;
@@ -135,12 +136,16 @@ struct Split {
     record: Value,
 }
 
-/// What the record `b` says otherwise than `a`: `samples`, the version of
-/// `chickpea`, or the flags.
+/// What the record `b` says otherwise than `a`: the data read (`inputs`),
+/// the version of `chickpea`, or the flags.
 fn differing(a: &Value, b: &Value) -> Vec<String> {
-    let flags = a["flags"].as_object().into_iter().flatten();
-    let flags = flags.filter(|(k, v)| b["flags"][k.as_str()] != **v);
-    ["samples", "chickpea"]
+    let (flags, others) = (
+        PairedInputArgs::without_files(&a["flags"]),
+        PairedInputArgs::without_files(&b["flags"]),
+    );
+    let flags = flags.as_object().into_iter().flatten();
+    let flags = flags.filter(|(k, v)| others[k.as_str()] != **v);
+    ["inputs", "chickpea"]
         .into_iter()
         .filter(|k| a[k] != b[k])
         .chain(flags.map(|(k, _)| k.as_str()))
@@ -148,20 +153,36 @@ fn differing(a: &Value, b: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Shell patterns of the files that the jobs of `method` at `out`, split
+/// into `of`, wrote, and no other method's.
+fn patterns(method: Method, out: &str, of: usize) -> String {
+    let jobs = format!("{out}.job*of{of}");
+    let record = method.record_prefix(&jobs);
+    match method {
+        Method::Natto => format!("{record}*"),
+        Method::Scored(m) => format!("{} {}", links_table(m, &jobs), run_record(&record)),
+    }
+}
+
 impl Split {
     /// The split of `method` at `out` whose jobs are `jobs`: an error unless
-    /// all of one split have finished, with the same samples and flags.
+    /// all of one split have finished, with the same data and flags.
     fn new(method: Method, out: &str, jobs: &Jobs) -> anyhow::Result<Self> {
         let name = method.name();
         let sizes: BTreeSet<usize> = jobs.keys().map(|j| j.of).collect();
         let sizes: Vec<usize> = sizes.into_iter().collect();
         let [of] = sizes[..] else {
+            let files: Vec<String> = sizes
+                .iter()
+                .map(|&of| format!("of {of}: {}", patterns(method, out, of)))
+                .collect();
             let sizes: Vec<String> = sizes.iter().map(usize::to_string).collect();
             anyhow::bail!(
                 "{name} at {out} has jobs of runs split differently, into {}: every job takes \
                  the same N in --job K/N, also one run again; remove the files of the others \
-                 ({out}.job*of*)",
-                sizes.join(" and ")
+                 ({})",
+                sizes.join(" and "),
+                files.join("; ")
             );
         };
         let missing: Vec<usize> = (1..=of)
@@ -176,9 +197,18 @@ impl Split {
         );
         let jobs: Vec<Job> = jobs.keys().copied().collect();
         let record_of = |j: Job| read_json(&run_record(&method.record_prefix(&j.prefix(out))));
-        let record = record_of(jobs[0])?;
-        for &j in &jobs[1..] {
-            let other = differing(&record, &record_of(j)?);
+        let mut records = jobs
+            .iter()
+            .map(|&j| record_of(j))
+            .collect::<anyhow::Result<Vec<Value>>>()?;
+        for (j, its) in jobs.iter().zip(&records) {
+            anyhow::ensure!(
+                its["inputs"].is_string(),
+                "{name} at {out}: the record of job {} does not say what data it read, as \
+                 another version of chickpea leaves it; run the jobs again with this one",
+                j.task
+            );
+            let other = differing(&records[0], its);
             anyhow::ensure!(
                 other.is_empty(),
                 "{name} at {out}: job {} ran with other settings than job 1 ({}); run it \
@@ -191,7 +221,7 @@ impl Split {
             method,
             out: out.into(),
             jobs,
-            record,
+            record: records.swap_remove(0),
         })
     }
 
@@ -320,9 +350,11 @@ type Jobs = BTreeMap<Job, bool>;
 
 /// The jobs at `out`, by method.
 fn jobs_at(out: &str) -> anyhow::Result<BTreeMap<Method, Jobs>> {
-    let base = Path::new(out).file_name().unwrap_or_default();
+    // the folder of a file there: `results/` is itself one
+    let record = run_record(out);
+    let base = out.rsplit('/').next().unwrap_or(out);
     let mut found: BTreeMap<Method, Jobs> = BTreeMap::new();
-    let Ok(files) = std::fs::read_dir(folder(out)) else {
+    let Ok(files) = std::fs::read_dir(folder(&record)) else {
         return Ok(found);
     };
     for file in files {
@@ -331,7 +363,7 @@ fn jobs_at(out: &str) -> anyhow::Result<BTreeMap<Method, Jobs>> {
         let Some((method, prefix)) = Method::of_file(&name) else {
             continue;
         };
-        if let Some((job, _)) = Job::at(prefix).filter(|(_, out)| *base == **out) {
+        if let Some((job, _)) = Job::at(prefix).filter(|(_, out)| base == *out) {
             let recorded = found.entry(method).or_default().entry(job).or_default();
             *recorded |= name.ends_with(&format!(".{RUN_JSON}"));
         }
@@ -364,13 +396,17 @@ pub fn ensure_joined(table: &str) -> anyhow::Result<()> {
     unjoined(table).map_or(Ok(()), |why| Err(anyhow::anyhow!(why)))
 }
 
+/// Whether `file` is one of a job's own, its tables and its record.
+#[must_use]
+pub fn is_job_file(file: &Path) -> bool {
+    Method::of_file(&file.to_string_lossy()).is_some_and(|(_, prefix)| Job::at(prefix).is_some())
+}
+
 /// Whether `file` is the record of a job: of the files a job writes, the one
 /// that says it has finished.
 #[must_use]
 pub fn is_job_record(file: &Path) -> bool {
-    let file = file.to_string_lossy();
-    file.ends_with(RUN_JSON)
-        && Method::of_file(&file).is_some_and(|(_, prefix)| Job::at(prefix).is_some())
+    file.to_string_lossy().ends_with(RUN_JSON) && is_job_file(file)
 }
 
 impl JoinArgs {
@@ -405,13 +441,13 @@ pub fn run_join(args: &JoinArgs) -> anyhow::Result<()> {
     for split in args.splits()? {
         split.join()?;
         info!(
-            "Joined {} jobs of {} → {}",
+            "Joined {} jobs of {} → {}; their own files can go: {}",
             split.jobs.len(),
             split.method.name(),
-            args.out
+            args.out,
+            patterns(split.method, &split.out, split.jobs.len())
         );
     }
-    info!("The jobs' own files ({}.job*of*) can go", args.out);
     Ok(())
 }
 
