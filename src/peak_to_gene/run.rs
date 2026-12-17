@@ -22,6 +22,7 @@ use crate::paired_inputs::{PairedInputArgs, CIS_WINDOW};
 use crate::paired_samples::{same_rows, Side};
 use crate::prelude::*;
 use crate::run_record::{run_record, write_run_record};
+use data_beans::bipartite_graph_embedding_input::BipartiteEmbeddingCells;
 use data_beans::qc_lib::QcArgs;
 use genomic_data::coordinates::{
     chr_stripped, parse_peak_coordinates, parse_region, GeneTss, PeakCoord,
@@ -29,7 +30,9 @@ use genomic_data::coordinates::{
 use genomic_data::covariate::{CovariateArgs, Scored};
 use legume_numeric::matrix::covariate::ScoreKind;
 use nalgebra::DMatrix;
+use rustc_hash::FxHasher;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 
 /// The methods, each a subcommand of `peak-to-gene`.
 #[derive(clap::Subcommand, Debug)]
@@ -551,6 +554,13 @@ pub(super) fn with_prepared<T>(
         .into_iter()
         .for_each(|r| is_rna[r] = true);
     let counts = CellCounts::new(data, &keep, &is_rna)?;
+    let inputs = hash_of_inputs(
+        args.inputs.covariate.covariate_genes.as_deref(),
+        [&genes, &peaks],
+        &positions,
+        (&cells, &keep),
+        &counts,
+    )?;
     let gene_rows = rows.of(Side::Rna, &genes);
     let peak_rows = rows.of(Side::Atac, &peaks);
     let coords = parse_peak_coordinates(&peaks);
@@ -616,8 +626,32 @@ pub(super) fn with_prepared<T>(
         data,
         confounders,
     })?;
-    write_run_record(record, &samples, None, flags)?;
+    write_run_record(record, &samples, None, Some(&inputs), flags)?;
     Ok(done)
+}
+
+/// A hash of the data a run read, wherever its files were: the genes, their
+/// positions and the peaks, every cell with its batch, whether it is kept
+/// and its `counts`, and the text of `--covariate-genes`.
+fn hash_of_inputs(
+    covariate_genes: Option<&str>,
+    names: [&[Box<str>]; 2],
+    positions: &[Option<GeneTss>],
+    (cells, keep): (&BipartiteEmbeddingCells, &[bool]),
+    counts: &CellCounts,
+) -> anyhow::Result<String> {
+    let mut h = FxHasher::default();
+    names.hash(&mut h);
+    for pos in positions {
+        pos.as_ref().map(|p| (&p.chr, p.tss)).hash(&mut h);
+    }
+    (&cells.barcodes, &cells.batch_membership, keep).hash(&mut h);
+    counts.hash().hash(&mut h);
+    if let Some(file) = covariate_genes {
+        let text = std::fs::read(file).map_err(|e| anyhow::anyhow!("reading {file}: {e}"))?;
+        text.hash(&mut h);
+    }
+    Ok(format!("{:016x}", h.finish()))
 }
 
 /// Keep `job`'s share of the genes in `by_chr`, by the `cost` of each.
@@ -750,7 +784,7 @@ fn best_per_chr<'a>(
 /// chromosome's own genes out, so they are made per chromosome.
 fn confounder_base(
     (conf, seed): (&ConfounderArgs, u64),
-    cells: &data_beans::bipartite_graph_embedding_input::BipartiteEmbeddingCells,
+    cells: &BipartiteEmbeddingCells,
     counts: &CellCounts,
     (gene_rows, peak_rows): (&[Option<usize>], &[Option<usize>]),
     (positions, coords): (&[Option<GeneTss>], &[Option<PeakCoord>]),

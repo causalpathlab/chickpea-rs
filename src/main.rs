@@ -138,8 +138,8 @@ enum Commands {
                       its confounders come from the other chromosomes.\n\
                       \n\
                       Example:\n\
-                      \x20 chickpea simulate --reference pbmc.zarr.zip \\\n\
-                      \x20     --gene-coords gene_coords.tsv.gz --chromosomes chr19,chr20 -o sim/pbmc"
+                      \x20 chickpea simulate --reference multiome.zarr.zip \\\n\
+                      \x20     --gene-coords gene_coords.tsv.gz --chromosomes chr19,chr20 -o sim/run"
     )]
     Simulate(Box<chickpea::simulate::SimulateArgs>),
 

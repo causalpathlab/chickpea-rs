@@ -329,6 +329,7 @@ pub fn run_embed_peak_to_gene(args: &EmbedPeakToGeneArgs) -> anyhow::Result<()> 
         &args.out,
         &samples,
         args.embedding.groups.as_deref(),
+        None,
         args.flags(),
     )
 }

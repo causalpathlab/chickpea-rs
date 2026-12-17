@@ -7,7 +7,7 @@
 use crate::embed_peak_to_gene::link_tables::{is_run, prefix_of};
 use crate::embed_peak_to_gene::{EmbedPeakToGeneArgs, RegroupArgs};
 use crate::link::LinkArgs;
-use crate::peak_to_gene::job_array::{is_job_record, unjoined, JoinArgs};
+use crate::peak_to_gene::job_array::{is_job_file, is_job_record, unjoined, JoinArgs};
 use crate::peak_to_gene::pair_scores::ScoredMethodArgs;
 use crate::peak_to_gene::{CorrBgArgs, NattoArgs, OlsArgs, PeakToGeneArgs, ScoredMethod};
 use clap::{Arg, ArgMatches, Args, Command, FromArgMatches, ValueHint};
@@ -258,18 +258,23 @@ pub fn regroup_outputs(m: &ArgMatches) -> anyhow::Result<Vec<PathBuf>> {
 
 /// Refuse a run that would write over one: the first of `made` there,
 /// and what to do `instead`. A job of a split run is one only once its
-/// record is there: one that died runs again over what it left.
+/// record is there: one that died runs again over its own files.
 pub fn not_over(made: &[PathBuf], instead: &str) -> anyhow::Result<()> {
-    if let Some(record) = made.iter().find(|f| is_job_record(f)) {
+    let record = made.iter().find(|f| is_job_record(f));
+    if let Some(record) = record {
         anyhow::ensure!(
             !record.exists(),
             "{} exists: this job has finished; to run it again, with the same out, remove \
              that file first",
             record.display()
         );
-        return Ok(());
     }
-    match made.iter().find(|p| p.exists()) {
+    let instead = if record.is_some() {
+        "if this job wrote it, remove it to run the job again; else give it another path"
+    } else {
+        instead
+    };
+    match made.iter().find(|p| p.exists() && !is_job_file(p)) {
         Some(there) => anyhow::bail!(
             "{} exists: a run is not written over; {instead}",
             there.display()
@@ -390,6 +395,10 @@ mod tests {
             dir.path().join("r.job1of2.corr.run.json"),
         ];
         assert!(not_over(&job, "").is_ok());
+        // but a file that is not its own, as a QC report, is kept
+        let report = [&job[..], &[there("qc.tsv")]].concat();
+        let err = not_over(&report, "").unwrap_err().to_string();
+        assert!(err.contains("qc.tsv") && err.contains("remove it"), "{err}");
         there("r.job1of2.corr.run.json");
         let err = not_over(&job, "").unwrap_err().to_string();
         assert!(err.contains("has finished"), "{err}");

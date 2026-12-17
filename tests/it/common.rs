@@ -147,9 +147,19 @@ pub fn p2g_cmd(
     method: &str,
     out: &str,
 ) -> std::process::Command {
+    p2g_cmd_at(&write_gene_coords(dir), (rna, atac), method, out)
+}
+
+/// [`p2g_cmd`] with the genes where the table `coords` has them.
+pub fn p2g_cmd_at(
+    coords: &str,
+    (rna, atac): (&str, &str),
+    method: &str,
+    out: &str,
+) -> std::process::Command {
     let mut cmd = chickpea();
     cmd.args(["peak-to-gene", method, "--rna", rna, "--atac", atac])
-        .args(["--gene-coords", &write_gene_coords(dir)])
+        .args(["--gene-coords", coords])
         .args(["--cis-window", "10000", "--min-arm-cells", "5", "-o", out]);
     cmd
 }

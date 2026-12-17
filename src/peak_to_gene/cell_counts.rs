@@ -11,6 +11,8 @@ use super::peak_exposures::SparseCounts;
 use crate::prelude::*;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
+use rustc_hash::{FxBuildHasher, FxHasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 
 /// Columns read at a time.
 const BLOCK: usize = 1024;
@@ -32,6 +34,8 @@ pub struct CellCounts<'a> {
     row_var: Vec<f64>,
     /// Per row of `data`, the kept cells it is nonzero in.
     row_open: Vec<f64>,
+    /// Of every cell's counts, in order.
+    hash: u64,
 }
 
 /// Column blocks are summed in this many groups, each in order, and the
@@ -45,6 +49,8 @@ struct Sums {
     sum: Vec<f64>,
     sumsq: Vec<f64>,
     open: Vec<u32>,
+    /// Each cell's hash of its counts, kept or not.
+    hashes: Vec<u64>,
 }
 
 impl Sums {
@@ -54,11 +60,13 @@ impl Sums {
             sum: vec![0.0; rna_rows],
             sumsq: vec![0.0; rna_rows],
             open: vec![0; rows],
+            hashes: Vec::new(),
         }
     }
 
     fn add(mut self, other: Self) -> Self {
         self.depths.extend(other.depths);
+        self.hashes.extend(other.hashes);
         for (a, b) in [(&mut self.sum, &other.sum), (&mut self.sumsq, &other.sumsq)] {
             a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
         }
@@ -125,10 +133,15 @@ impl<'a> CellCounts<'a> {
                     let lb = b * BLOCK;
                     let block = data.read_columns_csc(lb..(lb + BLOCK).min(ncols))?;
                     for (j, col) in block.col_iter().enumerate() {
+                        let entries = || col.row_indices().iter().zip(col.values());
+                        let mut hash = FxHasher::default();
+                        for (&r, &v) in entries() {
+                            (r, v.to_bits()).hash(&mut hash);
+                        }
+                        s.hashes.push(hash.finish());
                         let Some(c) = kept_of[lb + j] else {
                             continue;
                         };
-                        let entries = || col.row_indices().iter().zip(col.values());
                         let (mut rna, mut atac) = (0.0, 0.0);
                         for (&r, &v) in entries() {
                             s.open[r] += 1;
@@ -176,7 +189,14 @@ impl<'a> CellCounts<'a> {
             atac_depth,
             row_var,
             row_open: sums.open.iter().map(|&o| f64::from(o)).collect(),
+            hash: FxBuildHasher.hash_one(&sums.hashes),
         })
+    }
+
+    /// A hash of every count read, those of the cells not kept among them.
+    #[must_use]
+    pub fn hash(&self) -> u64 {
+        self.hash
     }
 
     /// Number of kept cells.
@@ -306,5 +326,42 @@ impl<'a> CellCounts<'a> {
     #[must_use]
     pub fn log_depths(&self) -> [Vec<f64>; 2] {
         [&self.rna_depth, &self.atac_depth].map(|d| d.iter().map(|&d| d.ln_1p()).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hash of `counts` (row, cell, count), the last of 3 cells not kept.
+    fn hash(counts: &[(u64, u64, f32)]) -> u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.zarr").to_string_lossy().into_owned();
+        let mut file = create_sparse_from_triplets(
+            counts,
+            (2, 3, counts.len()),
+            Some(&path),
+            Some(&SparseIoBackend::Zarr),
+        )
+        .unwrap();
+        file.register_row_names_vec(&["G1".into(), "G2".into()]);
+        file.register_column_names_vec(&["C1".into(), "C2".into(), "C3".into()]);
+        let mut data = SparseIoVec::new();
+        data.push(std::sync::Arc::from(file), None).unwrap();
+        CellCounts::new(&data, &[true, true, false], &[true, true])
+            .unwrap()
+            .hash()
+    }
+
+    #[test]
+    fn the_hash_is_of_every_count() {
+        let counts = [(0, 0, 1.0), (1, 1, 1.0), (0, 2, 1.0)];
+        assert_eq!(hash(&counts), hash(&counts));
+        // the same total in each cell, and the same open cells of each row
+        let shuffled = [(1, 0, 1.0), (0, 1, 1.0), (0, 2, 1.0)];
+        assert_ne!(hash(&counts), hash(&shuffled));
+        // another count in the cell not kept
+        let dropped = [(0, 0, 1.0), (1, 1, 1.0), (0, 2, 2.0)];
+        assert_ne!(hash(&counts), hash(&dropped));
     }
 }

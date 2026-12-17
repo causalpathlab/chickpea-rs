@@ -127,6 +127,26 @@ impl PairedInputArgs {
             qc.remove("qc_histogram");
         }
     }
+
+    /// The flags that name an input file beside the counts. A split run's
+    /// jobs can each have their own copy, so `peak-to-gene join` compares
+    /// what is in it, not where it is: the hash of a run's inputs
+    /// (`peak_to_gene::run`'s `hash_of_inputs`) must cover every one here.
+    const FILES: [&str; 4] = ["gene_coords", "gff_file", "batch", "covariate_genes"];
+
+    /// `flags` (a run's flags as JSON) without those that name an input
+    /// file, at any depth.
+    #[must_use]
+    pub fn without_files(flags: &serde_json::Value) -> serde_json::Value {
+        match flags {
+            serde_json::Value::Object(of) => of
+                .iter()
+                .filter(|(k, _)| !Self::FILES.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), Self::without_files(v)))
+                .collect(),
+            _ => flags.clone(),
+        }
+    }
 }
 
 /// `--cis-window`'s default, in bp.

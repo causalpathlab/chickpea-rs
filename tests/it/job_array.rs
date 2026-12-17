@@ -2,7 +2,8 @@
 //! joined: the run it would have been, whole.
 
 use crate::common::{
-    assert_ok, chickpea, embed_p2g_cmd_on, p2g_cmd, write_fixture_with_background, N_GENES,
+    assert_ok, chickpea, embed_p2g_cmd_on, gene_names, p2g_cmd, p2g_cmd_at, tss,
+    write_fixture_with_background, N_GENES,
 };
 use chickpea::run_record::read_json;
 use legume_numeric::matrix::parquet::{
@@ -200,11 +201,21 @@ fn a_job_run_again_is_unfinished_until_it_ends() {
     // nor are those of another version
     assert_ok(&data.run("corr", &out, &["--job", "2/2"]));
     let record = format!("{out}.job2of2.corr.run.json");
-    let mut older = read_json(&record).unwrap();
+    let good = read_json(&record).unwrap();
+    let mut older = good.clone();
     older["chickpea"] = "0.0.1".into();
     std::fs::write(&record, older.to_string()).unwrap();
     let err = refused(&join(&out, &["--method", "corr"]));
     assert!(err.contains("job 2") && err.contains("chickpea"), "{err}");
+    // nor one that does not say what it read
+    let mut silent = good;
+    silent.as_object_mut().unwrap().remove("inputs");
+    std::fs::write(&record, silent.to_string()).unwrap();
+    let err = refused(&join(&out, &["--method", "corr"]));
+    assert!(
+        err.contains("job 2") && err.contains("data it read"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -259,4 +270,85 @@ fn only_the_first_job_writes_the_qc_report() {
     run("1/2");
     assert!(Path::new(&report).exists());
     assert_ok(&join(&out, &[]));
+}
+
+/// Jobs on other machines can have the same files in other places; other
+/// data is refused, also from files of the same names.
+#[test]
+fn jobs_join_by_the_data_they_read_not_where_it_was() {
+    let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let out = here.path().join("run").to_string_lossy().into_owned();
+    let data = Data::new(here.path());
+    assert_ok(&data.run("corr", &out, &["--job", "1/2"]));
+    let copy = Data::new(there.path());
+    assert_ok(&copy.run("corr", &out, &["--job", "2/2"]));
+    assert_ok(&join(&out, &[]));
+
+    let other = tempfile::tempdir().unwrap();
+    let other = Data {
+        dir: other.path(),
+        counts: write_fixture_with_background(other.path(), 41),
+    };
+    let name = |file: &str| Path::new(file).file_name().unwrap().to_owned();
+    assert_eq!(name(&other.counts.1), name(&data.counts.1));
+    assert_ok(&other.run("corr", &out, &["--job", "2/2"]));
+    let err = refused(&join(&out, &[]));
+    assert!(err.contains("job 2") && err.contains("inputs"), "{err}");
+
+    // the same counts, the genes elsewhere
+    let genes = there
+        .path()
+        .join("moved.tsv")
+        .to_string_lossy()
+        .into_owned();
+    let mut table = String::from("gene\tchr\ttss\n");
+    for (g, name) in gene_names().iter().enumerate() {
+        table.push_str(&format!("{name}\tchr1\t{}\n", tss(g) + 1));
+    }
+    std::fs::write(&genes, table).unwrap();
+    let st = p2g_cmd_at(&genes, (&data.counts.0, &data.counts.1), "corr", &out)
+        .args(["--job", "2/2"])
+        .output()
+        .unwrap();
+    assert_ok(&st);
+    let err = refused(&join(&out, &[]));
+    assert!(err.contains("job 2") && err.contains("inputs"), "{err}");
+}
+
+#[test]
+fn jobs_of_a_prefix_that_is_a_folder_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = Data::new(dir.path());
+    std::fs::create_dir(dir.path().join("results")).unwrap();
+    let out = format!("{}/results/", dir.path().display());
+    for job in ["1/2", "2/2"] {
+        assert_ok(&data.run("corr", &out, &["--job", job]));
+    }
+    assert_ok(&join(&out, &[]));
+    assert!(Path::new(&format!("{out}.corr_links.parquet")).exists());
+}
+
+/// What join says can go must not match another method's jobs.
+#[test]
+fn join_names_only_the_files_it_joined() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = Data::new(dir.path());
+    let out = dir.path().join("run").to_string_lossy().into_owned();
+    for job in ["1/2", "2/2"] {
+        assert_ok(&data.run("corr", &out, &["--job", job]));
+    }
+    let done = chickpea()
+        .args(["peak-to-gene", "join", "-o", &out])
+        .env("RUST_LOG", "info")
+        .output()
+        .unwrap();
+    assert_ok(&done);
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert!(said.contains("run.job*of2.corr_links.parquet"), "{said}");
+    assert!(said.contains("run.job*of2.corr.run.json"), "{said}");
+    assert!(!said.contains("job*of*"), "{said}");
+    assert_ok(&data.run("corr", &out, &["--job", "1/3"]));
+    let err = refused(&join(&out, &[]));
+    assert!(err.contains("job*of3.corr_links.parquet"), "{err}");
+    assert!(!err.contains("job*of*"), "{err}");
 }
